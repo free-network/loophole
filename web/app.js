@@ -833,6 +833,7 @@ function plannerLabel(planner) {
   if (p === 'deterministic') return 'Deterministic';
   if (p === 'llm') return 'LLM planner';
   if (p === 'auto') return 'Auto planner';
+  if (p === 'subnet') return 'subagent-net';
   return planner || 'planner';
 }
 function autonomyLabel(a) {
@@ -3726,7 +3727,7 @@ async function pageRuns(view, token) {
         const maxSteps = Number(r.max_steps) || 0;
         const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
         return `<tr>
-          <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${esc(r.id)}${r.parent_run_id ? ` · fork of ${esc(shortId(r.parent_run_id, 10))}` : ''}</span></div></td>
+          <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${r.kind === 'autonomous' ? pill('autonomous', 'cyan', { iconName: 'cpu' }) + ' ' : ''}${esc(r.id)}${r.parent_run_id ? ` · fork of ${esc(shortId(r.parent_run_id, 10))}` : ''}</span></div></td>
           <td class="run-status-cell">${runStatusPill(r.status)}</td>
           <td><div class="cell-main" style="font-size:12px">${esc(plannerLabel(r.planner))}</div><div class="cell-sub mono">${esc(r.model || (r.planner === 'llm' ? 'llm' : r.planner === 'auto' ? 'deterministic fallback' : 'rule-based'))}</div></td>
           <td><span class="mono" style="font-size:10px;color:var(--muted)" title="${esc(r.target_testnet_id || '')}">${r.target_testnet_id ? esc(shortId(r.target_testnet_id, 12)) : 'auto'}</span>${r.target_instance_id ? `<div class="cell-sub mono">${esc(shortId(r.target_instance_id, 12))}</div>` : ''}</td>
