@@ -18,9 +18,10 @@ Tracked in git on `main` (stage commits, all green at each commit):
 | Domain foundation: model/DB tables (goals, constraints, tool_calls, approvals, subnet_agents/events/cluster), config tokens/prompts, agent prompts, integration seams | `25f46c9` | **done** |
 | M3 product surface: autonomous run creation/dispatch, run detail, API routes (steer, goals/constraints, tool-calls, workspace, transcript, sandbox check, subnet status, tools), CLI, reports, UI, docs, `agent-toolbox` skill, NOTICE | `a43022d` | **done (wiring to M2 functions)** |
 | Stale docs/skills fixes + autonomous tests (creation, root goal, report sections) | `639a067` | **done** — 76 passed / 7 ignored |
-| M1b: `agent-mcp` stdio bridge + `/api/agent/tools*` + tool handlers (`get_freenet_source_path`, `sandbox_exec`, domain, `vector_run`) | — | in progress (`m1b`) |
-| M2: generated HCL, `subnet dev` sidecar, hub client, supervisor, policy hook, approvals, mirroring | — | in progress (`m2`) |
-| M4: live E2E (real testnet + DeepSeek), hardening, final clean instance | — | pending |
+| M1b: `agent-mcp` stdio bridge + `/api/agent/tools*` + tool handlers (`get_freenet_source_path`, `sandbox_exec`, domain, `vector_run`) | `228213b` | **done** — 21 unit tests + ignored real-sandbox test; real-node bridge/gateway test passes; tool lists control 20 / tools 17; stdout JSON-RPC purity fix (`b616227`); per-call cancel endpoint |
+| M2: generated HCL, `subnet dev` sidecar, hub client, supervisor, policy hook, approvals, mirroring | `7c5d027` | **done** — 34 subnet tests (real sidecar + mock-LLM full loop, pause/resume/steer/cancel, recovery, fork, policy, HCL); real-bridge gated test passes |
+| User-settable budgets + unlimited option (agent token budgets, planner children, run budgets; Settings/API/CLI/UI; auto-apply/restart) | — | **done** — `unlimited`/`0` semantics; tests for settings parsing, HCL unlimited (`max_tokens` omitted, `max_children = 4294967295`), create_run defaults/overrides |
+| Live E2E (real testnet + DeepSeek) + hardening + final clean instance | — | in progress — first run confirmed `FDA-C-02` via oracle and hit the old 200k planner budget; budgets raised/configurable, rerun in progress |
 
 Locked decisions (from §10): `subnet dev` sidecar; vendored snapshot (MIT, `NOTICE.md`); separate
 goals/planner/worker mixtures; role-scoped control/tools stdio MCP bridges; oracle-only confirmed

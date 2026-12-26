@@ -116,6 +116,40 @@ enum Cmd {
     },
     /// List agent tool definitions per role (control/tools) and the MCP transport.
     Tools,
+    /// Workbench settings (budgets, LLM, defaults) over HTTP.
+    Settings {
+        #[command(subcommand)]
+        cmd: SettingsCmd,
+    },
+    /// subagent-net sidecar status / restart (apply changed settings & budgets).
+    Subnet {
+        #[command(subcommand)]
+        cmd: SubnetCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SettingsCmd {
+    /// Show resolved + persisted settings (secrets masked).
+    Show,
+    /// Set one setting, e.g. `settings set agent_planner_token_budget unlimited`
+    /// or `settings set agent_default_max_tool_calls 300`.
+    Set {
+        key: String,
+        value: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SubnetCmd {
+    /// Show the managed subnet sidecar status (cluster hash, agents, active runs).
+    Status,
+    /// Restart the sidecar so regenerated cluster HCL (LLM/budget settings) applies.
+    Restart {
+        /// Restart even if autonomous runs are active (they will be marked failed).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -207,6 +241,7 @@ enum RunCmd {
         vectors: Option<String>,
         #[arg(long)]
         planner: Option<String>,
+        /// Worker agents (0 = unlimited for autonomous runs; 1–16 for vector runs).
         #[arg(long)]
         workers: Option<u32>,
         #[arg(long)]
@@ -223,6 +258,21 @@ enum RunCmd {
         /// Default agent sandbox network profile: lab+web (default) | lab | web | none.
         #[arg(long)]
         network: Option<String>,
+        /// Run token budget (0 = unlimited; autonomous default from Settings).
+        #[arg(long)]
+        token_budget: Option<u32>,
+        /// Max executed tool calls for the run (0 = unlimited).
+        #[arg(long)]
+        max_tool_calls: Option<u32>,
+        /// Max wall-clock seconds for the run (0 = unlimited).
+        #[arg(long)]
+        max_wall_secs: Option<u64>,
+        /// Max supervisor planner re-prompts (0 = unlimited).
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        /// Max total agents incl. goals+planner (0 = unlimited).
+        #[arg(long)]
+        max_agents: Option<u32>,
     },
     List,
     Get {
@@ -598,6 +648,11 @@ async fn main() -> Result<()> {
                     goal_mode,
                     allow_nix,
                     network,
+                    token_budget,
+                    max_tool_calls,
+                    max_wall_secs,
+                    max_rounds,
+                    max_agents,
                 } => {
                     let mut body = json!({
                         "goal": goal, "target_testnet_id": testnet, "target_instance_id": instance,
@@ -608,6 +663,11 @@ async fn main() -> Result<()> {
                     if let Some(g) = goal_mode { body["goal_mode"] = json!(g); }
                     if allow_nix { body["allow_nix"] = json!(true); }
                     if let Some(n) = network { body["network_default"] = json!(n); }
+                    if let Some(v) = token_budget { body["token_budget"] = json!(v); }
+                    if let Some(v) = max_tool_calls { body["max_tool_calls"] = json!(v); }
+                    if let Some(v) = max_wall_secs { body["max_wall_secs"] = json!(v); }
+                    if let Some(v) = max_rounds { body["max_rounds"] = json!(v); }
+                    if let Some(v) = max_agents { body["max_agents"] = json!(v); }
                     let v = post_json(&client, &format!("{base}/api/runs"), &body).await?;
                     print_json(&v);
                 }
@@ -662,6 +722,33 @@ async fn main() -> Result<()> {
                 "transport": "stdio MCP bridge (freenet-loophole agent-mcp --role control|tools)",
                 "roles": roles,
             }));
+            Ok(())
+        }
+        Cmd::Settings { cmd } => {
+            let client = http_client()?;
+            let base = cli.server.trim_end_matches('/').to_string();
+            match cmd {
+                SettingsCmd::Show => print_json(&get_json(&client, &format!("{base}/api/settings")).await?),
+                SettingsCmd::Set { key, value } => {
+                    print_json(&put_json(&client, &format!("{base}/api/settings"), &json!({"key": key, "value": value})).await?);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Subnet { cmd } => {
+            let client = http_client()?;
+            let base = cli.server.trim_end_matches('/').to_string();
+            match cmd {
+                SubnetCmd::Status => print_json(&get_json(&client, &format!("{base}/api/subnet/status")).await?),
+                SubnetCmd::Restart { force } => {
+                    let path = if force {
+                        format!("{base}/api/subnet/restart?force=1")
+                    } else {
+                        format!("{base}/api/subnet/restart")
+                    };
+                    print_json(&post_json(&client, &path, &json!({})).await?);
+                }
+            }
             Ok(())
         }
         Cmd::Findings { severity } => {
@@ -724,6 +811,21 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value> {
     let text = resp.text().await?;
     if !status.is_success() {
         return Err(anyhow!("GET {url} -> {status}: {text}"));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+async fn put_json(client: &reqwest::Client, url: &str, body: &Value) -> Result<Value> {
+    let resp = client
+        .put(url)
+        .json(body)
+        .send()
+        .await
+        .with_context(|| format!("PUT {url}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("PUT {url} -> HTTP {status}: {text}"));
     }
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }

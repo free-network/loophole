@@ -348,6 +348,15 @@ fn short(s: &str, max: usize) -> String {
 }
 
 /// Shared run context block embedded in the goals/planner spawn prompts.
+/// Budget labels treat `0` as unlimited (matches the supervisor's enforcement).
+fn budget_label(v: u64) -> String {
+    if v == 0 {
+        "unlimited".to_string()
+    } else {
+        v.to_string()
+    }
+}
+
 pub fn build_context_text(state: &AppState, run: &Run) -> String {
     let mut out = String::new();
     out.push_str("## Run context (workbench-provided, trusted)\n");
@@ -454,23 +463,27 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
         }
     }
 
-    // Budgets.
-    let budget_tokens = if run.token_budget > 0 { run.token_budget as u64 } else { 0 };
+    // Budgets (0 = unlimited for run-level caps).
+    let worker_label = if run.worker_count == 0 {
+        "unlimited (bounded by planner max_children and max_agents)".to_string()
+    } else {
+        run.worker_count.to_string()
+    };
     out.push_str(&format!(
-        "\n## Budgets (enforced by the supervisor)\n\
-         - worker_count={} (planner max_children; spawn at most this many concurrent workers)\n\
+        "\n## Budgets (enforced by the supervisor; `unlimited` = no cap)\n\
+         - worker_count={} (spawn at most this many concurrent workers)\n\
          - max_agents={} (total agents incl. goals+planner)\n\
          - max_tool_calls={} (executed workbench tool calls; denied policy calls do not count)\n\
          - max_wall_secs={}\n\
          - max_rounds={} (supervisor `continue` re-prompts)\n\
          - token_budget={} (prompt+completion tokens across all agents)\n\
          - network_default={} ; allow_nix={}\n",
-        run.worker_count,
-        run.max_agents,
-        run.max_tool_calls,
-        run.max_wall_secs,
-        run.max_rounds,
-        budget_tokens,
+        worker_label,
+        budget_label(run.max_agents as u64),
+        budget_label(run.max_tool_calls as u64),
+        budget_label(run.max_wall_secs),
+        budget_label(run.max_rounds as u64),
+        budget_label(run.token_budget as u64),
         run.network_default.as_deref().unwrap_or("lab+web"),
         run.allow_nix,
     ));
@@ -1437,11 +1450,16 @@ impl Sup {
         open_intents: &[Intent],
         run: &Run,
     ) -> Result<()> {
-        let max_rounds = if run.max_rounds > 0 { run.max_rounds } else { 6 };
+        let max_rounds = run.max_rounds;
         let next_round = self.rounds + 1;
+        let round_label = if max_rounds == 0 {
+            format!("round {next_round}/unlimited")
+        } else {
+            format!("round {next_round}/{max_rounds}")
+        };
         let mut msg = String::new();
         msg.push_str(&format!(
-            "Supervisor continue (round {next_round}/{max_rounds}): you stopped while work remains open. Resume from state — call `control.run_context` and `control.goal_list` first.\n"
+            "Supervisor continue ({round_label}): you stopped while work remains open. Resume from state — call `control.run_context` and `control.goal_list` first.\n"
         ));
         msg.push_str("\nOpen goals:\n");
         if open_goals.is_empty() {
@@ -1472,15 +1490,14 @@ impl Sup {
         }
         let tokens = self.last_usage_total;
         msg.push_str(&format!(
-            "\nRemaining budget: tokens used so far ~{} of {}; tool calls ~{} of {}; wall {}s of {}s; re-prompt round {}/{}.\n",
+            "\nRemaining budget: tokens used so far ~{} of {}; tool calls ~{} of {}; wall {}s of {}s; re-prompt {}.\n",
             tokens,
-            run.token_budget,
+            budget_label(run.token_budget as u64),
             self.executed_tool_calls(),
-            run.max_tool_calls,
+            budget_label(run.max_tool_calls as u64),
             self.wall_elapsed_secs(run),
-            run.max_wall_secs,
-            next_round,
-            max_rounds
+            budget_label(run.max_wall_secs),
+            round_label,
         ));
         msg.push_str(
             "\nNext steps: spawn/assign workers for open intents (one intent per worker), inspect new facts/findings, and prove or abandon goals once their acceptance criteria are met. Do not repeat a call that already returned the same state. End with a final report only when every goal is closed and no intents are open.\n",
@@ -1499,7 +1516,7 @@ impl Sup {
             &self.run_id,
             "plan",
             &format!(
-                "supervisor continue (round {next_round}/{max_rounds}): {} open goal(s), {} open intent(s)",
+                "supervisor continue ({round_label}): {} open goal(s), {} open intent(s)",
                 open_goals.len(),
                 open_intents.len()
             ),
@@ -2003,11 +2020,13 @@ impl Sup {
                 && !any_awaiting
                 && (!open_goals.is_empty() || !open_intents.is_empty())
             {
-                let max_rounds = if run.max_rounds > 0 { run.max_rounds } else { 6 };
-                if self.rounds >= max_rounds {
+                // max_rounds = 0 means unlimited re-prompts (bounded by the other
+                // budgets and the operator; the planner's own token budget applies).
+                if run.max_rounds > 0 && self.rounds >= run.max_rounds {
                     self.start_wrapup(
                         &format!(
-                            "max rounds reached ({max_rounds}) with {} open goal(s) and {} open intent(s)",
+                            "max rounds reached ({}) with {} open goal(s) and {} open intent(s)",
+                            run.max_rounds,
                             open_goals.len(),
                             open_intents.len()
                         ),

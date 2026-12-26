@@ -136,6 +136,7 @@ records evidence. `params` is a vector-specific options object.
 | GET | `/api/runs/:id/workspace/:path` | — | `{ path, size, truncated, encoding, content }` |
 | POST | `/api/sandbox/check` | — | sandbox doctor JSON (`ok`, `checks`, `network`) |
 | GET | `/api/subnet/status` | — | sidecar status (running, port, cluster hash/version, agents) |
+| POST | `/api/subnet/restart?force=1` | — | restart the sidecar to apply regenerated HCL (refused while autonomous runs are active unless `force=1`) |
 | GET | `/api/tools` | — | agent tool catalog per role (`control`, `tools`) |
 | POST | `/api/agent-hooks/pre-tool` | subagent-net hook body (bearer `LOOPHOLE_AGENT_HOOK_TOKEN`) | policy `Outcome` |
 | GET | `/api/agent/tools?role=control\|tools` | bearer `LOOPHOLE_AGENT_MCP_TOKEN` | `{ role, tools }` |
@@ -144,7 +145,12 @@ records evidence. `params` is a vector-specific options object.
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`), `goal_mode` (`decompose` default | `operator` | `autonomous`), `allow_nix`,
 `network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, and budgets
-(`max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
+(`worker_count`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
+For autonomous runs **`0` means unlimited** for every budget (and `worker_count: 0` = unlimited
+workers, bounded only by the cluster's planner `max_children` and `max_agents`); omitted budgets
+come from the persisted Settings (`agent_default_*`). `max_rounds` bounds the supervisor's
+`continue` re-prompts; `0` = keep re-prompting while goals/intents remain open (bounded by the
+other budgets / operator cancel).
 
 - **Vector runs** use the deterministic/LLM planner: intents (one per vector, or custom
   LLM-proposed intents) are executed by workers in parallel (`worker_count`), emitting agent
@@ -164,6 +170,29 @@ Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default
   resume, cancel, steer and fork map to hub ops. The managed sidecar (`subnet dev`, SQLite
   `data/subnet/hub.db`, loopback) is started at boot; autonomous runs fail closed if it, bwrap or
   the toolbox is unavailable. See `docs/plans/autonomous-agent-runs.md`.
+
+### Settings (budgets, LLM, defaults)
+
+`GET /api/settings` returns resolved settings + persisted overrides; `PUT /api/settings` accepts a
+flat object of keys or `{key, value}`. Secrets are masked. Budget settings accept a whole number or
+`"unlimited"` (for run defaults, `"0"` also means unlimited):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `agent_goals_token_budget` | `120000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
+| `agent_planner_token_budget` | `800000` | Planner tree token budget (workers' budgets are carved out of it) |
+| `agent_worker_token_budget` | `200000` | Worker token budget |
+| `agent_planner_max_children` | `default_workers` | Planner concurrency limit (`unlimited` → `max_children = 4294967295`) |
+| `agent_default_token_budget` | `1200000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
+| `agent_default_max_tool_calls` | `150` | Default executed tool-call cap |
+| `agent_default_max_wall_secs` | `1800` | Default wall-clock cap (pause time included) |
+| `agent_default_max_rounds` | `8` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
+| `agent_default_max_agents` | `8` | Default total agents incl. goals + planner (`unlimited` = no cap) |
+
+When a request changes LLM or `agent_*` settings, the workbench regenerates `data/subnet/cluster.hcl`
+and returns an `apply` object (`{restarted, applies, reason?, note?}`); the sidecar is restarted
+automatically when no autonomous run is active. `POST /api/subnet/restart` (or `?force=1`) forces it.
+`cli`: `freenet-loophole settings show`, `settings set <key> <value>`, `subnet status|restart`.
 
 ## Findings / evidence
 

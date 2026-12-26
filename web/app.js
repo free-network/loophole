@@ -3812,10 +3812,25 @@ function openCreateRunModal(opts = {}) {
     api.get('/api/instances').catch(() => []),
     api.get('/api/vectors').catch(() => []),
     api.get('/api/health').catch(() => null),
-  ]).then(([tns, insts, vecs, health]) => {
+    api.get('/api/settings').catch(() => null),
+  ]).then(([tns, insts, vecs, health, settingsRes]) => {
     const testnets = safeArray(tns);
     const instances = safeArray(insts);
     const vectors = safeArray(vecs).slice().sort((a, b) => Number(!!b.implemented) - Number(!!a.implemented) || String(a.code || '').localeCompare(String(b.code || '')));
+    const aset = (settingsRes && settingsRes.settings) || {};
+    const budgetDefault = (v, fallback) => {
+      if (v === undefined || v === null) return fallback;
+      const s = String(v).toLowerCase();
+      if (s === 'unlimited' || s === '0' || s === '') return 0;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const defaultWorkers = budgetDefault(aset.default_workers, 3) || 3;
+    const bTokens = budgetDefault(aset.agent_default_token_budget, 1200000);
+    const bCalls = budgetDefault(aset.agent_default_max_tool_calls, 150);
+    const bWall = budgetDefault(aset.agent_default_max_wall_secs, 1800);
+    const bRounds = budgetDefault(aset.agent_default_max_rounds, 8);
+    const bAgents = budgetDefault(aset.agent_default_max_agents, 8);
     const running = testnets.filter((t) => t.status === 'running');
     const defaultTn = opts.testnetId || (running[0] && running[0].id) || '';
     const implemented = vectors.filter((v) => v.implemented);
@@ -3841,6 +3856,14 @@ function openCreateRunModal(opts = {}) {
             <div class="field"><label class="field-label" for="run-goal-mode">Goal handling</label><select class="select" id="run-goal-mode"><option value="decompose">Decompose — goals agent proposes goal tree</option><option value="operator">Operator goals only</option><option value="autonomous">Autonomous — planner creates goals</option></select></div>
             <div class="field"><label class="field-label" for="run-network">Default network</label><select class="select" id="run-network"><option value="lab+web">lab+web — testnet relay + free web (GitHub/nix/PyPI/npm)</option><option value="lab">lab — testnet relay only</option><option value="web">web — free allowlisted web only</option><option value="none">none — fully offline</option></select></div>
             <div class="field"><label class="field-label" for="run-allow-nix">Nix in sandbox</label><select class="select" id="run-allow-nix"><option value="false">Off</option><option value="true">On — pinned nixpkgs via host daemon</option></select><p class="hint">Web egress and testnet relay are free; no approval needed.</p></div>
+          </div>
+          <div class="run-form-section-title" style="margin-top:12px">${icon('sliders')} Run budgets <span class="dim" style="font-weight:400;font-size:10.5px">— 0 = unlimited; defaults come from Settings → Autonomous agent budgets</span></div>
+          <div class="form-grid cols-3">
+            <div class="field"><label class="field-label" for="run-token-budget">Token budget</label><input class="input" id="run-token-budget" type="number" min="0" step="1000" value="${esc(String(bTokens))}"><p class="hint">Prompt + completion tokens across all agents (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-tool-calls">Max tool calls</label><input class="input" id="run-max-tool-calls" type="number" min="0" step="1" value="${esc(String(bCalls))}"><p class="hint">Executed tool calls before wrap-up (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-wall">Max wall seconds</label><input class="input" id="run-max-wall" type="number" min="0" step="30" value="${esc(String(bWall))}"><p class="hint">Wall-clock cap, pause time included (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-rounds">Max re-prompts</label><input class="input" id="run-max-rounds" type="number" min="0" step="1" value="${esc(String(bRounds))}"><p class="hint">Planner continue rounds when goals remain open (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-agents">Max agents</label><input class="input" id="run-max-agents" type="number" min="0" step="1" value="${esc(String(bAgents))}"><p class="hint">Total agents incl. goals + planner (0 = unlimited).</p></div>
           </div>
         </div>
         <div class="field">
@@ -3874,7 +3897,7 @@ function openCreateRunModal(opts = {}) {
           <p class="hint" style="margin-top:5px">${llmReady ? 'LLM is configured — auto uses it when a goal needs custom intents, and always falls back to deterministic planning.' : 'No LLM API key configured — auto and deterministic use the built-in planner. Add a key in Settings for LLM planning.'}</p>
         </div>
         <div class="form-grid cols-3">
-          <div class="field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="1" max="16" step="1" value="3"><p class="hint">Parallel intents (1–16).</p></div>
+          <div class="field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="0" max="16" step="1" value="${esc(String(defaultWorkers))}"><p class="hint">Autonomous: 1–8 (0 = unlimited, bounded by planner max children). Vector: 1–16.</p></div>
           <div class="field"><label class="field-label" for="run-max-steps">Max steps</label><input class="input" id="run-max-steps" type="number" min="1" max="512" step="1" value="64"><p class="hint">Budget cap before the run stops.</p></div>
           <div class="field"><label class="field-label" for="run-autonomy">Autonomy</label><select class="select" id="run-autonomy"><option value="full">Full — act autonomously</option><option value="destructive_only">Destructive only — gate state writes</option><option value="ask">Ask first — confirm before acting</option></select><p class="hint">Policy hint passed to the run.</p></div>
         </div>
@@ -3942,21 +3965,40 @@ function openCreateRunModal(opts = {}) {
           const workers = Number(m.el.querySelector('#run-workers').value);
           const maxSteps = Number(m.el.querySelector('#run-max-steps').value);
           const autonomy = m.el.querySelector('#run-autonomy').value;
-          if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Worker agents must be a whole number between 1 and 16.'); return; }
+          if (!Number.isInteger(workers) || workers < 0 || workers > 16) { showErr('Worker agents must be a whole number between 0 and 16.'); return; }
           if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 512) { showErr('Max steps must be a whole number between 1 and 512.'); return; }
           const mode = (m.el.querySelector('input[name="run-mode"]:checked') || {}).value || 'vector';
           let body;
           if (mode === 'autonomous') {
             if (!llmReady) { showErr('Autonomous runs need an LLM API key — configure one in Settings first.'); return; }
-            if (!Number.isInteger(workers) || workers < 1 || workers > 8) { showErr('Autonomous runs support 1–8 worker agents.'); return; }
+            if (!Number.isInteger(workers) || workers < 0 || workers > 8) { showErr('Autonomous runs support 0–8 worker agents (0 = unlimited).'); return; }
+            const bnum = (sel, name, max) => {
+              const raw = (m.el.querySelector(sel) || {}).value;
+              if (raw === undefined || raw === '') return undefined;
+              const v = Number(raw);
+              if (!Number.isInteger(v) || v < 0 || v > max) throw new Error(`${name} must be a whole number between 0 and ${max} (0 = unlimited).`);
+              return v;
+            };
+            let budgets;
+            try {
+              budgets = {
+                token_budget: bnum('#run-token-budget', 'Token budget', 20000000),
+                max_tool_calls: bnum('#run-max-tool-calls', 'Max tool calls', 1000),
+                max_wall_secs: bnum('#run-max-wall', 'Max wall seconds', 28800),
+                max_rounds: bnum('#run-max-rounds', 'Max re-prompts', 50),
+                max_agents: bnum('#run-max-agents', 'Max agents', 64),
+              };
+            } catch (err) { showErr(err.message); return; }
             body = {
               goal, mode: 'autonomous', worker_count: workers,
               goal_mode: (m.el.querySelector('#run-goal-mode') || {}).value || 'decompose',
               network_default: (m.el.querySelector('#run-network') || {}).value || 'lab+web',
               allow_nix: (m.el.querySelector('#run-allow-nix') || {}).value === 'true',
             };
+            for (const [k, v] of Object.entries(budgets)) if (v !== undefined) body[k] = v;
             if (vector_ids.length) body.vector_ids = vector_ids;
           } else {
+            if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Vector runs need 1–16 worker agents.'); return; }
             body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
           }
           if (tnSel.value) body.target_testnet_id = tnSel.value;
@@ -4195,7 +4237,7 @@ async function pageRunDetail(view, token, runId) {
       <div class="run-head-main">
         <div class="run-eyebrow"><span class="kicker" style="margin:0">${run.kind === 'autonomous' ? 'Autonomous run' : 'Agent run'}</span> ${runStatusPill(run.status)} ${run.kind === 'autonomous' ? pill('subagent-net', 'cyan', { iconName: 'cpu' }) : ''} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
         <h1 class="run-goal">${esc(run.goal || 'Untitled run')}</h1>
-        <div class="run-tags">${pill('planner: ' + plannerLabel(run.planner), 'violet', { iconName: 'cpu' })} ${run.model ? pill(run.model, 'gray', { iconName: 'spark' }) : ''} ${pill('autonomy: ' + autonomyLabel(run.autonomy), 'amber', { iconName: 'lock' })} ${pill('workers: ' + (Number(run.worker_count) || 1), 'cyan', { iconName: 'activity' })} ${vCount ? pill(`${vCount} selected vector${vCount === 1 ? '' : 's'}`, 'gray', { iconName: 'crosshair' }) : ''}</div>
+        <div class="run-tags">${pill('planner: ' + plannerLabel(run.planner), 'violet', { iconName: 'cpu' })} ${run.model ? pill(run.model, 'gray', { iconName: 'spark' }) : ''} ${pill('autonomy: ' + autonomyLabel(run.autonomy), 'amber', { iconName: 'lock' })} ${pill('workers: ' + (Number(run.worker_count) === 0 ? 'unlimited' : (Number(run.worker_count) || 1)), 'cyan', { iconName: 'activity' })} ${vCount ? pill(`${vCount} selected vector${vCount === 1 ? '' : 's'}`, 'gray', { iconName: 'crosshair' }) : ''}</div>
       </div>
       <div class="run-actions">${btns.join('')}</div>
     </div>
@@ -6315,6 +6357,11 @@ async function pageSettings(view, token) {
       : `<div class="hint">No database overrides yet — environment variables and built-in defaults are in effect. Values you save here become persisted overrides.</div>`;
     const apiBase = location.origin;
     const dot = (label, value, copy = true) => `<div class="api-item"><span class="api-key">${esc(label)}</span><span class="api-val" title="${esc(value)}">${esc(value)}</span>${copy ? copyBtn(value, 'Copy ' + label) : ''}</div>`;
+    const unlimited = (v) => String(v ?? 'unlimited').toLowerCase() === 'unlimited' || String(v) === '0';
+    const budgetField = (id, label, value, max, hint) => {
+      const un = unlimited(value);
+      return `<div class="field"><label class="field-label" for="${id}">${esc(label)}</label><div style="display:flex;gap:8px;align-items:center"><input class="input" id="${id}" type="number" min="0" max="${max}" step="1" value="${un ? '' : esc(String(value))}" placeholder="unlimited" ${un ? 'disabled' : ''}><label style="display:flex;gap:5px;align-items:center;white-space:nowrap;font-size:11px;color:var(--text-2)"><input type="checkbox" data-unlimited-for="${id}" ${un ? 'checked' : ''}> Unlimited</label></div><p class="hint">${hint}</p></div>`;
+    };
 
     view.innerHTML = `${headHtml}<div class="settings-layout reveal">
       <form class="settings-form" id="settings-form" novalidate>
@@ -6337,6 +6384,20 @@ async function pageSettings(view, token) {
             <div class="field"><label class="field-label" for="set-peers">Default peers</label><input class="input" id="set-peers" type="number" min="0" max="12" step="1" value="${esc(s.default_peers ?? 2)}"><p class="hint">Regular peers per testnet (0–12).</p></div>
             <div class="field"><label class="field-label" for="set-workers">Default workers</label><input class="input" id="set-workers" type="number" min="1" max="16" step="1" value="${esc(s.default_workers ?? 3)}"><p class="hint">Parallel worker agents for new runs.</p></div>
             <div class="field"><label class="field-label" for="set-max-steps">Default max steps</label><input class="input" id="set-max-steps" type="number" min="1" max="512" step="1" value="${esc(s.default_max_steps ?? 64)}"><p class="hint">Step budget ceiling for new runs.</p></div>
+          </div>
+        </section>
+        <section class="panel settings-section">
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Agent budgets</div><div class="panel-title">Autonomous agent budgets</div><div class="panel-sub">Per-agent-type token budgets (in the generated cluster HCL) and default run budgets for new autonomous runs. Tick <b>Unlimited</b> (or set 0) to remove a cap. Changing these restarts the subagent-net sidecar when no autonomous run is active; per-run overrides are available on the run form.</div></div></div>
+          <div class="settings-grid">
+            ${budgetField('set-agent-goals', 'Goals agent tokens', s.agent_goals_token_budget, 5000000, 'Goal decomposition agent token budget.')}
+            ${budgetField('set-agent-planner', 'Planner agent tokens', s.agent_planner_token_budget, 20000000, 'Planner tree token budget — workers\' budgets are carved out of it by subagent-net.')}
+            ${budgetField('set-agent-worker', 'Worker agent tokens', s.agent_worker_token_budget, 10000000, 'Per-worker token budget (carved down by the planner\'s remaining budget).')}
+            ${budgetField('set-agent-children', 'Planner max children', s.agent_planner_max_children, 64, 'How many child workers the hub lets the planner hold at once. Default = default workers; unlimited = as many as the node allows.')}
+            ${budgetField('set-run-tokens', 'Default run tokens', s.agent_default_token_budget, 20000000, 'Run-level token budget for new autonomous runs when the request omits it.')}
+            ${budgetField('set-run-calls', 'Default max tool calls', s.agent_default_max_tool_calls, 1000, 'Executed workbench tool calls (denied policy calls not counted) before the run wraps up.')}
+            ${budgetField('set-run-wall', 'Default max wall seconds', s.agent_default_max_wall_secs, 28800, 'Wall-clock cap for a new autonomous run (pause time counts).')}
+            ${budgetField('set-run-rounds', 'Default max re-prompts', s.agent_default_max_rounds, 50, 'Bounded supervisor `continue` re-prompts when the planner idles with open goals. 0/unlimited = keep re-prompting while budgets allow.')}
+            ${budgetField('set-run-agents', 'Default max agents', s.agent_default_max_agents, 64, 'Total agents incl. goals + planner (at least workers + 2).')}
           </div>
         </section>
         <section class="panel settings-section">
@@ -6401,6 +6462,15 @@ async function pageSettings(view, token) {
     const markDirty = () => { if (!dirty) { dirty = true; setSaveState('dirty'); if (discardBtn) discardBtn.disabled = false; } };
     formEl.addEventListener('input', markDirty);
     formEl.addEventListener('change', markDirty);
+    formEl.querySelectorAll('[data-unlimited-for]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const inp = q('#' + cb.getAttribute('data-unlimited-for'));
+        if (!inp) return;
+        inp.disabled = cb.checked;
+        if (cb.checked) inp.value = '';
+        markDirty();
+      });
+    });
 
     // password visibility toggle
     const pwInput = q('#set-api-key');
@@ -6445,6 +6515,14 @@ async function pageSettings(view, token) {
         if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name} must be a whole number between ${min} and ${max}.`);
         return n;
       };
+      const budgetVal = (sel, name, max) => {
+        const cb = formEl.querySelector(`[data-unlimited-for="${sel.slice(1)}"]`);
+        const inp = q(sel);
+        if ((cb && cb.checked) || !inp || inp.value === '') return 'unlimited';
+        const n = Number(inp.value);
+        if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`${name} must be a whole number between 0 and ${max}, or Unlimited.`);
+        return String(n);
+      };
       let payload;
       try {
         payload = {
@@ -6456,6 +6534,15 @@ async function pageSettings(view, token) {
           default_workers: num('#set-workers', 'Default workers', 1, 16),
           default_max_steps: num('#set-max-steps', 'Default max steps', 1, 512),
           freenet_binary: q('#set-binary').value.trim() || 'stdio',
+          agent_goals_token_budget: budgetVal('#set-agent-goals', 'Goals agent tokens', 5000000),
+          agent_planner_token_budget: budgetVal('#set-agent-planner', 'Planner agent tokens', 20000000),
+          agent_worker_token_budget: budgetVal('#set-agent-worker', 'Worker agent tokens', 10000000),
+          agent_planner_max_children: budgetVal('#set-agent-children', 'Planner max children', 64),
+          agent_default_token_budget: budgetVal('#set-run-tokens', 'Default run tokens', 20000000),
+          agent_default_max_tool_calls: budgetVal('#set-run-calls', 'Default max tool calls', 1000),
+          agent_default_max_wall_secs: budgetVal('#set-run-wall', 'Default max wall seconds', 28800),
+          agent_default_max_rounds: budgetVal('#set-run-rounds', 'Default max re-prompts', 50),
+          agent_default_max_agents: budgetVal('#set-run-agents', 'Default max agents', 64),
         };
       } catch (err) {
         toast({ type: 'error', title: 'Check the highlighted values', message: err.message });
@@ -6470,7 +6557,8 @@ async function pageSettings(view, token) {
           dirty = false;
           setSaveState('saved');
           if (res && res.settings) { data = { ...(data || {}), ...res, settings: res.settings }; }
-          toast({ type: 'success', title: 'Settings saved', message: 'Changes apply to new runs and testnets immediately.', timeout: 3600 });
+          const applyNote = res && res.apply ? (res.apply.applies ? (res.apply.note || 'Cluster settings applied (sidecar restarted).') : (res.apply.reason || res.apply.error || 'Changes apply to new runs; restart the sidecar to apply cluster budgets.')) : '';
+          toast({ type: 'success', title: 'Settings saved', message: applyNote || 'Changes apply to new runs and testnets immediately.', timeout: 4800 });
           refreshShell();
           // reload from the server so masked values / resolved settings are canonical
           await load(true);

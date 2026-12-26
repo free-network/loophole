@@ -119,6 +119,7 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/agents/{agent_id}/transcript", get(run_agent_transcript))
         .route("/api/sandbox/check", post(sandbox_check))
         .route("/api/subnet/status", get(subnet_status))
+        .route("/api/subnet/restart", post(restart_subnet))
         .route("/api/tools", get(list_agent_tools))
         // --- graph
         .route("/api/graph", get(get_graph))
@@ -210,6 +211,62 @@ async fn health(State(state): State<App>) -> Json<Health> {
     Json(health_view(&state))
 }
 
+/// Display a per-agent-type token budget setting: `unlimited` or a number.
+fn agent_tokens_view(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "unlimited".to_string())
+}
+
+/// Display a run-default budget setting: `unlimited` or a number (0 = unlimited).
+fn run_budget_view<T: Copy + Into<u64>>(v: Option<T>) -> String {
+    match v {
+        None => "unlimited".to_string(),
+        Some(n) => {
+            let n: u64 = n.into();
+            if n == 0 { "unlimited".to_string() } else { n.to_string() }
+        }
+    }
+}
+
+/// Budget settings users may edit; each accepts `unlimited` or an integer in range.
+const BUDGET_SETTING_KEYS: &[(&str, u64, u64)] = &[
+    ("agent_goals_token_budget", 0, 5_000_000),
+    ("agent_planner_token_budget", 0, 20_000_000),
+    ("agent_worker_token_budget", 0, 10_000_000),
+    ("agent_planner_max_children", 0, 64),
+    ("agent_default_token_budget", 0, 20_000_000),
+    ("agent_default_max_tool_calls", 0, 1000),
+    ("agent_default_max_wall_secs", 0, 28_800),
+    ("agent_default_max_rounds", 0, 50),
+    ("agent_default_max_agents", 0, 64),
+];
+
+/// Validate a budget setting value (`unlimited` / `0` = no cap, or integer in range).
+fn validate_budget_setting(key: &str, val: &str) -> Result<(), String> {
+    let (_, min, max) = BUDGET_SETTING_KEYS
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .ok_or_else(|| format!("unknown budget setting '{key}'"))?;
+    if matches!(val.trim().to_ascii_lowercase().as_str(), "unlimited" | "none" | "inf" | "infinite")
+        || val.trim() == "∞"
+    {
+        return Ok(());
+    }
+    let n: u64 = val
+        .trim()
+        .parse()
+        .map_err(|_| format!("{key} must be a whole number between {min} and {max}, or 'unlimited'"))?;
+    if n < *min || n > *max {
+        return Err(format!("{key} must be a whole number between {min} and {max}, or 'unlimited'"));
+    }
+    Ok(())
+}
+
+/// Settings whose change requires regenerating the cluster HCL (and restarting the
+/// sidecar when no autonomous run is active).
+fn setting_affects_cluster_hcl(key: &str) -> bool {
+    key.starts_with("agent_") || matches!(key, "llm_base_url" | "llm_model")
+}
+
 fn settings_view(state: &AppState) -> Value {
     let s = state.settings();
     let masked = if s.llm_api_key.is_empty() {
@@ -229,6 +286,17 @@ fn settings_view(state: &AppState) -> Value {
             "default_workers": s.default_workers,
             "default_max_steps": s.default_max_steps,
             "default_token_budget": s.default_token_budget,
+            "agent_goals_token_budget": agent_tokens_view(s.agent_goals_token_budget),
+            "agent_planner_token_budget": agent_tokens_view(s.agent_planner_token_budget),
+            "agent_worker_token_budget": agent_tokens_view(s.agent_worker_token_budget),
+            "agent_planner_max_children": s.agent_planner_max_children
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            "agent_default_token_budget": run_budget_view(s.agent_default_token_budget),
+            "agent_default_max_tool_calls": run_budget_view(s.agent_default_max_tool_calls),
+            "agent_default_max_wall_secs": run_budget_view(s.agent_default_max_wall_secs),
+            "agent_default_max_rounds": run_budget_view(s.agent_default_max_rounds),
+            "agent_default_max_agents": run_budget_view(s.agent_default_max_agents),
             "freenet_binary": s.freenet_binary,
             "data_dir": state.config.data_dir.to_string_lossy(),
             "skills_dir": state.config.skills_dir.to_string_lossy(),
@@ -249,12 +317,20 @@ async fn put_settings(
     let obj = body
         .as_object()
         .ok_or_else(|| ApiError::bad("expected a JSON object"))?;
+    let mut hcl_changed = false;
     if let (Some(k), Some(v)) = (obj.get("key").and_then(|v| v.as_str()), obj.get("value")) {
         let val = match v {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
+        if BUDGET_SETTING_KEYS.iter().any(|(bk, _, _)| *bk == k) {
+            validate_budget_setting(k, &val).map_err(ApiError::bad)?;
+        }
+        if k == "autonomy" {
+            val.parse::<Autonomy>().map_err(ApiError::bad)?;
+        }
         state.db.set_setting(k, &val)?;
+        hcl_changed = setting_affects_cluster_hcl(k);
     } else {
         for (k, v) in obj {
             if k == "settings" || k == "raw" || k == "ok" {
@@ -271,14 +347,30 @@ async fn put_settings(
                 val.parse::<Autonomy>()
                     .map_err(|e| ApiError::bad(e))?;
             }
+            if BUDGET_SETTING_KEYS.iter().any(|(bk, _, _)| bk == k) {
+                validate_budget_setting(k, &val).map_err(ApiError::bad)?;
+            }
             state.db.set_setting(k, &val)?;
+            if setting_affects_cluster_hcl(k) {
+                hcl_changed = true;
+            }
         }
     }
-    if obj.get("key").is_none() {
-        // Do not preserve the old llm_api_key if the caller supplied a non-empty value;
-        // put_settings above skips masked/empty.
+    // LLM model/endpoint or agent budget changes alter the generated cluster HCL.
+    // The sidecar applies HCL only when it starts, so restart it now when no
+    // autonomous run is active; otherwise the change applies after those finish.
+    let mut view = settings_view(&state);
+    if hcl_changed && crate::subnet::sidecar_running(&state).await {
+        let apply = crate::subnet::restart_sidecar(&state, false).await;
+        view["apply"] = apply;
+    } else if hcl_changed {
+        view["apply"] = json!({
+            "restarted": false,
+            "applies": false,
+            "reason": "subagent-net sidecar is not running; the new settings apply when it starts",
+        });
     }
-    Ok(Json(settings_view(&state)))
+    Ok(Json(view))
 }
 
 async fn dashboard(State(state): State<App>) -> Result<Json<Dashboard>, ApiError> {
@@ -1498,11 +1590,19 @@ async fn run_workspace_read(
     }
 }
 
+async fn restart_subnet(
+    State(state): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let force = q
+        .get("force")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    Json(crate::subnet::restart_sidecar(&state, force).await)
+}
+
 pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
-    // Start the managed subagent-net sidecar (hub+node) if the binary is present.
-    // Autonomous runs fail closed if it is unavailable; vector runs are unaffected.
-    crate::subnet::ensure_started(&state).await;
-    let app = router(state);
+    let app = router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
@@ -1511,6 +1611,32 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
     println!("  UI:  http://{local}/");
     println!("  API: http://{local}/api/health");
     println!("  MCP: http://{local}/mcp");
+    // Start the managed subagent-net sidecar (hub+node) only after this server is
+    // accepting requests: the node's control/tools MCP servers immediately call
+    // `/api/agent/tools` during startup, so starting earlier makes them fail to load
+    // (node ready with no tools). Autonomous runs fail closed if the sidecar,
+    // bwrap or toolbox is unavailable; vector runs are unaffected.
+    {
+        let boot_state = state.clone();
+        let health_url = format!("{}/api/health", boot_state.config.workbench_url());
+        tokio::spawn(async move {
+            for _ in 0..150 {
+                let ok = boot_state
+                    .http
+                    .get(&health_url)
+                    .timeout(std::time::Duration::from_secs(2))
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+                if ok {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            crate::subnet::ensure_started(&boot_state).await;
+        });
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             #[cfg(unix)]
@@ -1752,6 +1878,81 @@ mod tests {
         let tools = list_agent_tools(State(state.clone())).await.0;
         assert!(tools["roles"]["control"].is_object());
         assert!(tools["roles"]["tools"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_budget_validation_view_and_restart_refusal() {
+        let (state, dir) = temp_state("settings");
+        let view = get_settings(State(state.clone())).await.0;
+        assert_eq!(view["settings"]["agent_goals_token_budget"], "120000");
+        assert_eq!(view["settings"]["agent_planner_token_budget"], "800000");
+        assert_eq!(view["settings"]["agent_worker_token_budget"], "200000");
+        assert_eq!(view["settings"]["agent_default_token_budget"], "1200000");
+        assert_eq!(view["settings"]["agent_default_max_tool_calls"], "150");
+        assert_eq!(view["settings"]["agent_default_max_wall_secs"], "1800");
+        assert_eq!(view["settings"]["agent_default_max_rounds"], "8");
+        assert_eq!(view["settings"]["agent_default_max_agents"], "8");
+        assert_eq!(
+            view["settings"]["agent_planner_max_children"],
+            state.config.default_workers.to_string()
+        );
+
+        // Valid save including "unlimited" and 0 (= unlimited for run defaults).
+        let res = put_settings(
+            State(state.clone()),
+            Json(json!({
+                "agent_planner_token_budget": "unlimited",
+                "agent_goals_token_budget": "200000",
+                "agent_default_max_tool_calls": "unlimited",
+                "agent_default_max_agents": "0",
+                "agent_planner_max_children": "unlimited",
+                "llm_model": "deepseek-flash",
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["settings"]["agent_planner_token_budget"], "unlimited");
+        assert_eq!(res["settings"]["agent_goals_token_budget"], "200000");
+        assert_eq!(res["settings"]["agent_default_max_tool_calls"], "unlimited");
+        assert_eq!(res["settings"]["agent_default_max_agents"], "unlimited");
+        assert_eq!(res["settings"]["agent_planner_max_children"], "unlimited");
+        // No sidecar is running in this unit test: the change is saved and noted.
+        assert_eq!(res["apply"]["applies"], false);
+        assert!(res["apply"]["reason"].as_str().unwrap().contains("sidecar"));
+
+        // Invalid values are rejected with 400 (bad integer, out of range, negative).
+        for (k, v) in [
+            ("agent_planner_token_budget", "lots"),
+            ("agent_default_max_tool_calls", "5000"),
+            ("agent_goals_token_budget", "-1"),
+            ("agent_default_max_rounds", "999"),
+        ] {
+            let err = put_settings(State(state.clone()), Json(json!({ k: v })))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{k}={v}");
+        }
+
+        // Single-key form validates and stores.
+        let res = put_settings(
+            State(state.clone()),
+            Json(json!({"key": "agent_worker_token_budget", "value": "unlimited"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["settings"]["agent_worker_token_budget"], "unlimited");
+
+        // Restart is refused (and does not touch the sidecar) while an autonomous run is active.
+        seed_run(&state, "run_active", RunKind::Autonomous);
+        let r = crate::subnet::restart_sidecar(&state, false).await;
+        assert_eq!(r["restarted"], false);
+        assert_eq!(r["applies"], false);
+        assert_eq!(r["active_runs"][0], "run_active");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

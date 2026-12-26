@@ -74,3 +74,67 @@ pub async fn ensure_started(state: &Arc<AppState>) {
 pub async fn stop(state: &Arc<AppState>) {
     sidecar::stop(state).await;
 }
+
+/// True when the managed sidecar is currently running.
+pub async fn sidecar_running(state: &Arc<AppState>) -> bool {
+    state
+        .subnet
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| s.alive())
+        .unwrap_or(false)
+}
+
+/// Restart the sidecar so a regenerated cluster HCL (LLM settings, agent token
+/// budgets, planner max_children) takes effect. Refuses while autonomous runs are
+/// active unless `force` is set (a forced restart makes their supervisors fail).
+pub async fn restart_sidecar(state: &Arc<AppState>, force: bool) -> serde_json::Value {
+    use serde_json::json;
+    let active: Vec<String> = state
+        .db
+        .list_active_runs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.kind == crate::model::RunKind::Autonomous)
+        .map(|r| r.id)
+        .collect();
+    if !active.is_empty() && !force {
+        return json!({
+            "restarted": false,
+            "applies": false,
+            "active_runs": active,
+            "reason": format!(
+                "{} autonomous run(s) active; settings will apply when they finish (or restart with force=1)",
+                active.len()
+            ),
+        });
+    }
+    let was_running = sidecar_running(state).await;
+    sidecar::stop(state).await;
+    match sidecar::start(state).await {
+        Ok(()) => {
+            let cluster = state.db.get_subnet_cluster().ok().flatten();
+            json!({
+                "restarted": true,
+                "applies": true,
+                "was_running": was_running,
+                "forced": force && !active.is_empty(),
+                "active_runs": active,
+                "cluster": cluster.map(|c| json!({"version": c.version, "hash": c.hash, "model": c.model, "prompts_hash": c.prompts_hash})),
+                "note": if force && !active.is_empty() {
+                    "forced restart: active autonomous runs are marked failed by their supervisors"
+                } else {
+                    "subagent-net sidecar restarted with regenerated cluster HCL; new settings/budgets apply immediately"
+                },
+            })
+        }
+        Err(e) => json!({
+            "restarted": false,
+            "applies": false,
+            "was_running": was_running,
+            "active_runs": active,
+            "error": format!("{e:#}"),
+        }),
+    }
+}

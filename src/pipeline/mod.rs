@@ -289,8 +289,26 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
 
     let autonomy = req.autonomy.unwrap_or(settings.autonomy);
     let max_steps = req.max_steps.unwrap_or(settings.default_max_steps).min(1000);
-    let worker_count = req.worker_count.unwrap_or(settings.default_workers).clamp(1, 16);
-    let token_budget = req.token_budget.unwrap_or(settings.default_token_budget).min(100_000_000);
+    // Worker agents: 0 = unlimited for autonomous runs (bounded by the cluster's
+    // planner max_children and the run's max_agents); vector runs need 1..=16.
+    let worker_count = match (autonomous, req.worker_count) {
+        (true, Some(0)) => 0,
+        (_, Some(n)) => n.clamp(1, 16),
+        (_, None) => settings.default_workers.clamp(1, 16),
+    };
+    // Run token budget: for autonomous runs 0 = unlimited; the default comes from
+    // the persisted agent_default_token_budget setting (unlimited when unset/"unlimited").
+    let token_budget = if autonomous {
+        match req.token_budget {
+            Some(0) => 0,
+            Some(n) => n.min(100_000_000),
+            None => settings.agent_default_token_budget.unwrap_or(0).min(100_000_000) as u32,
+        }
+    } else {
+        req.token_budget
+            .unwrap_or(settings.default_token_budget)
+            .min(100_000_000)
+    };
     let model = if planner == "deterministic" {
         None
     } else {
@@ -321,10 +339,37 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
             "unsupported network_default '{network_default}' (expected none|lab|web|lab+web)"
         ));
     }
-    let max_tool_calls = req.max_tool_calls.unwrap_or(60).clamp(1, 1000);
-    let max_wall_secs = req.max_wall_secs.unwrap_or(1800).clamp(30, 14400);
-    let max_rounds = req.max_rounds.unwrap_or(6).clamp(1, 50);
-    let max_agents = req.max_agents.unwrap_or(worker_count + 2).clamp(1, 16);
+    // Run budgets: for autonomous runs 0 = unlimited (supervisor skips the cap);
+    // defaults come from the persisted Settings and can be overridden per run.
+    let max_tool_calls = match req.max_tool_calls {
+        Some(0) => 0,
+        Some(n) => n.clamp(1, 1000),
+        None => settings.agent_default_max_tool_calls.unwrap_or(0).min(1000),
+    };
+    let max_wall_secs = match req.max_wall_secs {
+        Some(0) => 0,
+        Some(n) => n.clamp(30, 28_800),
+        None => settings.agent_default_max_wall_secs.unwrap_or(0).min(28_800),
+    };
+    let max_rounds = match req.max_rounds {
+        Some(0) => 0,
+        Some(n) => n.clamp(1, 50),
+        None => settings.agent_default_max_rounds.unwrap_or(0).min(50),
+    };
+    let planner_children = settings.agent_planner_max_children.map(|c| c as u64).unwrap_or(0);
+    let structural_floor = if worker_count == 0 {
+        if planner_children == 0 { 0 } else { planner_children + 2 }
+    } else {
+        (worker_count as u64).max(planner_children.min(u64::from(u32::MAX))) + 2
+    };
+    let max_agents = match req.max_agents {
+        Some(0) => 0,
+        Some(n) => n.clamp(1, 64),
+        None => match settings.agent_default_max_agents {
+            None => 0,
+            Some(n) => (n as u64).max(structural_floor).min(64) as u32,
+        },
+    };
     let run_id = new_id("run");
 
     let run = Run {
@@ -1432,6 +1477,89 @@ mod tests {
         // Restore settings and clean up.
         if let Some(k) = saved_key { state.db.set_setting("llm_api_key", &k).unwrap(); } else { let _ = state.db.set_setting("llm_api_key", ""); }
         if let Some(u) = saved_url { state.db.set_setting("llm_base_url", &u).unwrap(); } else { let _ = state.db.set_setting("llm_base_url", ""); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autonomous_run_budgets_come_from_settings_and_support_unlimited() {
+        let (state, dir) = temp_state("auto_budgets");
+        seed_testnet(&state, "tn_a", TestnetStatus::Running);
+        state.db.set_setting("llm_api_key", "test-key").unwrap();
+        state.db.set_setting("llm_base_url", "http://127.0.0.1:9/v1").unwrap();
+        let base = CreateRunRequest {
+            goal: "Budget test".into(),
+            mode: Some("autonomous".into()),
+            target_testnet_id: Some("tn_a".into()),
+            ..Default::default()
+        };
+
+        // Defaults from Settings (agent_default_*).
+        let run = create_run(&state, base.clone()).unwrap();
+        assert_eq!(run.token_budget, crate::state::AGENT_RUN_TOKENS_DEFAULT as u32);
+        assert_eq!(run.max_tool_calls, crate::state::AGENT_RUN_TOOL_CALLS_DEFAULT);
+        assert_eq!(run.max_wall_secs, crate::state::AGENT_RUN_WALL_SECS_DEFAULT);
+        assert_eq!(run.max_rounds, crate::state::AGENT_RUN_ROUNDS_DEFAULT);
+        assert!(run.max_agents >= crate::state::AGENT_RUN_MAX_AGENTS_DEFAULT);
+
+        // Finite custom settings.
+        state.db.set_setting("agent_default_token_budget", "500000").unwrap();
+        state.db.set_setting("agent_default_max_tool_calls", "33").unwrap();
+        state.db.set_setting("agent_default_max_wall_secs", "123").unwrap();
+        state.db.set_setting("agent_default_max_rounds", "4").unwrap();
+        state.db.set_setting("agent_default_max_agents", "7").unwrap();
+        let run = create_run(&state, base.clone()).unwrap();
+        assert_eq!(run.token_budget, 500_000);
+        assert_eq!(run.max_tool_calls, 33);
+        assert_eq!(run.max_wall_secs, 123);
+        assert_eq!(run.max_rounds, 4);
+        assert_eq!(run.max_agents, 7);
+
+        // Per-run overrides win, and 0 = unlimited for every budget.
+        let mut req = base.clone();
+        req.token_budget = Some(0);
+        req.max_tool_calls = Some(0);
+        req.max_wall_secs = Some(0);
+        req.max_rounds = Some(0);
+        req.max_agents = Some(0);
+        req.worker_count = Some(0);
+        let run = create_run(&state, req).unwrap();
+        assert_eq!(run.token_budget, 0);
+        assert_eq!(run.max_tool_calls, 0);
+        assert_eq!(run.max_wall_secs, 0);
+        assert_eq!(run.max_rounds, 0);
+        assert_eq!(run.max_agents, 0);
+        assert_eq!(run.worker_count, 0, "0 worker_count = unlimited for autonomous runs");
+
+        // Settings "unlimited" makes omitted per-run budgets unlimited too.
+        for k in [
+            "agent_default_token_budget",
+            "agent_default_max_tool_calls",
+            "agent_default_max_wall_secs",
+            "agent_default_max_rounds",
+            "agent_default_max_agents",
+            "agent_planner_max_children",
+        ] {
+            state.db.set_setting(k, "unlimited").unwrap();
+        }
+        let run = create_run(&state, base.clone()).unwrap();
+        assert_eq!(run.token_budget, 0);
+        assert_eq!(run.max_tool_calls, 0);
+        assert_eq!(run.max_wall_secs, 0);
+        assert_eq!(run.max_rounds, 0);
+        assert_eq!(run.max_agents, 0);
+        // Request defaults: worker_count still defaults to settings.default_workers (finite).
+        assert_eq!(run.worker_count, state.config.default_workers.clamp(1, 16));
+
+        // Non-autonomous runs are unaffected: token budget keeps the legacy default.
+        let vec_req = CreateRunRequest {
+            goal: "Vector run".into(),
+            target_testnet_id: Some("tn_a".into()),
+            ..Default::default()
+        };
+        let vrun = create_run(&state, vec_req).unwrap();
+        assert_eq!(vrun.kind, RunKind::Vector);
+        assert_eq!(vrun.token_budget, state.settings().default_token_budget.min(100_000_000));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

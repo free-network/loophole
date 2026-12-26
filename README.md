@@ -60,6 +60,10 @@ pinned tool rootfs), and the latest Freenet source reference:
 ./target/release/freenet-loophole run start "audit the deployed contracts" --mode autonomous --testnet demo
 ./target/release/freenet-loophole run get <run_id>  # goals, agents, tool calls, approvals
 ./target/release/freenet-loophole tools             # agent tool catalog per role
+./target/release/freenet-loophole settings set agent_planner_token_budget unlimited
+./target/release/freenet-loophole settings set agent_worker_token_budget 300000
+./target/release/freenet-loophole subnet status     # sidecar, cluster hash, active runs
+./target/release/freenet-loophole subnet restart    # apply changed LLM/budget settings now
 ```
 
 A DeepSeek/OpenAI-compatible LLM key is required for autonomous runs. Autonomous runs default to
@@ -292,6 +296,25 @@ runtime instead of the deterministic planner:
   a worker), fork (v1: new run copying goals/constraints/open facts/workspace with a fresh
   planner), approval decisions. The run detail UI shows the goal tree, agent tree, recent tool
   calls, pending approvals and the live transcript.
+- **Budgets (user-settable, with unlimited).** Two layers, both editable in **Settings → Agent
+  budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
+  - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`,
+    `agent_planner_token_budget`, `agent_worker_token_budget`, and `agent_planner_max_children`
+    (planner concurrency). `unlimited` (or `0`) omits `max_tokens` / lifts the child cap
+    (`max_children = 4294967295`). Planner/worker budgets are carved by subagent-net (a worker
+    gets at most half of the planner's remaining tokens).
+  - *Default run budgets* for new autonomous runs: `agent_default_token_budget`,
+    `agent_default_max_tool_calls`, `agent_default_max_wall_secs`, `agent_default_max_rounds`,
+    `agent_default_max_agents`.
+  - *Per-run overrides* on `POST /api/runs`, the run form in the UI, and `run start`:
+    `token_budget`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `worker_count`
+    — **`0` means unlimited** (e.g. `freenet-loophole run start "..." --mode autonomous
+    --token-budget 0 --max-tool-calls 0 --workers 0`). Unlimited runs keep going until every goal
+    is closed, a failure occurs, or the operator cancels.
+  - Changing LLM or agent budget settings regenerates the cluster HCL; the sidecar is restarted
+    automatically when no autonomous run is active (otherwise the change applies when it finishes,
+    or use `freenet-loophole subnet restart [--force]` / `POST /api/subnet/restart`).
+    `subnet status` / `GET /api/subnet/status` shows the running cluster hash, agents and active runs.
 
 ## Interfaces
 

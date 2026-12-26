@@ -684,7 +684,8 @@ fn render_markdown(d: &ReportData) -> String {
         md.push_str("## 5.5 Reproducibility\n\n");
         if let Some(r) = &d.run {
             md.push_str(&format!("- Run kind: `{}`; goal mode: `{}`; planner model: `{}`\n", r.kind, r.goal_mode.as_deref().unwrap_or("—"), r.model.as_deref().unwrap_or("—")));
-            md.push_str(&format!("- Network profile: `{}`; nix allowed: `{}`; tool calls: {}; token budget: {}\n", r.network_default.as_deref().unwrap_or("lab+web"), r.allow_nix, d.tool_calls.len(), r.token_budget));
+            let tb = if r.token_budget == 0 { "unlimited".to_string() } else { r.token_budget.to_string() };
+            md.push_str(&format!("- Network profile: `{}`; nix allowed: `{}`; tool calls: {}; token budget: {}\n", r.network_default.as_deref().unwrap_or("lab+web"), r.allow_nix, d.tool_calls.len(), tb));
         }
         if let Some(c) = &d.cluster {
             md.push_str(&format!("- Subnet cluster: version `{}`; hash `{}`; model `{}`; prompts hash `{}`; HCL `{}`\n", c.version.map(|v| v.to_string()).unwrap_or_else(|| "?".into()), md_code(&c.hash), md_cell(&c.model), md_code(&c.prompts_hash), md_code(&c.hcl_path)));

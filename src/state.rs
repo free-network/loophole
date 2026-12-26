@@ -35,6 +35,35 @@ impl RunControl {
     }
 }
 
+/// Default token budgets for the autonomous-run agent types (override in Settings;
+/// `"unlimited"` omits the limit in the generated cluster HCL).
+pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 120_000;
+pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 800_000;
+pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 200_000;
+/// Default run-level budgets for autonomous runs (override in Settings or per run;
+/// 0 / None = unlimited).
+pub const AGENT_RUN_TOKENS_DEFAULT: u64 = 1_200_000;
+pub const AGENT_RUN_TOOL_CALLS_DEFAULT: u32 = 150;
+pub const AGENT_RUN_WALL_SECS_DEFAULT: u64 = 1800;
+pub const AGENT_RUN_ROUNDS_DEFAULT: u32 = 8;
+pub const AGENT_RUN_MAX_AGENTS_DEFAULT: u32 = 8;
+
+/// Parse a budget setting: `"unlimited"` (or `none`/`inf`) → `None`, otherwise a
+/// non-negative integer; unset/unparseable falls back to `default`.
+pub fn parse_budget_setting(raw: Option<String>, default: Option<u64>) -> Option<u64> {
+    match raw {
+        None => default,
+        Some(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "unlimited" | "none" | "inf" | "infinite" | "∞") {
+                None
+            } else {
+                v.parse::<u64>().ok().or(default)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedSettings {
     pub llm_base_url: String,
@@ -47,6 +76,18 @@ pub struct ResolvedSettings {
     pub default_max_steps: u32,
     pub default_token_budget: u32,
     pub freenet_binary: String,
+    /// Autonomous agent-type token budgets (`None` = unlimited).
+    pub agent_goals_token_budget: Option<u64>,
+    pub agent_planner_token_budget: Option<u64>,
+    pub agent_worker_token_budget: Option<u64>,
+    /// Planner `max_children` (`None` = unlimited; HCL u32::MAX).
+    pub agent_planner_max_children: Option<u32>,
+    /// Defaults for new autonomous runs (`None` = unlimited; 0 when applied to a Run).
+    pub agent_default_token_budget: Option<u64>,
+    pub agent_default_max_tool_calls: Option<u32>,
+    pub agent_default_max_wall_secs: Option<u64>,
+    pub agent_default_max_rounds: Option<u32>,
+    pub agent_default_max_agents: Option<u32>,
 }
 
 pub struct AppState {
@@ -164,6 +205,49 @@ impl AppState {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(self.config.default_token_budget),
             freenet_binary: get("freenet_binary").unwrap_or_else(|| self.config.freenet_binary.clone()),
+            agent_goals_token_budget: parse_budget_setting(
+                get("agent_goals_token_budget"),
+                Some(AGENT_GOALS_TOKENS_DEFAULT),
+            )
+            .and_then(|v| if v == 0 { None } else { Some(v) }),
+            agent_planner_token_budget: parse_budget_setting(
+                get("agent_planner_token_budget"),
+                Some(AGENT_PLANNER_TOKENS_DEFAULT),
+            )
+            .and_then(|v| if v == 0 { None } else { Some(v) }),
+            agent_worker_token_budget: parse_budget_setting(
+                get("agent_worker_token_budget"),
+                Some(AGENT_WORKER_TOKENS_DEFAULT),
+            )
+            .and_then(|v| if v == 0 { None } else { Some(v) }),
+            agent_planner_max_children: parse_budget_setting(
+                get("agent_planner_max_children"),
+                Some(self.config.default_workers.clamp(1, 8) as u64),
+            )
+            .and_then(|v| if v == 0 || v >= u32::MAX as u64 { None } else { Some(v as u32) }),
+            agent_default_token_budget: parse_budget_setting(
+                get("agent_default_token_budget"),
+                Some(AGENT_RUN_TOKENS_DEFAULT),
+            ),
+            agent_default_max_tool_calls: parse_budget_setting(
+                get("agent_default_max_tool_calls"),
+                Some(AGENT_RUN_TOOL_CALLS_DEFAULT as u64),
+            )
+            .map(|v| v.min(u32::MAX as u64) as u32),
+            agent_default_max_wall_secs: parse_budget_setting(
+                get("agent_default_max_wall_secs"),
+                Some(AGENT_RUN_WALL_SECS_DEFAULT),
+            ),
+            agent_default_max_rounds: parse_budget_setting(
+                get("agent_default_max_rounds"),
+                Some(AGENT_RUN_ROUNDS_DEFAULT as u64),
+            )
+            .map(|v| v.min(u32::MAX as u64) as u32),
+            agent_default_max_agents: parse_budget_setting(
+                get("agent_default_max_agents"),
+                Some(AGENT_RUN_MAX_AGENTS_DEFAULT as u64),
+            )
+            .map(|v| v.min(u32::MAX as u64) as u32),
         }
     }
 
@@ -328,5 +412,80 @@ impl AppState {
         self.db
             .get_testnet(testnet_id)?
             .ok_or_else(|| anyhow!("unknown testnet {testnet_id}"))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-state-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000_000)
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.assets_dir = dir.join("assets");
+        cfg.skills_dir = dir.join("skills");
+        let state = AppState::new(cfg).unwrap();
+        (state, dir)
+    }
+
+    #[test]
+    fn parse_budget_setting_handles_unlimited_zero_and_garbage() {
+        assert_eq!(parse_budget_setting(None, Some(5)), Some(5));
+        assert_eq!(parse_budget_setting(None, None), None);
+        for word in ["unlimited", "UNLIMITED", " none ", "inf", "infinite", "∞"] {
+            assert_eq!(parse_budget_setting(Some(word.into()), Some(5)), None, "{word}");
+        }
+        assert_eq!(parse_budget_setting(Some("0".into()), Some(5)), Some(0));
+        assert_eq!(parse_budget_setting(Some("42".into()), Some(5)), Some(42));
+        assert_eq!(parse_budget_setting(Some("abc".into()), Some(5)), Some(5));
+    }
+
+    #[test]
+    fn agent_budget_settings_defaults_and_unlimited_overrides() {
+        let (state, dir) = temp_state("budgets");
+        let s = state.settings();
+        assert_eq!(s.agent_goals_token_budget, Some(AGENT_GOALS_TOKENS_DEFAULT));
+        assert_eq!(s.agent_planner_token_budget, Some(AGENT_PLANNER_TOKENS_DEFAULT));
+        assert_eq!(s.agent_worker_token_budget, Some(AGENT_WORKER_TOKENS_DEFAULT));
+        assert_eq!(s.agent_planner_max_children, Some(state.config.default_workers.clamp(1, 8)));
+        assert_eq!(s.agent_default_token_budget, Some(AGENT_RUN_TOKENS_DEFAULT));
+        assert_eq!(s.agent_default_max_tool_calls, Some(AGENT_RUN_TOOL_CALLS_DEFAULT));
+        assert_eq!(s.agent_default_max_wall_secs, Some(AGENT_RUN_WALL_SECS_DEFAULT));
+        assert_eq!(s.agent_default_max_rounds, Some(AGENT_RUN_ROUNDS_DEFAULT));
+        assert_eq!(s.agent_default_max_agents, Some(AGENT_RUN_MAX_AGENTS_DEFAULT));
+
+        // Numeric overrides (0 also means unlimited for token/children settings).
+        state.db.set_setting("agent_goals_token_budget", "250000").unwrap();
+        state.db.set_setting("agent_planner_token_budget", "0").unwrap();
+        state.db.set_setting("agent_worker_token_budget", "unlimited").unwrap();
+        state.db.set_setting("agent_planner_max_children", "unlimited").unwrap();
+        state.db.set_setting("agent_default_token_budget", "unlimited").unwrap();
+        state.db.set_setting("agent_default_max_tool_calls", "0").unwrap();
+        state.db.set_setting("agent_default_max_wall_secs", "3600").unwrap();
+        state.db.set_setting("agent_default_max_rounds", "unlimited").unwrap();
+        state.db.set_setting("agent_default_max_agents", "12").unwrap();
+        let s = state.settings();
+        assert_eq!(s.agent_goals_token_budget, Some(250_000));
+        assert_eq!(s.agent_planner_token_budget, None, "0 token budget = unlimited");
+        assert_eq!(s.agent_worker_token_budget, None, "unlimited word");
+        assert_eq!(s.agent_planner_max_children, None);
+        assert_eq!(s.agent_default_token_budget, None);
+        assert_eq!(s.agent_default_max_tool_calls, Some(0), "run defaults keep 0 = unlimited");
+        assert_eq!(s.agent_default_max_wall_secs, Some(3600));
+        assert_eq!(s.agent_default_max_rounds, None);
+        assert_eq!(s.agent_default_max_agents, Some(12));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
