@@ -1,6 +1,6 @@
 # Security, scope and disclosure
 
-`freenet-artex` is an offensive-security research tool. It is built to prove Freenet contract
+`freenet-loophole` is an offensive-security research tool. It is built to prove Freenet contract
 weaknesses on **isolated test networks**, not to attack the public network.
 
 ## Hard boundaries
@@ -15,7 +15,7 @@ weaknesses on **isolated test networks**, not to attack the public network.
   `CDgn8P42EvMqVnBaA96jDCknHmzS9qceGpLWa2nw1gap`, 0-byte state, random throwaway pubkey whose
   secret was discarded). No existing contract, identity or state was modified; all later runs
   were pinned to private ports. See `research/radica/FINDINGS.md` for the full disclosure.
-- **Fixtures are cloned.** Lab attacks use fresh parameters (`artex-lab` deterministic keys) or
+- **Fixtures are cloned.** Lab attacks use fresh parameters (`loophole-lab` deterministic keys) or
   cloned captured states on the testnet. No deployed Calliope or Radica contract is modified.
 - **Findings require evidence.** A finding is only `confirmed` when a vector oracle observes the
   claim on captured request/response/state evidence. Negative controls and disproven leads are
@@ -32,8 +32,8 @@ The findings in `docs/FINDINGS.md` concern public Freenet contracts and the Free
   and `calliope_board` need a WASM re-key to fix; until then, treat board/thread state as
   attacker-controlled and do not rely on board cap/removal metadata for safety.
 - **Radica** (`github.com/scobru/radica`) has public tasks TASK-060/062/066 already documenting
-  related trust assumptions. The oracle bypasses (FDA-R-01), legacy PoW bypass (FDA-R-04),
-  cross-feed comment replay (FDA-R-05) and shared-log fill (FDA-R-03) should be reported with the
+  related trust assumptions. The oracle bypasses (FDA-R-01), legacy PoW bypass (FDA-R-05),
+  cross-feed comment replay (FDA-R-05B) and shared-log fill (FDA-R-03) should be reported with the
   reproducers in `research/radica/`.
 - **Freenet 1.0.0** host findings are mostly design/trust boundaries (FDA-H-01..08). Report the
   first-install asymmetry and StateAndDelta/coalescing issues to the Freenet maintainers; they are

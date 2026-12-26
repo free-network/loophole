@@ -51,7 +51,7 @@ divergence and tombstones that honest merges cannot remove. `research/calliope/F
 Direct-WASM probe (real general board state + lab-forged additions):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_board.py
 jq -c '{v1:.fda_c03_validate_fake_tombstone_pin, v2:.fda_c03_validate_minimal_fake, ctrl:.fda_c03_control_update_drops_zero_sig, ctrl2:.fda_c03_control_removed_thread_present_invalid}' \
   research/calliope/evidence/board/results.json

@@ -1,4 +1,4 @@
-# Borrow map — subagent-net and artex → freenet-artex
+# Borrow map — subagent-net and artex → freenet-loophole
 
 Extraction reference for the architecture. Paths are in the shared workspace (`/home/maciej/freenet-rev`); the two source trees are `~/plan-ai/subagent-net` and `./artex`. "Adapt" = reimplement the pattern in Rust for this domain (small, no chat machinery); "Copy" = code can be adapted closely with attribution; "Concept" = design only.
 
@@ -12,11 +12,11 @@ Extraction reference for the architecture. Paths are in the shared workspace (`/
 | `freenet-stdlib` 0.12.4 | **LGPL-3.0-only** | crate `Cargo.toml` | dependency only; host 1.0.0 pins 0.12.1 |
 | Calliope WASM / Radica | third-party; not licensed to us here | prior RE artifacts | keep out of git; load from `../target-contract` / `fixtures` with hashes |
 
-**Rules:** adapting subagent-net code → keep MIT copyright/attribution in `NOTICE`/`THIRD_PARTY.md`. artex is AGPL: if freenet-artex is not AGPL, write original skill/report text and reimplement concepts; if freenet-artex is AGPL-3.0-or-later, artex skill prose/method text may be adapted with attribution. Never copy Go code (it would not compile in Rust anyway).
+**Rules:** adapting subagent-net code → keep MIT copyright/attribution in `NOTICE`/`THIRD_PARTY.md`. artex is AGPL: if freenet-loophole is not AGPL, write original skill/report text and reimplement concepts; if freenet-loophole is AGPL-3.0-or-later, artex skill prose/method text may be adapted with attribution. Never copy Go code (it would not compile in Rust anyway).
 
 ## 1. subagent-net — what to take
 
-| Path (LoC) | What it is | Verdict | Mapping in freenet-artex |
+| Path (LoC) | What it is | Verdict | Mapping in freenet-loophole |
 |---|---|---|---|
 | `crates/core/src/agent.rs` (2,452; tests 1,840) | `Agent` fold: `Event` enum (line 244), `Effect` (448), `Phase` (588), `Agent` struct (622), `replay` (745), `apply`/`apply_inner` (1497/1517). Events: `Inbox`, `LlmDelta/Done/Aborted/Failed`, `ToolResult/ToolAborted`, `Approval/ApprovalRequested`, `ChildSpawned/Report`, `PauseRequested`, `Resumed`, `Cancelled`, `Superseded`, `Recovered`, `ToolsLoaded`, `Compacted`. Effects: `CallLlm`, `Compact`, `CallTool`, `RequestApproval`, `AskClient`, `AbortInflight`, `Report`. | **Adapt** (heaviest borrow; ~300–400 lines re-shaped) | `state.rs`: `RunState::apply(RunEvent)->Vec<Effect>`, `replay`, snapshots, pause modes, approvals-as-events, `Recovered`, fork-by-log-prefix. Drop chat/inbox/children/compaction/scripts/MCP. |
 | `DESIGN.md` §Agents (194–400), §APIs (687–720), §Storage (720–738), §Web UI (738–752), §Crates (762–776) | Behavior spec: event-sourced fold; pause table (`safe`/`quick`/`hard`); approvals logged; fork copies log prefix; flight recorder; snapshots every 200 events; SSE notice kinds + `lagged`; roles viewer/operator/admin; SQLite WAL single connection; embedded UI with `rust-embed` + npm-free fallback | **Concept/Adapt** | §5, §7, §8, §10 of ARCHITECTURE.md. Adopt snapshot cadence 200, pause semantics, lagged→resync, approval events, fork semantics, embedded UI. Drop HA/fencing/placement/Postgres. |
@@ -34,7 +34,7 @@ Extraction reference for the architecture. Paths are in the shared workspace (`/
 **Suggested header for adapted code** (example):
 ```rust
 // Adapted from subagent-net (MIT), crates/core/src/agent.rs — Copyright (c) the subagent-net authors.
-// See NOTICE. Reimplemented for freenet-artex's run model; chat/child/scripting machinery removed.
+// See NOTICE. Reimplemented for freenet-loophole's run model; chat/child/scripting machinery removed.
 ```
 
 ## 2. artex — what to take (concepts; prose only if project is AGPL)
@@ -64,4 +64,4 @@ Extraction reference for the architecture. Paths are in the shared workspace (`/
 - **subagent-net** = the *execution substrate*: pure event fold, effects, pause/resume/fork, approvals-as-events, recovery, replay, embedded UI, OpenAI-compatible client, SQLite event/snapshot/blob schema.
 - **artex** = the *security workflow*: dual graph, goal→intent→fact→finding→proof chain, evidence-bound findings with roles and retest, approval gate/scope, skills catalog, report claim checks, UI vocabulary.
 - **Freenet prior RE** = the *domain content*: contract adapters, crafted inputs, oracles, vector catalog (`research/architecture/vector-catalog.md`).
-- **New in freenet-artex** (neither source has it): testnet lifecycle manager + real-node wire evidence, deterministic planner/worker that runs without an LLM, vector registry with machine oracles, sandbox instance materialization with generated owner keys, dual graph over Freenet assets.
+- **New in freenet-loophole** (neither source has it): testnet lifecycle manager + real-node wire evidence, deterministic planner/worker that runs without an LLM, vector registry with machine oracles, sandbox instance materialization with generated owner keys, dual graph over Freenet assets.

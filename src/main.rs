@@ -1,27 +1,27 @@
-//! `freenet-artex` CLI: serve the workbench, run a full demo, or drive a running
+//! `freenet-loophole` CLI: serve the workbench, run a full demo, or drive a running
 //! server over HTTP.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use freenet_artex::config::Config;
-use freenet_artex::model::*;
-use freenet_artex::state::AppState;
-use freenet_artex::{demo, pipeline, presets, server, skills, vectors};
+use freenet_loophole::config::Config;
+use freenet_loophole::model::*;
+use freenet_loophole::state::AppState;
+use freenet_loophole::{demo, pipeline, presets, server, skills, vectors};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
-#[command(name = "freenet-artex", version, about = "Offensive security workbench for Freenet contracts")]
+#[command(name = "freenet-loophole", version, about = "Offensive security workbench for Freenet contracts")]
 struct Cli {
     /// Data directory (SQLite, evidence blobs, imported artifacts, reports).
-    #[arg(long, global = true, env = "ARTEX_DATA_DIR")]
+    #[arg(long, global = true, env = "LOOPHOLE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Address to bind when serving.
-    #[arg(long, global = true, env = "ARTEX_ADDR", default_value = "127.0.0.1:8787")]
+    #[arg(long, global = true, env = "LOOPHOLE_ADDR", default_value = "127.0.0.1:8787")]
     addr: String,
     /// Base URL of a running server for client subcommands.
-    #[arg(long, global = true, env = "ARTEX_URL", default_value = "http://127.0.0.1:8787")]
+    #[arg(long, global = true, env = "LOOPHOLE_URL", default_value = "http://127.0.0.1:8787")]
     server: String,
     #[command(subcommand)]
     cmd: Cmd,
@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,freenet_artex=info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,freenet_loophole=info")),
         )
         .with_target(false)
         .init();
@@ -304,7 +304,7 @@ async fn main() -> Result<()> {
                     peers: Some(peers),
                     binary: None,
                 };
-                let t = freenet_artex::freenet::start_testnet_blocking(&state, req).await?;
+                let t = freenet_loophole::freenet::start_testnet_blocking(&state, req).await?;
                 println!("testnet {} ready at {}", t.id, t.run_root.clone().unwrap_or_default());
                 if demo_run {
                     let ids = parse_csv(&vectors).unwrap_or_else(implemented_vector_ids);
@@ -345,7 +345,7 @@ async fn main() -> Result<()> {
                 binary: None,
             };
             println!("starting embedded testnet (1 gateway + {peers} peers)…");
-            let t = freenet_artex::freenet::start_testnet_blocking(&state, req).await?;
+            let t = freenet_loophole::freenet::start_testnet_blocking(&state, req).await?;
             println!("testnet {} ready at {}", t.id, t.run_root.clone().unwrap_or_default());
             let ids = parse_csv(&vectors).unwrap_or_else(implemented_vector_ids);
             println!("running {} vectors through the agent pipeline…", ids.len());
@@ -379,7 +379,7 @@ async fn main() -> Result<()> {
                 );
             }
             if !no_report {
-                let rep = freenet_artex::report::generate_report(&state, Some(&run.id), None, "md")?;
+                let rep = freenet_loophole::report::generate_report(&state, Some(&run.id), None, "md")?;
                 println!("\nreport: {} ({} bytes)", rep.path, rep.size);
             }
             if serve {

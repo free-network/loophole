@@ -92,7 +92,7 @@ impl AttackEnv {
 /// Everything needed to talk to a hosted contract instance on the nodes.
 #[derive(Debug, Clone)]
 pub struct InstanceCtx {
-    /// artex DB instance id.
+    /// Loophole DB instance id.
     pub db_id: String,
     pub testnet_id: String,
     /// Freenet instance id (base58).

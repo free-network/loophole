@@ -53,7 +53,7 @@ Direct-WASM probe (`research/calliope/scripts/probe_thread.py`; case names in
 `evidence/thread/results.json`):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_thread.py
 jq -c '{fresh_2p32:.fda_c07_validate_fresh_seq_2pow32, fresh_5000:.fda_c07_validate_fresh_first_seq_5000,
         fresh_plus1:.fda_c07_validate_fresh_seq_2pow32_plus1,
@@ -81,7 +81,7 @@ Workbench: catalog vector `calliope.thread-first-put-seq-freeze` is `implemented
 runner in this release); use the probe script or a manual fresh-instance PUT. To reproduce manually:
 import `preset-calliope-thread-lab` with fresh `state_hex` = the 132-byte state (or use the direct harness
 case), PUT to a node that does not host it, then send the `seq=2^32+1` delta and compare state hashes.
-`freenet-artex vector run calliope.thread-first-put-seq-freeze` may report unimplemented — record the
+`freenet-loophole vector run calliope.thread-first-put-seq-freeze` may report unimplemented — record the
 manual evidence instead.
 
 Success: the fresh state validates and is stored with `seq=2^32`; a `max+1` append is filtered (state

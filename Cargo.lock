@@ -737,7 +737,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "freenet-artex"
+name = "freenet-loophole"
 version = "0.1.0"
 dependencies = [
  "anyhow",

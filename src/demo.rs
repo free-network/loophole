@@ -1,5 +1,5 @@
 //! One-time demo bootstrap: curated seed findings from
-//! `assets/seed_findings.json` (or `$ARTEX_SEED_FINDINGS`).
+//! `assets/seed_findings.json` (or `$LOOPHOLE_SEED_FINDINGS`).
 //!
 //! The seed file is optional and flexible: either a JSON array of findings or
 //! an object `{"findings": [...], "welcome_fact": "...", "run_id": "..."}`. Each
@@ -238,7 +238,7 @@ fn finding_from_value(v: &Value, now: &str) -> Option<(Finding, Vec<EvidenceDraf
 }
 
 fn seed_path(state: &AppState) -> PathBuf {
-    if let Ok(p) = std::env::var("ARTEX_SEED_FINDINGS") {
+    if let Ok(p) = std::env::var("LOOPHOLE_SEED_FINDINGS") {
         let p = p.trim();
         if !p.is_empty() {
             return PathBuf::from(p);
@@ -432,7 +432,7 @@ mod tests {
 
     fn temp_state(tag: &str, seed: Option<&str>) -> (Arc<AppState>, PathBuf) {
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("artex-demo-test-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("loophole-demo-test-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         if let Some(s) = seed {

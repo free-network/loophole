@@ -37,8 +37,8 @@ use these layouts (all hex-encoded on the wire):
 | Radica media | `blake3(state)` | raw bytes | immutable |
 
 Lab presets derive params from deterministic keys in `src/keys.rs` (`LAB_OWNER_LABEL`, `VICTIM_LABEL`,
-`PEER_A_LABEL`, `PEER_B_LABEL`): `preset-calliope-board-lab` (slug `artex-lab`), `preset-calliope-thread-lab`
-(tag `@artex-lab`), `preset-radica-feed` (victim pubkey), `preset-radica-log-handles`/`-reports`
+`PEER_A_LABEL`, `PEER_B_LABEL`): `preset-calliope-board-lab` (slug `loophole-lab`), `preset-calliope-thread-lab`
+(tag `@loophole-lab`), `preset-radica-feed` (victim pubkey), `preset-radica-log-handles`/`-reports`
 (`/v1/contract/web/radica/` app path), `preset-radica-log-dm` (`radica/dm/<peerA>:<peerB>|...`). Never use
 production owner keys in a lab; you do not have them.
 

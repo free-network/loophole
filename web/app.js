@@ -1,5 +1,5 @@
 /* ==========================================================================
-   freenet-artex — embedded web console (dependency-free SPA)
+   freenet-loophole — embedded web console (dependency-free SPA)
    --------------------------------------------------------------------------
    Sections:
      1. constants + utilities
@@ -266,7 +266,7 @@ const api = {
       res = await fetch(path, init);
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
-      throw new ApiError('Cannot reach the freenet-artex server. Is it running?', 0, path);
+      throw new ApiError('Cannot reach the freenet-loophole server. Is it running?', 0, path);
     }
     if (!res.ok) {
       let msg = `${res.status} ${res.statusText || 'Request failed'}`;
@@ -306,9 +306,9 @@ const state = {
   feedKeys: new Set(),
   shell: { health: null, testnets: [], counts: null, loadedAt: 0 },
   searchCache: { at: 0, findings: [], vectors: [], runs: [] },
-  findingsView: storeGet('artex.findingsView', 'cards') === 'table' ? 'table' : 'cards',
-  evidenceView: storeGet('artex.evidenceView', 'list') === 'grid' ? 'grid' : 'list',
-  vectorFilter: storeGet('artex.vectorFilter', 'all'),
+  findingsView: storeGet('loophole.findingsView', 'cards') === 'table' ? 'table' : 'cards',
+  evidenceView: storeGet('loophole.evidenceView', 'list') === 'grid' ? 'grid' : 'list',
+  vectorFilter: storeGet('loophole.vectorFilter', 'all'),
   lastVectorResult: null,
 };
 
@@ -1424,13 +1424,13 @@ function updateChrome(route) {
   const crumbs = $('#crumbs');
   if (crumbs) {
     const items = crumbsFor(route);
-    crumbs.innerHTML = `<a class="crumb crumb-root" href="#/" title="Mission control">ARTEX</a>` + items.map((it, i) => {
+    crumbs.innerHTML = `<a class="crumb crumb-root" href="#/" title="Mission control">LOOPHOLE</a>` + items.map((it, i) => {
       const last = i === items.length - 1;
       const label = it.label === route.id ? shortId(it.label, 16) : it.label;
       return `<span class="crumb-sep" aria-hidden="true">${icon('chevron-right')}</span>${it.href && !last ? `<a class="crumb" href="${esc(it.href)}">${esc(label)}</a>` : `<span class="crumb${last ? ' is-current' : ''}" aria-current="${last ? 'page' : 'false'}">${esc(label)}</span>`}`;
     }).join('');
   }
-  document.title = route.name === 'dashboard' ? 'freenet-artex // Mission control' : `${titleFor(route)} · freenet-artex`;
+  document.title = route.name === 'dashboard' ? 'freenet-loophole // Mission control' : `${titleFor(route)} · freenet-loophole`;
 }
 
 function renderNotFound(view, route) {
@@ -2069,7 +2069,7 @@ function updateShellUi() {
   const title = $('#side-status-title');
   if (title) title.textContent = online ? 'System operational' : 'Server unreachable';
   const sub = $('#side-status-sub');
-  if (sub) sub.textContent = health ? `API v${health.version || APP_VERSION_FALLBACK} · ${health.llm_configured ? 'LLM ready' : 'deterministic mode'}` : 'freenet-artex API';
+  if (sub) sub.textContent = health ? `API v${health.version || APP_VERSION_FALLBACK} · ${health.llm_configured ? 'LLM ready' : 'deterministic mode'}` : 'freenet-loophole API';
   const ver = $('#side-version');
   if (ver) ver.textContent = (health && health.version) || APP_VERSION_FALLBACK;
 
@@ -2295,8 +2295,8 @@ function heroHTML(data) {
         <a class="btn btn-ghost btn-lg" href="#/testnet">${icon('network')} Testnet console</a>
       </div>
       <div class="hero-cmds">
-        <button class="cmd" type="button" data-copy="freenet-artex serve --testnet" title="Copy command"><span class="cmd-prompt">$</span> freenet-artex serve --testnet ${icon('copy')}</button>
-        <button class="cmd" type="button" data-copy="freenet-artex demo" title="Copy command"><span class="cmd-prompt">$</span> freenet-artex demo ${icon('copy')}</button>
+        <button class="cmd" type="button" data-copy="freenet-loophole serve --testnet" title="Copy command"><span class="cmd-prompt">$</span> freenet-loophole serve --testnet ${icon('copy')}</button>
+        <button class="cmd" type="button" data-copy="freenet-loophole demo" title="Copy command"><span class="cmd-prompt">$</span> freenet-loophole demo ${icon('copy')}</button>
         <a class="cmd" href="/mcp" target="_blank" rel="noopener" title="MCP JSON-RPC endpoint"><span class="cmd-prompt">MCP</span> /mcp ${icon('external')}</a>
       </div>
     </div>
@@ -2379,7 +2379,7 @@ function howItWorksHTML() {
     { n: '04', icon: 'archive', title: 'Evidence', text: 'Requests, responses, before/after state and notes are captured as blake3 content-addressed blobs.', link: 'Evidence vault', href: '#/evidence' },
     { n: '05', icon: 'shield', title: 'Findings', text: 'Proven results become findings with root cause, steps and remediation. Graph, reports and skills keep the story straight.', link: 'View findings', href: '#/findings' },
   ];
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('book')} How it works</div><div class="panel-title">From goal to evidence-backed finding</div><div class="panel-sub">freenet-artex is an event-sourced pipeline: nothing is claimed without a proof trail.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/skills">${icon('book')} Playbooks</a></div></div>
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('book')} How it works</div><div class="panel-title">From goal to evidence-backed finding</div><div class="panel-sub">freenet-loophole is an event-sourced pipeline: nothing is claimed without a proof trail.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/skills">${icon('book')} Playbooks</a></div></div>
     <div class="how-grid">${steps.map((s) => `<div class="how-step">
       <div class="how-top"><span class="how-icon">${icon(s.icon)}</span><span class="how-num">${s.n}</span></div>
       <div class="how-title">${esc(s.title)}</div>
@@ -2490,7 +2490,7 @@ async function pageDashboard(view, token) {
     data = await fetchDashboard();
   } catch (err) {
     if (!isCurrent(token)) return;
-    view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load mission control', hint: 'The server may still be starting. Check that freenet-artex serve is running, then retry.' })}</div>`;
+    view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load mission control', hint: 'The server may still be starting. Check that freenet-loophole serve is running, then retry.' })}</div>`;
     bindRetry(view, () => renderRoute());
     return;
   }
@@ -4591,7 +4591,7 @@ async function pageFindings(view, token) {
   view.querySelectorAll('[data-findings-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.findingsView = btn.getAttribute('data-findings-view') === 'table' ? 'table' : 'cards';
-      storeSet('artex.findingsView', state.findingsView);
+      storeSet('loophole.findingsView', state.findingsView);
       view.querySelectorAll('[data-findings-view]').forEach((b) => b.classList.toggle('is-active', b === btn));
       renderBody();
     });
@@ -4955,7 +4955,7 @@ async function pageEvidence(view, token, openId) {
   view.querySelectorAll('[data-ev-layout]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.evidenceView = btn.getAttribute('data-ev-layout') === 'grid' ? 'grid' : 'list';
-      storeSet('artex.evidenceView', state.evidenceView);
+      storeSet('loophole.evidenceView', state.evidenceView);
       view.querySelectorAll('[data-ev-layout]').forEach((b) => b.classList.toggle('is-active', b === btn));
       renderBody();
     });

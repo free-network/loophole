@@ -46,7 +46,7 @@ TASK-066 records the ACL as deferred.
 Run the DM/room reproducer (real `log.wasm` + private node):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_dm_room_acl.mjs
 jq -c '.summary' research/radica/evidence/dm-room-acl.json
 jq -c '{A:.A_dm_acl, B:.B_owner_detection, C:.C_eviction, Cn:.C_node}' \

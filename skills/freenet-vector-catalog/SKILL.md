@@ -1,6 +1,6 @@
 ---
 name: freenet-vector-catalog
-description: "Invoke this skill when choosing which freenet-artex vectors to run or report, mapping FDA codes and ids to skills, reading implemented/proven/control status, auditing coverage, or changing the vector catalog and its skills consistently."
+description: "Invoke this skill when choosing which freenet-loophole vectors to run or report, mapping FDA codes and ids to skills, reading implemented/proven/control status, auditing coverage, or changing the vector catalog and its skills consistently."
 category: workflow
 tags: [catalog, vectors, coverage, codes, status, triage, skills, controls]
 vector_ids: []
@@ -26,8 +26,8 @@ class, severity, targets, preconditions, steps, flags (`implemented`, `destructi
 BASE=http://127.0.0.1:8787
 curl -s $BASE/api/vectors | jq -r '.[] | [.code,.id,.severity,.class,.implemented,.skill,(.proven|tostring)] | @tsv'
 curl -s $BASE/api/vectors/calliope.thread-cap-eviction | jq '{id,code,skill,implemented,proven,findings,runs}'
-freenet-artex vector list            # CLI client against a running server
-freenet-artex vector show calliope.thread-cap-eviction
+freenet-loophole vector list            # CLI client against a running server
+freenet-loophole vector show calliope.thread-cap-eviction
 grep -n 'id: "\|code: "\|skill: "\|implemented: ' src/vectors.rs   # source of truth
 ```
 
@@ -113,7 +113,7 @@ Vector metadata lives in `src/vectors.rs`; skills live under `skills/<name>/SKIL
    description;
 4. `docs/SKILLS.md` lists the skill and its vectors;
 5. the running server was reloaded (`POST /api/skills/reload`) and `GET /api/skills/<name>` returns the new
-   body; `freenet-artex skills list` shows the new catalog.
+   body; `freenet-loophole skills list` shows the new catalog.
 
 If only a skill is added/edited, stay inside `skills/**` + `docs/SKILLS.md`; catalog edits are a separate
 change to `src/vectors.rs`.
@@ -143,5 +143,5 @@ change to `src/vectors.rs`.
 
 ## Related
 
-Every per-vector skill, `freenet-testnet-harness`, `artex-pipeline-usage`, `evidence-and-findings`,
+Every per-vector skill, `freenet-testnet-harness`, `loophole-pipeline-usage`, `evidence-and-findings`,
 `exploit-report-authoring`.

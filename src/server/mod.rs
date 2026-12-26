@@ -1003,7 +1003,7 @@ fn mcp_tools() -> Value {
 
 async fn mcp_info() -> Json<Value> {
     Json(json!({
-        "name": "freenet-artex",
+        "name": "freenet-loophole",
         "version": env!("CARGO_PKG_VERSION"),
         "transport": "streamable-http",
         "tools": mcp_tools().as_array().map(|a| a.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>()).unwrap_or_default(),
@@ -1029,7 +1029,7 @@ async fn mcp_rpc(State(state): State<App>, Json(req): Json<Value>) -> Response {
             Ok(json!({
                 "protocolVersion": proto,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "freenet-artex", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "freenet-loophole", "version": env!("CARGO_PKG_VERSION") }
             }))
         }
         "ping" => Ok(json!({})),
@@ -1126,7 +1126,7 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
     let local = listener.local_addr()?;
-    println!("freenet-artex listening on http://{local}");
+    println!("freenet-loophole listening on http://{local}");
     println!("  UI:  http://{local}/");
     println!("  API: http://{local}/api/health");
     println!("  MCP: http://{local}/mcp");

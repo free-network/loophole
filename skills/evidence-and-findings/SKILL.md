@@ -1,6 +1,6 @@
 ---
 name: evidence-and-findings
-description: "Invoke this skill when recording, linking, reviewing or correcting evidence and findings for a freenet-artex run: capturing before/after states, request/response pairs and controls, then confirming, marking false_positive, or importing findings with full provenance."
+description: "Invoke this skill when recording, linking, reviewing or correcting evidence and findings for a freenet-loophole run: capturing before/after states, request/response pairs and controls, then confirming, marking false_positive, or importing findings with full provenance."
 category: workflow
 tags: [evidence, findings, provenance, verification, false-positive, confidence]
 vector_ids: []
@@ -10,7 +10,7 @@ updated_at: 2026-12-26
 
 # Evidence and Findings
 
-A freenet-artex result is only as good as the bytes behind it. This skill defines how to capture evidence,
+A freenet-loophole result is only as good as the bytes behind it. This skill defines how to capture evidence,
 how a finding is constructed, and the review gates that separate a proven exploit from a false positive.
 
 ## When to use
@@ -71,7 +71,7 @@ reproducer or re-checking the cited evidence.
 
 Mark `confirmed` only when all of the following hold:
 
-1. **Real artifact, real acceptance**: the deployed WASM (or `freenet-artex` lab instance of it) accepted
+1. **Real artifact, real acceptance**: the deployed WASM (or `freenet-loophole` lab instance of it) accepted
    the crafted input, or a real node stored it. A local model, a reconstruction, or a rejected update is
    not a proof.
 2. **Before and after**: state hashes for the affected node(s) before and after, plus the response that

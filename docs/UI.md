@@ -1,6 +1,6 @@
-# freenet-artex Web UI
+# freenet-loophole Web UI
 
-The embedded single-page console for **freenet-artex**. It is served by the same Rust
+The embedded single-page console for **freenet-loophole**. It is served by the same Rust
 process as the REST/SSE API, uses no build step, no package manager, no external
 fonts/images/CDNs and no runtime dependencies.
 
@@ -73,7 +73,7 @@ strings are parsed into `state.route.query`; all ids in links are
   findings (hot when critical > 0), evidence; system-status pill + version + MCP
   hint. Collapses to an icon rail at ≤1120 px; becomes an off-canvas drawer with
   scrim + hamburger at ≤760 px.
-- **Topbar**: breadcrumbs (`ARTEX › …`), global search with `/` shortcut, live
+- **Topbar**: breadcrumbs (`LOOPHOLE › …`), global search with `/` shortcut, live
   testnet indicator chip (links to `#/testnet`), SSE live dot/label, refresh
   button (`R`), "New run" button.
 - **Global search**: quick-jump list on empty focus; searches findings (code/title/
@@ -197,7 +197,7 @@ tables scroll inside `.rep-csv-wrap`.
 ## 3. Data dependencies & payload handling
 
 All requests go through `api.request()`: JSON in/out, `{error}` extraction for
-non-2xx, network failures mapped to a friendly "Cannot reach the freenet-artex
+non-2xx, network failures mapped to a friendly "Cannot reach the freenet-loophole
 server" error. Every page owns its loading skeleton, error state with **Retry**,
 and empty state with a call-to-action. Partial/404 responses degrade gracefully
 (see "Defensive normalization" below).
@@ -378,8 +378,8 @@ preferences, last vector result. Nothing sensitive is stored.
 
 `localStorage` keys (best-effort, wrapped in try/catch):
 
-- `artex.findingsView` — `cards` | `table`
-- `artex.evidenceView` — `list` | `grid`
+- `loophole.findingsView` — `cards` | `table`
+- `loophole.evidenceView` — `list` | `grid`
 
 Per-page state (filters, selection, tabs, graph transform/selection, form drafts,
 logs tail, report preview tab) lives in page closures and is discarded on
@@ -457,7 +457,7 @@ The UI was exercised in headless Chromium via Playwright at 1440×1000, 1024×90
   viewer, SSE toast/auto-refresh, triage, graph pan/zoom/select/filter, search,
   keyboard shortcuts, defensive 404s and mobile overflow — zero console/page
   errors.
-- **Real server** (built `target/debug/freenet-artex`, 30 vectors / 25 skills / 12
+- **Real server** (built `target/debug/freenet-loophole`, 30 vectors / 25 skills / 12
   seed findings / 11 artifacts): **38/38** UI checks with the current static files
   proxied over the real API — dashboard, vectors, findings, evidence viewer,
   graph → finding navigation, skills, report generation + 29 KB markdown preview,

@@ -47,7 +47,7 @@ filled state wins the handle (TASK-060's oracle cannot help).
 Run the node + direct-WASM reproducer:
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_shared_log_fill.mjs
 jq -c '.summary' research/radica/evidence/shared-log-fill.json
 jq -c '.direct_wasm | {entries,state_bytes,validate_10000_valid,validate_10001_with_attestation,control_v2_without_pow_valid,build_ms}' \

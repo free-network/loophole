@@ -51,7 +51,7 @@ marks it High — reconcile before reporting).
 Direct-WASM probe on the real general board state:
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_board.py     # or: bash research/calliope/scripts/run_all.sh
 jq -c '{flood:.fda_c02_flood_check, legit:.fda_c02_legit_after_flood_check,
         pin_ev:.fda_c02_trim_pin_evicted_thread, pin_abs:.fda_c02_trim_pin_absent_thread,
@@ -85,7 +85,7 @@ BASE=http://127.0.0.1:8787
 TN=$(curl -s $BASE/api/testnets | jq -r '.[]|select(.status=="running")|.id'|head -1)
 curl -s -X POST $BASE/api/vectors/calliope.board-cap-freeze/run \
   -H 'content-type: application/json' -d '{"testnet_id":"'"$TN"'"}' | jq
-# CLI: freenet-artex vector run calliope.board-cap-freeze
+# CLI: freenet-loophole vector run calliope.board-cap-freeze
 ```
 
 Success: the flooded state has 150 threads, none of the original 43, and 0 removals/pins, `validate` Valid;

@@ -47,7 +47,7 @@ the future entry also ranks newest for eviction.
 Run the node + direct-WASM reproducer:
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_future_divergence.mjs
 jq -c '.summary' research/radica/evidence/future-divergence.json
 ```

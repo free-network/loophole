@@ -48,7 +48,7 @@ the genuine record with the same timestamp/signature cannot replace it.
 Run the profile section of the legacy-feed reproducer and inspect the deployed wasm:
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_feed_legacy.mjs
 jq -c '.checks.profile' research/radica/evidence/feed-legacy.json
 

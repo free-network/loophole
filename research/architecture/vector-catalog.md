@@ -1,7 +1,7 @@
-# freenet-artex — attack vector catalog (implementation reference)
+# freenet-loophole — attack vector catalog (implementation reference)
 
 Companion to `docs/ARCHITECTURE.md` §6.6. This is the concrete list implementation agents can turn into `Vector` structs.
-**Basis:** `RE` = proven in the prior Calliope reverse-engineering (`/home/maciej/freenet-rev/REPORT.md`, `analysis/{board,thread,web,blob}/REPORT.md`); `H` = hypothesis to prove on the testnet; `AUDIT` = pending `research/radica/FINDINGS.md` / `research/host/FINDINGS.md`. Prior probes used freenet-stdlib 0.8.5 contracts on a local node; freenet-artex re-proves everything on `freenet` 1.0.0 testnet and records fresh evidence. Do not copy "confirmed" claims into findings without the oracle passing.
+**Basis:** `RE` = proven in the prior Calliope reverse-engineering (`/home/maciej/freenet-rev/REPORT.md`, `analysis/{board,thread,web,blob}/REPORT.md`); `H` = hypothesis to prove on the testnet; `AUDIT` = pending `research/radica/FINDINGS.md` / `research/host/FINDINGS.md`. Prior probes used freenet-stdlib 0.8.5 contracts on a local node; freenet-loophole re-proves everything on `freenet` 1.0.0 testnet and records fresh evidence. Do not copy "confirmed" claims into findings without the oracle passing.
 
 All vectors return `VectorOutcome { verdict, oracle, facts, findings, follow_ups, notes }` and must produce `baseline` + `attack` + `result` (+ `environment`) evidence. `NotExploitable` is a valid, valuable outcome (coverage + counterevidence).
 
@@ -104,7 +104,7 @@ From the task brief + prior context: PUT vs UPDATE validation asymmetry, `__frnt
 | `board_general.state` + `board_general_params.bin` | `target-contract/` | CB-META-OVERWRITE, CB-UNAUTH-APPEND baseline; clone tests |
 | `thread_*.state`, `thread_*_params.bin` | `target-contract/` | CT baselines |
 | probe states (`th_*.bin`, `board_*.state`, `sigprobe_*`) | `target-contract/` | crafting cross-checks |
-| prior test scripts/oracles | `analysis/{board,thread,web,blob}/tests/` | reference expectations (do not treat as freenet-artex evidence) |
+| prior test scripts/oracles | `analysis/{board,thread,web,blob}/tests/` | reference expectations (do not treat as freenet-loophole evidence) |
 
 `fixtures/manifest.json` must list source path, sha256 + blake3, and licensing note. Do not commit third-party wasm without permission (see architecture §3.3/§13.3); `scripts/fixtures.sh` populates from `../target-contract` + `../reconstructed` and verifies hashes.
 

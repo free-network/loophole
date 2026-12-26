@@ -1,4 +1,4 @@
-//! Shared API/domain types for freenet-artex.
+//! Shared API/domain types for freenet-loophole.
 //!
 //! The data model follows two ideas borrowed from subagent-net and ARTeX:
 //! * every run is an event-sourced agent execution (`Run` -> `Agent` -> `AgentEvent`), and

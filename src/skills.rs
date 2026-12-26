@@ -572,7 +572,7 @@ fn is_core_skill(skill: &SkillInfo) -> bool {
                 | "evidence-and-finding-quality"
                 | "exploit-report-authoring"
                 | "finding-report-writing"
-                | "artex-pipeline-usage"
+                | "loophole-pipeline-usage"
                 | "freenet-vector-catalog"
                 | "freenet-testnet-harness"
                 | "mcp-and-api-driving"
@@ -688,7 +688,7 @@ mod tests {
     fn temp_skills_dir(tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "artex-skills-test-{tag}-{}-{n}",
+            "loophole-skills-test-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

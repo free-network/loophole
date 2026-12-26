@@ -7,12 +7,12 @@
 use anyhow::{anyhow, Result};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 
-pub const LAB_OWNER_LABEL: &str = "freenet-artex:lab-owner:v1";
-pub const VICTIM_LABEL: &str = "freenet-artex:victim:v1";
-pub const ATTACKER_LABEL: &str = "freenet-artex:attacker:v1";
-pub const PEER_A_LABEL: &str = "freenet-artex:peer-a:v1";
-pub const PEER_B_LABEL: &str = "freenet-artex:peer-b:v1";
-pub const PEER_C_LABEL: &str = "freenet-artex:peer-c:v1";
+pub const LAB_OWNER_LABEL: &str = "freenet-loophole:lab-owner:v1";
+pub const VICTIM_LABEL: &str = "freenet-loophole:victim:v1";
+pub const ATTACKER_LABEL: &str = "freenet-loophole:attacker:v1";
+pub const PEER_A_LABEL: &str = "freenet-loophole:peer-a:v1";
+pub const PEER_B_LABEL: &str = "freenet-loophole:peer-b:v1";
+pub const PEER_C_LABEL: &str = "freenet-loophole:peer-c:v1";
 
 pub fn signing_key(label: &str) -> SigningKey {
     let h = blake3::hash(label.as_bytes());

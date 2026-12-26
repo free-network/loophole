@@ -1,9 +1,0 @@
-# Host-local OpenSSL build/runtime paths for the Nix-provided OpenSSL 3.5.9.
-# libssh2 (pulled in by freenet-test-network's SSH backend) links dynamically.
-[env]
-OPENSSL_DIR = "/nix/store/362xghh6d8whkm1zhz7ifl6377agnycz-openssl-3.5.9-dev"
-OPENSSL_INCLUDE_DIR = "/nix/store/362xghh6d8whkm1zhz7ifl6377agnycz-openssl-3.5.9-dev/include"
-OPENSSL_LIB_DIR = "/nix/store/3h4ifcg10i9j0kj5c0cmas23v15pc7cl-openssl-3.5.9/lib"
-
-[target.'cfg(target_os = "linux")']
-rustflags = ["-C", "link-arg=-Wl,-rpath,/nix/store/3h4ifcg10i9j0kj5c0cmas23v15pc7cl-openssl-3.5.9/lib"]

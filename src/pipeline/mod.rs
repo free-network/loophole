@@ -3,7 +3,7 @@
 //!
 //! A run is event-sourced: the agent event log is the source of truth and the
 //! `runs` / `intents` / `agents` / `findings` / `facts` rows are projections
-//! kept in sync as events are committed. The flow is the artex chain adapted to
+//! kept in sync as events are committed. The flow is the ARTeX chain adapted to
 //! Freenet:
 //!
 //! ```text
@@ -1147,7 +1147,7 @@ mod tests {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "artex-pipeline-test-{tag}-{}-{n}",
+            "loophole-pipeline-test-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

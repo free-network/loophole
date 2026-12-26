@@ -271,7 +271,7 @@ pub fn build_planner_messages(
     max_intents: usize,
 ) -> Vec<ChatMessage> {
     let system = format!(
-        "You are the planning agent for freenet-artex, an offensive-security workbench for Freenet contracts. \
+        "You are the planning agent for freenet-loophole, an offensive-security workbench for Freenet contracts. \
 Your only job is to choose which attack vectors (intents) workers should execute for the operator's goal, using the \
 provided vector catalog and skills library.\n\n\
 Hard rules:\n\

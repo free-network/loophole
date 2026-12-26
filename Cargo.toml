@@ -1,10 +1,12 @@
 [package]
-name = "freenet-artex"
+name = "freenet-loophole"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Offensive security pipeline for Freenet contracts: multi-node testnet, exploit vectors, agent orchestration, evidence graph and web UI."
-default-run = "freenet-artex"
+repository = "https://github.com/free-network/loophole"
+homepage = "https://github.com/free-network/loophole"
+default-run = "freenet-loophole"
 
 [dependencies]
 anyhow = "1"

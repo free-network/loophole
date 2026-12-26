@@ -1,4 +1,4 @@
-# freenet-artex — findings
+# freenet-loophole — findings
 
 **Assessment date:** 2026-12-26
 **Targets:** Calliope contracts (recovered from site `DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH`), Radica contracts
@@ -64,7 +64,7 @@ class and source artifacts under `research/`.
 
 Raw evidence, scripts and reproduction commands: `research/calliope/`, `research/radica/`,
 `research/host/`. Finding details produced by live runs are also stored in the app DB and can be
-exported in `docs/`-style Markdown/JSON/CSV from `freenet-artex report generate` or the UI.
+exported in `docs/`-style Markdown/JSON/CSV from `freenet-loophole report generate` or the UI.
 
 ---
 
@@ -409,21 +409,21 @@ for probes. Key points:
 
 ## Live verification (2026-12-26)
 
-- **End-to-end demo:** `freenet-artex demo --serve --peers 2` (release binary 18 MB, fresh data
+- **End-to-end demo:** `freenet-loophole demo --serve --peers 2` (release binary 18 MB, fresh data
   directory) ran **18/18 executable vectors** through the agent pipeline as run
-  `run_26e9e16b009d`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
-  facts, 140 events, and a **175,670-byte** Markdown report (`docs/reports/demo-report.md`;
-  original under `data/reports/`). The daemon then served the UI with the live 3-node testnet;
-  smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log instances hosted on
-  all 3 nodes**.
+  `run_03f7940093b1`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
+  facts, 140 events, and a **175,734-byte** Markdown report (`docs/reports/demo-report.md`;
+  original under `data/reports/`). The daemon then served the UI with the live 3-node testnet
+  (`tn_cacbd18da2cc`); smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log
+  instances hosted on all 3 nodes**.
 - **Seed findings:** 12 additional code-proven/research findings (host FDA-H-01..09, Radica
   R-07/R-08/R-09) are imported as `open`/research-seed, so the UI shows 30 findings total
   (2 critical, 8 high, 8 medium, 5 low, 7 info) without misrepresenting host code proofs as live
   replays.
 - **UI:** headless Chromium (1600x1100) loaded dashboard, findings, attack lab, testnet, graph,
-  skills and run detail with **zero console/page errors**; screenshots in `docs/screenshots/`.
-  `/api/findings` is 277 KB and `/api/dashboard` 161 KB (after stripping evidence blobs from
-  stored finding results), both <50 ms.
+  skills, reports and run detail with **zero console/page errors** and no old-brand text;
+  screenshots in `docs/screenshots/`. `/api/findings` is 277 KB and `/api/dashboard` 168 KB
+  (after stripping evidence blobs from stored finding results), both <50 ms.
 - **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)`
   returned FDA-C-02 and FDA-R-07.
 - **Tests:** `cargo test --lib` → 59 passed, 0 failed, 3 ignored; 18/18 attack runner sweep
@@ -433,7 +433,7 @@ for probes. Key points:
 
 ```bash
 # one-command isolated testnet + full vector sweep + report
-cd freenet-artex && cargo run --release -- demo
+cd loophole && cargo run --release -- demo
 # or drive it yourself
 cargo run --release -- serve --testnet --peers 2
 curl -s http://127.0.0.1:8787/api/vectors | jq '.[] | select(.proven) | {code,id,title}'

@@ -5,12 +5,12 @@
 //!
 //! Usage (slow; ignored by default):
 //! ```text
-//! ARTEX_TEST_VECTORS="calliope.thread-cap-eviction,calliope.board-cap-freeze" \
+//! LOOPHOLE_TEST_VECTORS="calliope.thread-cap-eviction,calliope.board-cap-freeze" \
 //!   cargo test --lib attacks::runner -- --ignored --nocapture
 //! ```
-//! Env: `ARTEX_TEST_VECTORS` (comma-separated; default all executable), `ARTEX_TEST_PARAMS`
-//! (JSON object), `ARTEX_TEST_GATEWAYS`, `ARTEX_TEST_PEERS`, `ARTEX_TEST_DATA_DIR`,
-//! `ARTEX_TEST_KEEP` (keep testnet data dirs).
+//! Env: `LOOPHOLE_TEST_VECTORS` (comma-separated; default all executable), `LOOPHOLE_TEST_PARAMS`
+//! (JSON object), `LOOPHOLE_TEST_GATEWAYS`, `LOOPHOLE_TEST_PEERS`, `LOOPHOLE_TEST_DATA_DIR`,
+//! `LOOPHOLE_TEST_KEEP` (keep testnet data dirs).
 
 use crate::config::Config;
 use crate::model::*;
@@ -44,29 +44,29 @@ fn executable_vectors() -> Vec<&'static str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore]
 async fn run_attacks() {
-    let data_dir = std::env::var("ARTEX_TEST_DATA_DIR").unwrap_or_else(|_| {
+    let data_dir = std::env::var("LOOPHOLE_TEST_DATA_DIR").unwrap_or_else(|_| {
         format!(
             "{}/target/runner-data/{}",
             env!("CARGO_MANIFEST_DIR"),
             chrono::Utc::now().format("%Y%m%d-%H%M%S")
         )
     });
-    std::env::set_var("ARTEX_DATA_DIR", &data_dir);
+    std::env::set_var("LOOPHOLE_DATA_DIR", &data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
     let config = Config::from_env();
     let state = AppState::new(config).expect("state");
     presets::seed(&state).expect("seed presets");
 
-    let wanted: Vec<String> = match std::env::var("ARTEX_TEST_VECTORS") {
+    let wanted: Vec<String> = match std::env::var("LOOPHOLE_TEST_VECTORS") {
         Ok(s) if !s.trim().is_empty() => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         _ => executable_vectors().iter().map(|s| s.to_string()).collect(),
     };
-    let params: Value = std::env::var("ARTEX_TEST_PARAMS")
+    let params: Value = std::env::var("LOOPHOLE_TEST_PARAMS")
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
-    let gateways: usize = std::env::var("ARTEX_TEST_GATEWAYS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
-    let peers: usize = std::env::var("ARTEX_TEST_PEERS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let gateways: usize = std::env::var("LOOPHOLE_TEST_GATEWAYS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let peers: usize = std::env::var("LOOPHOLE_TEST_PEERS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
 
     eprintln!("[runner] data_dir={data_dir} vectors={wanted:?}");
     let started = std::time::Instant::now();
@@ -165,7 +165,7 @@ async fn run_attacks() {
         "[runner] done: proven={passed} not_proven={failed} errors={errors} total_elapsed={:?}",
         started.elapsed()
     );
-    if std::env::var("ARTEX_TEST_KEEP").is_err() {
+    if std::env::var("LOOPHOLE_TEST_KEEP").is_err() {
         let _ = crate::freenet::stop_testnet(&state, &testnet.id).await;
     }
     assert_eq!(errors, 0, "some vectors errored");
@@ -178,14 +178,14 @@ async fn run_attacks() {
 #[ignore]
 async fn api_lifecycle() {
     use base64::Engine as _;
-    let data_dir = std::env::var("ARTEX_TEST_DATA_DIR").unwrap_or_else(|_| {
+    let data_dir = std::env::var("LOOPHOLE_TEST_DATA_DIR").unwrap_or_else(|_| {
         format!(
             "{}/target/runner-data/api-{}",
             env!("CARGO_MANIFEST_DIR"),
             chrono::Utc::now().format("%Y%m%d-%H%M%S")
         )
     });
-    std::env::set_var("ARTEX_DATA_DIR", &data_dir);
+    std::env::set_var("LOOPHOLE_DATA_DIR", &data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
     let state = AppState::new(Config::from_env()).expect("state");
     presets::seed(&state).expect("seed presets");
@@ -339,14 +339,14 @@ async fn snapshot_state_len(state: &std::sync::Arc<AppState>, instance_id: &str)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn resolve_and_explicit_instance() {
-    let data_dir = std::env::var("ARTEX_TEST_DATA_DIR").unwrap_or_else(|_| {
+    let data_dir = std::env::var("LOOPHOLE_TEST_DATA_DIR").unwrap_or_else(|_| {
         format!(
             "{}/target/runner-data/resolve-{}",
             env!("CARGO_MANIFEST_DIR"),
             chrono::Utc::now().format("%Y%m%d-%H%M%S")
         )
     });
-    std::env::set_var("ARTEX_DATA_DIR", &data_dir);
+    std::env::set_var("LOOPHOLE_DATA_DIR", &data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
     let state = AppState::new(Config::from_env()).expect("state");
     presets::seed(&state).expect("seed presets");

@@ -73,7 +73,7 @@ pub async fn control_blob_immutability(
     let mut steps = Vec::new();
 
     // Lab blob: arbitrary bytes; params = blake3(state). Unique per run -> fresh instance.
-    let blob = format!("artex-blob-fixture:{unique}:immutable-content-v1").into_bytes();
+    let blob = format!("loophole-blob-fixture:{unique}:immutable-content-v1").into_bytes();
     let params = blake3::hash(&blob).as_bytes().to_vec();
     let params_hex = hex::encode(&params);
 
@@ -149,7 +149,7 @@ pub async fn control_blob_immutability(
     ));
 
     // 3) Correct state under wrong params on a fresh instance -> first PUT must be rejected.
-    let wrong_params_blob = format!("artex-blob-fixture:{unique}:other-content-v1").into_bytes();
+    let wrong_params_blob = format!("loophole-blob-fixture:{unique}:other-content-v1").into_bytes();
     let wrong_params = blake3::hash(&wrong_params_blob).as_bytes().to_vec();
     let wrong_params_hex = hex::encode(&wrong_params);
     let wrong_state_hex = hex::encode(&blob);
@@ -301,10 +301,10 @@ pub async fn control_web_signature(
 
     // Fresh lab signing key: params = 32-byte ed25519 public key. The real web wasm treats the
     // web section as opaque bytes, so lab payload bytes exercise the same signature/version code.
-    let key_label = format!("freenet-artex:web-owner:{unique}");
+    let key_label = format!("freenet-loophole:web-owner:{unique}");
     let params = keys::pubkey_bytes(&key_label).to_vec();
     let params_hex = hex::encode(&params);
-    let web_v1 = format!("artex-web-fixture:{unique}:v1").into_bytes();
+    let web_v1 = format!("loophole-web-fixture:{unique}:v1").into_bytes();
     let state_v1000 = build_web_state(1000, &web_v1, &key_label)?;
 
     let inst = fresh_instance(
@@ -336,7 +336,7 @@ pub async fn control_web_signature(
     ));
 
     // 1) Same version update (different valid web, signed) -> "must be higher".
-    let web_same = format!("artex-web-fixture:{unique}:v1-alt").into_bytes();
+    let web_same = format!("loophole-web-fixture:{unique}:v1-alt").into_bytes();
     let state_same_version = build_web_state(1000, &web_same, &key_label)?;
     let same_req = request_payload(
         "UpdateData::State",
@@ -359,7 +359,7 @@ pub async fn control_web_signature(
     ));
 
     // 2) Lower version (999) signed -> "must be higher" (rollback refused).
-    let web_low = format!("artex-web-fixture:{unique}:v0").into_bytes();
+    let web_low = format!("loophole-web-fixture:{unique}:v0").into_bytes();
     let state_v999 = build_web_state(999, &web_low, &key_label)?;
     let low_reply = send_update(&inst, node, "state", &state_v999, BIG_TIMEOUT).await?;
     let low_error = low_reply.error.clone().unwrap_or_default();
@@ -373,7 +373,7 @@ pub async fn control_web_signature(
     ));
 
     // 3) Valid higher version (1001) -> accepted (monotonic bump works).
-    let web_v2 = format!("artex-web-fixture:{unique}:v2").into_bytes();
+    let web_v2 = format!("loophole-web-fixture:{unique}:v2").into_bytes();
     let state_v1001 = build_web_state(1001, &web_v2, &key_label)?;
     let up_reply = send_update(&inst, node, "state", &state_v1001, BIG_TIMEOUT).await?;
     let up_error = up_reply.error.clone().unwrap_or_default();
@@ -425,9 +425,9 @@ pub async fn control_web_signature(
     ));
 
     // 5) Tampered state on a fresh instance (fresh key) -> first PUT rejected by validate_state.
-    let fresh_key_label = format!("freenet-artex:web-owner-tampered:{unique}");
+    let fresh_key_label = format!("freenet-loophole:web-owner-tampered:{unique}");
     let fresh_params = keys::pubkey_bytes(&fresh_key_label).to_vec();
-    let original_web = format!("artex-web-fixture:{unique}:tamper-target").into_bytes();
+    let original_web = format!("loophole-web-fixture:{unique}:tamper-target").into_bytes();
     let valid_state = build_web_state(1000, &original_web, &fresh_key_label)?;
     let mut tampered_state = valid_state.clone();
     let tmlen = u64::from_be_bytes(tampered_state[..8].try_into().unwrap()) as usize;

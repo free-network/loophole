@@ -341,7 +341,7 @@ impl FeedState {
 /// per run without changing any signatures (none of the feed messages bind params).
 pub fn feed_params(owner_label: &str, unique: &str) -> Vec<u8> {
     let mut p = keys::pubkey_bytes(owner_label).to_vec();
-    p.extend_from_slice(format!("/v1/contract/web/artex-{unique}/").as_bytes());
+    p.extend_from_slice(format!("/v1/contract/web/loophole-{unique}/").as_bytes());
     p
 }
 
@@ -1200,7 +1200,7 @@ pub fn attestation_entry(attester_label: &str, params_hex: &str, att: &HandleAtt
 /// `owner + id`; with equal id prefixes the pubkey decides). Mirrors the repro's `keyBefore`.
 pub fn grind_key_before(bound_hex: &str, id: &str) -> (String, String, String) {
     for i in 1u32..200_000 {
-        let label = format!("freenet-artex:attacker-grind:{i}");
+        let label = format!("freenet-loophole:attacker-grind:{i}");
         let pk = keys::pubkey_hex(&label);
         if pk.as_str() < bound_hex {
             return (label, pk, id.to_string());

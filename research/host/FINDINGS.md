@@ -1,12 +1,12 @@
 # Host-layer audit — Freenet 1.0.0 (`freenet-core`)
 
-Task: task-3 — audit host execution/order/trust surfaces for the freenet-artex
+Task: task-3 — audit host execution/order/trust surfaces for the freenet-loophole
 contract-vector tool.
 
 - Scope owner: host-auditor.
 - Workspace: `/home/maciej/freenet-rev/freenet-core` (HEAD `3e3f24cb4`), installed
   binary `freenet 1.0.0` (not restarted or probed on 7509).
-- Write scope honoured: only `freenet-artex/research/host/**` was written.
+- Write scope honoured: only `freenet-loophole/research/host/**` was written.
 - **No live network node (7509) was touched.** No local test network was started
   during this pass (disk was at ENOSPC for part of the window; time-boxed).
   Evidence classes are labelled explicitly below:
@@ -927,7 +927,7 @@ performed here). All residual items are design-level, not proven exploits.
 ## 5. How to verify cheaply (next 30–60 min, private ports only)
 
 Use ports `7539+` / `31380+`, never 7509. A 1 gateway + 2 peers test network can
-be started from `freenet-artex/probes/net-spike` (or a copy under
+be started from `freenet-loophole/probes/net-spike` (or a copy under
 `research/host/`); target wasm packaging helper exists in
 `target-contract/` (`pkg_board.wasm` + params/state fixtures, `fdev`). Probes
 and expected observations are in `TOOL_CHECKS.md`.

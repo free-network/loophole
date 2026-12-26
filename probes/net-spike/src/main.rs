@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let bin = std::env::var("FREENET_BIN").unwrap_or_else(|_| "/home/maciej/.local/bin/freenet".into());
+    let bin = std::env::var("FREENET_BIN").unwrap_or_else(|_| "freenet".into());
     println!("starting 1 gateway + 2 peers with {bin}");
     let net = TestNetwork::builder()
         .gateways(1)

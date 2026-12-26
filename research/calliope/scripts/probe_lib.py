@@ -16,7 +16,7 @@ import sys
 import time
 
 ROOT = '/home/maciej/freenet-rev'
-BASE = ROOT + '/freenet-artex/research/calliope'
+BASE = ROOT + '/freenet-loophole/research/calliope'
 EVID = BASE + '/evidence'
 KEYS = BASE + '/keys'
 B3 = BASE + '/scripts/b3cli-bin'

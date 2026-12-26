@@ -1414,7 +1414,7 @@ pub async fn control_thread_state_merge_parity(
     let empty_zero_c = empty_zero.clone();
     let add_c = add.clone();
     let rem_state_c = rem_state.clone();
-    let aux = with_aux_testnet(state, "artex-parity-aux", |aux| async move {
+    let aux = with_aux_testnet(state, "loophole-parity-aux", |aux| async move {
         let d_inst = fresh_instance(
             &state,
             &aux.id,
@@ -1676,7 +1676,7 @@ pub async fn attack_board_equal_bump(
     let state_a_c = state_a.clone();
     let params_hex_c = params_hex.clone();
     let summary_a_c = summary_a.clone();
-    let aux = with_aux_testnet(state, "artex-equal-bump-aux", |aux| async move {
+    let aux = with_aux_testnet(state, "loophole-equal-bump-aux", |aux| async move {
         let inst_b = fresh_instance(
             &state,
             &aux.id,

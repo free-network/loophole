@@ -51,7 +51,7 @@ attacker's key is the only cost.)
 Run the feed legacy reproducer (real `contract.wasm`, plus fdev node checks):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_feed_legacy.mjs
 jq -c '.checks.pow_bypass' research/radica/evidence/feed-legacy.json
 jq -c '.checks.node | {update_replay_legacy, update_replay_v3_control, update_replay_legacy_like_control}' \

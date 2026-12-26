@@ -1,4 +1,4 @@
-//! freenet-artex: offensive security workbench for Freenet contracts.
+//! freenet-loophole: offensive security workbench for Freenet contracts.
 //!
 //! The implementation is intentionally one crate with clear module boundaries:
 //! * core domain + SQLite: `model`, `db`, `state`, `config`, `keys`, `presets`, `vectors`

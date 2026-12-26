@@ -93,7 +93,7 @@ pub fn create_testnet_record(state: &AppState, req: &StartTestnetRequest) -> Tes
 
 fn set_testnet_base_dir(state: &AppState) {
     // Node data directories are large-ish and /tmp is frequently under pressure on the lab
-    // host; keep them under the artex data dir unless the operator chose a location.
+    // host; keep them under the loophole data dir unless the operator chose a location.
     if std::env::var_os("FREENET_TEST_NETWORK_BASE_DIR").is_none() {
         let base = state.config.data_dir.join("testnets");
         let _ = std::fs::create_dir_all(&base);

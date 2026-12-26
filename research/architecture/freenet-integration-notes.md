@@ -103,7 +103,7 @@ Contract identity math (consistent across prior RE; confirm on node):
 - `cleanup_old_runs` keeps only the 5 newest run roots in the base dir — after 6 testnets, older evidence dirs may vanish; never rely on run_root for evidence (copy blobs/logs into CAS).
 - `TestNetwork` is not `Clone`; build takes seconds; stop = drop; whole-network restart only. Map `POST /api/testnets/{id}/stop` to dropping/actor reset and marking nodes offline.
 - Orphan processes after a crash: no PDEATHSIG; on startup, read previous testnets/nodes (ports/data dirs) and check `is_running` via WS ping; mark stopped; optional cleanup by matching `freenet` processes whose `--data-dir` is under our recorded `run_root` (never blanket `pkill freenet` — a user's 7509 node may be running).
-- External node guard: `read_only` default true for `role='external'`; `NodeBackend` refuses PUT/UPDATE on read-only nodes; hard deny for ws port 7509 unless `ARTEX_ALLOW_LIVE_MUTATION=1` + scope + approval. Never send `Authenticate`/tokens to unknown nodes.
+- External node guard: `read_only` default true for `role='external'`; `NodeBackend` refuses PUT/UPDATE on read-only nodes; hard deny for ws port 7509 unless `LOOPHOLE_ALLOW_LIVE_MUTATION=1` + scope + approval. Never send `Authenticate`/tokens to unknown nodes.
 - Node 1.0.0's `--network-address`/`--network-port`/`--public-network-*` args and `--skip-load-from-network` are handled by the crate; don't duplicate them. Use `.extra_args_all()`/`.peer_extra_args()` only for host-level experiments.
 - Node logs: `TestPeer::read_logs()` returns `Vec<LogEntry>`; `log_path()` is `data_dir/peer.log`; read directly/tail for the UI.
 

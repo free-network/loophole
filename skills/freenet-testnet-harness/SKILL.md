@@ -1,6 +1,6 @@
 ---
 name: freenet-testnet-harness
-description: "Invoke this skill when starting, verifying, importing into, or tearing down an isolated multi-node Freenet testnet for freenet-artex attack runs, or when a testnet/import/smoke step fails."
+description: "Invoke this skill when starting, verifying, importing into, or tearing down an isolated multi-node Freenet testnet for freenet-loophole attack runs, or when a testnet/import/smoke step fails."
 category: workflow
 tags: [testnet, harness, freenet, import, operations, isolation, disk]
 vector_ids: []
@@ -24,16 +24,16 @@ network node. Start here before any attack skill.
 ## Safety and preconditions
 
 1. **Never target the live node on port 7509.** The workbench denies mutations to `127.0.0.1:7509` unless
-   `ARTEX_ALLOW_LIVE_MUTATION=1` is deliberately set. Do not set it for lab work.
+   `LOOPHOLE_ALLOW_LIVE_MUTATION=1` is deliberately set. Do not set it for lab work.
 2. **Check disk first.** The previous skills pass aborted on ENOSPC. Run `df -h .` and keep at least
-   ~3 GB free; testnet data dirs, evidence and reports all grow under `ARTEX_DATA_DIR`.
-3. **One server per address.** The default API is `http://127.0.0.1:8787` (`ARTEX_ADDR`). Do not start a
+   ~3 GB free; testnet data dirs, evidence and reports all grow under `LOOPHOLE_DATA_DIR`.
+3. **One server per address.** The default API is `http://127.0.0.1:8787` (`LOOPHOLE_ADDR`). Do not start a
    second server on the same port; restart the existing one instead.
 4. **Default topology is 1 gateway + 2 peers.** Use at least 1+2 for order/split-brain vectors; 1+1 is
    fine for fast single-node probes; 1+0 gives no peer to compare against.
-5. Environment knobs: `ARTEX_DATA_DIR` (default `./data`), `ARTEX_URL` for CLI client commands,
-   `FREENET_BIN` (default `stdio` = look up `freenet` on `PATH`), `ARTEX_TESTNET_TIMEOUT` (default 90 s),
-   `ARTEX_GATEWAYS`/`ARTEX_PEERS`.
+5. Environment knobs: `LOOPHOLE_DATA_DIR` (default `./data`), `LOOPHOLE_URL` for CLI client commands,
+   `FREENET_BIN` (default `stdio` = look up `freenet` on `PATH`), `LOOPHOLE_TESTNET_TIMEOUT` (default 90 s),
+   `LOOPHOLE_GATEWAYS`/`LOOPHOLE_PEERS`.
 
 Binaries in this workspace: `freenet` 1.0.0 (`/home/maciej/.local/bin/freenet`) and `fdev`.
 
@@ -43,10 +43,10 @@ Start a server with an embedded testnet, or start one through the API/CLI agains
 
 ```bash
 # option A: server + testnet on boot (1 gateway + 2 peers)
-ARTEX_DATA_DIR=./data freenet-artex serve --testnet --gateways 1 --peers 2 &
+LOOPHOLE_DATA_DIR=./data freenet-loophole serve --testnet --gateways 1 --peers 2 &
 
 # option B: server already running, then via CLI
-ARTEX_URL=http://127.0.0.1:8787 freenet-artex testnet start --name lab --gateways 1 --peers 2
+LOOPHOLE_URL=http://127.0.0.1:8787 freenet-loophole testnet start --name lab --gateways 1 --peers 2
 # or raw HTTP
 BASE=http://127.0.0.1:8787
 curl -s -X POST $BASE/api/testnets -H 'content-type: application/json' \
@@ -126,4 +126,4 @@ detect divergence. Manual writes use `POST /api/instances/<id>/manual-update` wi
 ## Related
 
 `freenet-vector-catalog`, `freenet-contract-state-engineering`, `evidence-and-findings`,
-`artex-pipeline-usage`, and the per-contract skills (`calliope-*`, `radica-*`).
+`loophole-pipeline-usage`, and the per-contract skills (`calliope-*`, `radica-*`).

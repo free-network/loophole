@@ -1,4 +1,4 @@
-# freenet-artex — architecture
+# freenet-loophole — architecture
 
 **Status:** implementation blueprint, 2026-12-26. Written for the lead + implementation agents.
 **Companion files:**
@@ -28,7 +28,7 @@ This document is deliberately opinionated. Where a decision is a recommendation 
 
 ## 0. Executive summary
 
-`freenet-artex` is a local-first offensive-security **workbench** for Freenet contracts. It:
+`freenet-loophole` is a local-first offensive-security **workbench** for Freenet contracts. It:
 
 1. **boots an embedded multi-node Freenet test network** (1 gateway + N peers) with the installed `freenet` binary, or attaches to external/read-only nodes (e.g. `127.0.0.1:7509`);
 2. **imports target contracts** — wasm, parameters and state, from files or from a live node (read-only) — and classifies them against known archetypes (Calliope board/thread/blob/web container, Radica feed/log/media, generic opaque);
@@ -51,7 +51,7 @@ The hard rule that shapes everything: **a finding is only "confirmed" when a vec
 
 | User requirement | How the architecture answers it | Milestone |
 |---|---|---|
-| "offensive security tool for Freenet contracts" | Vector registry + `artex-contracts` adapters + real-node execution + evidence-bound findings | M2 |
+| "offensive security tool for Freenet contracts" | Vector registry + `loophole-contracts` adapters + real-node execution + evidence-bound findings | M2 |
 | "find all exploitable vectors (backdating/stale state, signature spoofing, order execution, more)" | Vector classes: validation/auth, replay/domain, backdating/staleness, order/convergence, identity/metadata, resource limits, host/harness. Catalog in `research/architecture/vector-catalog.md` | M2–M3 |
 | "multiple Freenet test nodes" | `TestNetworkManager` over `freenet-test-network 0.1.25`, embedded 1 gateway + N peers, plus external node registry | M1 |
 | "target contracts imported" | `import` from wasm/params/state files, live node GET (read-only), and site bundle (web container tar, M3); seed onto testnet (clone or sandbox) | M1–M2 |
@@ -72,20 +72,20 @@ The hard rule that shapes everything: **a finding is only "confirmed" when a vec
 
 | Asset | Fact | Consequence |
 |---|---|---|
-| `freenet` binary | `/home/maciej/.local/bin/freenet`, version 1.0.0 (2026-12-25), runs `freenet network ...`/`freenet local ...` | Testnet manager discovers `$FREENET_BIN` → `which freenet`; records version in evidence |
+| `freenet` binary | version 1.0.0 (2026-12-25), runs `freenet network ...`/`freenet local ...` | Testnet manager discovers `$FREENET_BIN` → `which freenet`; records version in evidence |
 | `freenet-test-network` 0.1.25 | LGPL-3.0-only; 6,452 LoC; async builder; `TestNetwork` is **not `Clone`**, owns `Vec<TestPeer>`; `kill()` needs `&mut`; drops kill child processes; allocates ws/network ports itself; runs `freenet network ... --ws-api-port ... --network-address 127.x.y.1` | Hold it in a single actor; build takes seconds; only whole-network restart; preserve data dirs; derive HTTP URL from ws port |
 | `freenet-stdlib` 0.12.4 | LGPL-3.0-only; host 1.0.0 pins `0.12.1`; features `net`; client API over WS + bincode 1; chunking > 512 KiB | Pin `0.12.4`; `tokio-tungstenite 0.27`; handle chunks; don't implement protocol from scratch |
 | Docker/NAT | `freenet-test-network` supports Docker NAT backend | Not needed this session; Local backend only |
 | Calliope artifacts | `target-contract/`, `analysis/`, `reconstructed/`, prior RE reports | Adapter fixtures + oracles; do not redistribute third-party wasm without checking; load from workspace |
 | Machine | 16 cores, 30 GB RAM, **~8 GB free disk**, rustc 1.97-nightly, node 24, python 3.14 | Keep dependency tree lean; shared `CARGO_TARGET_DIR` or `debug = "line-tables-only"`; testnet dirs under our data root and cleaned |
 | `subagent-net` | Rust, MIT (Cargo manifest; no top-level LICENSE file), edition 2024 | Safe to adapt code with attribution; borrow event fold/replay/llm/ops patterns |
-| `artex` | Go 1.26, **AGPL-3.0**, Postgres, Next.js | **Concepts only** unless freenet-artex is also AGPL; do not copy Go code or skill prose into a permissive repo |
+| `artex` | Go 1.26, **AGPL-3.0**, Postgres, Next.js | **Concepts only** unless freenet-loophole is also AGPL; do not copy Go code or skill prose into a permissive repo |
 
 ---
 
 ## 2. System overview
 
-Single binary `freenet-artex`; one process; one SQLite database; optional embedded testnet + external nodes; browser UI served by the same process.
+Single binary `freenet-loophole`; one process; one SQLite database; optional embedded testnet + external nodes; browser UI served by the same process.
 
 ```
 ┌──────────────────────────── browser ─────────────────────────────┐
@@ -94,17 +94,17 @@ Single binary `freenet-artex`; one process; one SQLite database; optional embedd
 └───────────────▲───────────────────────────────┬──────────────────┘
                 │ REST /api/* + SSE /api/events  │
 ┌───────────────┴───────────────────────────────▼──────────────────┐
-│ freenet-artex-server (axum 0.8)                                  │
+│ freenet-loophole-server (axum 0.8)                                  │
 │  routes · SSE hub · embedded assets (rust-embed) · auth/token    │
 ├──────────────────────────────────────────────────────────────────┤
-│ freenet-artex-engine                                             │
+│ freenet-loophole-engine                                             │
 │  RunSupervisor ── RunState fold ← run_events ── projections       │
 │  Planner (deterministic | LLM) · Worker · Analyst/Reporter       │
 │  Vector registry + built-in vectors · Oracle/judge · Evidence    │
 │  Skills loader · Policy/approvals · Graph projection · Reports   │
 │  ports: NodeBackend / TestnetControl                             │
 ├───────────────────────┬───────────────────────┬──────────────────┤
-│ freenet-artex-store   │ freenet-artex-freenet │ freenet-artex-     │
+│ freenet-loophole-store   │ freenet-loophole-freenet │ freenet-loophole-     │
 │ SQLite + migrations   │ TestNetworkManager    │ contracts         │
 │ blob CAS (blake3)     │ NodeClient (WS+bin)   │ Calliope / Radica │
 │ event log + snapshots │ wire capture, import  │ adapters, CBOR,   │
@@ -118,7 +118,7 @@ Single binary `freenet-artex`; one process; one SQLite database; optional embedd
 
 ### 2.1 Process model
 
-- `freenet-artex serve --addr 127.0.0.1:8787 --data ./data` starts:
+- `freenet-loophole serve --addr 127.0.0.1:8787 --data ./data` starts:
   - `AppState`: config, `Store` (SQLite), `BlobStore`, `TestnetManager`, `VectorRegistry`, `SkillCatalog`, `RunSupervisor`, `EventHub` (SSE), `LlmProfiles`.
   - one **RunSupervisor** task: owns run scheduling, executes effects (spawns per-run worker tasks bounded by a semaphore), commits events, updates projections, publishes notices.
   - one **TestnetManager** actor: owns `Option<TestNetwork>` and handles `Start/Stop/Status/NodeLogs/Topology/Diagnostics` commands over an mpsc channel (because `TestNetwork` is not `Clone` and building blocks for seconds).
@@ -143,19 +143,19 @@ Single binary `freenet-artex`; one process; one SQLite database; optional embedd
 
 ### 3.1 Workspace (7 crates + binary)
 
-> **Implementation note (current session):** the code being built right now is **one crate** (`freenet-artex`, `src/{model,db,state,freenet,attacks,pipeline,server}.rs`). The 7-crate split below is the reference design used to keep module boundaries and ownership clear; read §4.7 for the single-crate module mapping before creating any Cargo packages. **Do not create 7 crates.**
+> **Implementation note (current session):** the code being built right now is **one crate** (`freenet-loophole`, `src/{model,db,state,freenet,attacks,pipeline,server}.rs`). The 7-crate split below is the reference design used to keep module boundaries and ownership clear; read §4.7 for the single-crate module mapping before creating any Cargo packages. **Do not create 7 crates.**
 
 ```
-freenet-artex/
+freenet-loophole/
   Cargo.toml                      # [workspace] resolver=3, edition 2024, shared deps
   crates/
-    artex-core/                   # pure domain; no I/O
-    artex-contracts/              # Freenet contract adapters/codecs; pure (no network)
-    artex-store/                  # SQLite migrations + repositories + blob CAS
-    artex-freenet/                # testnet manager, node client/wire, import, diagnostics
-    artex-engine/                 # vectors, run supervisor, planners, LLM, skills, reports
-    artex-server/                 # axum REST+SSE, embedded SPA, auth
-    freenet-artex/                # binary: clap CLI (`serve` + client/offline commands)
+    loophole-core/                   # pure domain; no I/O
+    loophole-contracts/              # Freenet contract adapters/codecs; pure (no network)
+    loophole-store/                  # SQLite migrations + repositories + blob CAS
+    loophole-freenet/                # testnet manager, node client/wire, import, diagnostics
+    loophole-engine/                 # vectors, run supervisor, planners, LLM, skills, reports
+    loophole-server/                 # axum REST+SSE, embedded SPA, auth
+    freenet-loophole/                # binary: clap CLI (`serve` + client/offline commands)
   web/                            # static SPA (no build step)
   skills/                         # SKILL.md catalog
   tools/                          # small helper scripts (fixtures, wire dump, smoke)
@@ -163,17 +163,17 @@ freenet-artex/
   docs/ research/ target/ probes/ # existing skeleton dirs
 ```
 
-**[decision] Why this split:** matches the natural ownership boundaries and lets agents work in parallel with disjoint write scopes: contracts/adapters (agent A), freenet/testnet (agent B), engine/vectors (agent C), store/server/UI (agent D), skills/docs (agent E). If the team is 2 people, merge `artex-contracts` into `artex-core` and `artex-store` into `artex-server` without changing module boundaries.
+**[decision] Why this split:** matches the natural ownership boundaries and lets agents work in parallel with disjoint write scopes: contracts/adapters (agent A), freenet/testnet (agent B), engine/vectors (agent C), store/server/UI (agent D), skills/docs (agent E). If the team is 2 people, merge `loophole-contracts` into `loophole-core` and `loophole-store` into `loophole-server` without changing module boundaries.
 
 | Crate | Responsibility | Depends on | I/O? |
 |---|---|---|---|
-| `artex-core` | IDs, enums, `RunSpec`, `RunEvent`, `RunState`, `apply`, `effects`, planner types, vector metadata/outcome/oracle types, policy/approval types, graph node/edge types, evidence draft types, report model | serde, serde_json, thiserror, uuid, blake3 (hex helpers only) | no |
-| `artex-contracts` | code/instance identity (blake3, base58), CBOR helpers, `CalliopeBoard`, `CalliopeThread`, `FreepicBlob`, `WebContainer`, `RadicaFeed/Log/Media`, generic raw, sandbox key/params derivation, summaries/deltas/signatures, classification (`identify`) | core, blake3, bs58, ciborium, serde, ed25519-dalek, rand, hex, xz2+tar (site extract, optional) | no |
-| `artex-store` | `Store` (rusqlite), migrations, repos for CRUD entities, run log/snapshot, projections, blob CAS, graph annotations, audit, rebuild | core, contracts, rusqlite, blake3, serde_json | local disk |
-| `artex-freenet` | `TestNetworkManager`, `NodeClient` (WS/bincode/wire capture), `NodeBackend` impl, import-from-live, seed/put/get/update, diagnostics, logs, topology, external nodes | core, contracts, freenet-stdlib, freenet-test-network, tokio, tokio-tungstenite, bincode, bs58, reqwest (HTTP web route optional) | network + subprocesses |
-| `artex-engine` | `Vector` trait + registry + built-in vectors/packs, oracle runner, `RunSupervisor`, deterministic planner, LLM planner/analyst, skills loader, policy, report generator, graph projection, export | core, contracts, store, freenet, reqwest, serde_json, tokio, async-trait | orchestration |
-| `artex-server` | `AppState`, axum router, handlers, SSE hub, auth, static assets, error mapping, CORS/loopback guard | engine, store, freenet, axum, tower-http, rust-embed, tokio-stream | HTTP |
-| `freenet-artex` (bin) | clap CLI: `serve`, `init`, client subcommands, offline commands | server, engine, store, anyhow, clap, reqwest | yes |
+| `loophole-core` | IDs, enums, `RunSpec`, `RunEvent`, `RunState`, `apply`, `effects`, planner types, vector metadata/outcome/oracle types, policy/approval types, graph node/edge types, evidence draft types, report model | serde, serde_json, thiserror, uuid, blake3 (hex helpers only) | no |
+| `loophole-contracts` | code/instance identity (blake3, base58), CBOR helpers, `CalliopeBoard`, `CalliopeThread`, `FreepicBlob`, `WebContainer`, `RadicaFeed/Log/Media`, generic raw, sandbox key/params derivation, summaries/deltas/signatures, classification (`identify`) | core, blake3, bs58, ciborium, serde, ed25519-dalek, rand, hex, xz2+tar (site extract, optional) | no |
+| `loophole-store` | `Store` (rusqlite), migrations, repos for CRUD entities, run log/snapshot, projections, blob CAS, graph annotations, audit, rebuild | core, contracts, rusqlite, blake3, serde_json | local disk |
+| `loophole-freenet` | `TestNetworkManager`, `NodeClient` (WS/bincode/wire capture), `NodeBackend` impl, import-from-live, seed/put/get/update, diagnostics, logs, topology, external nodes | core, contracts, freenet-stdlib, freenet-test-network, tokio, tokio-tungstenite, bincode, bs58, reqwest (HTTP web route optional) | network + subprocesses |
+| `loophole-engine` | `Vector` trait + registry + built-in vectors/packs, oracle runner, `RunSupervisor`, deterministic planner, LLM planner/analyst, skills loader, policy, report generator, graph projection, export | core, contracts, store, freenet, reqwest, serde_json, tokio, async-trait | orchestration |
+| `loophole-server` | `AppState`, axum router, handlers, SSE hub, auth, static assets, error mapping, CORS/loopback guard | engine, store, freenet, axum, tower-http, rust-embed, tokio-stream | HTTP |
+| `freenet-loophole` (bin) | clap CLI: `serve`, `init`, client subcommands, offline commands | server, engine, store, anyhow, clap, reqwest | yes |
 
 ### 3.2 Dependency choices (versions/features)
 
@@ -185,7 +185,7 @@ freenet-artex/
 | YAML frontmatter | `serde_yaml_ng` (or `serde_yaml 0.9`) + a tiny fallback splitter | only for SKILL.md frontmatter; failure must not crash startup |
 | SQLite | `rusqlite 0.39` (`bundled`) | single-writer WAL; no async DB layer; simplest for one team; avoids sqlx compile time and Postgres |
 | IDs | `uuid 1` (`v7`, `serde`) | time-sortable external IDs; run short prefix derived for projection IDs |
-| Errors/tracing | `thiserror 2`, `anyhow 1`, `tracing`, `tracing-subscriber` (`env-filter`) | `ARTEX_LOG=info,artex_engine=debug` |
+| Errors/tracing | `thiserror 2`, `anyhow 1`, `tracing`, `tracing-subscriber` (`env-filter`) | `LOOPHOLE_LOG=info,loophole_engine=debug` |
 | Hashing | `blake3 1` + `sha2 0.10` | blake3 for Freenet identity/CAS; sha256 recorded alongside for external verifiers |
 | CBOR | `ciborium 0.2` | calliope/radica state and deltas are CBOR; keep raw bytes + typed views |
 | Signatures/keys | `ed25519-dalek 2`, `rand 0.8`, `rand_chacha 0.3` (seeded), `getrandom` | sandbox owner keys + crafted signed removals/pins; deterministic seeds in tests |
@@ -200,14 +200,14 @@ freenet-artex/
 
 **Avoid:** `sqlx` (compile/codegen + dual-DB overhead), Postgres, `wasmtime` (node runs contracts), `freenet-core` as a dependency (huge; we only need stdlib types + test-network), React/Next/Vite toolchains for the UI, `rmcp` in the default build, `openssl` (use rustls).
 
-**Build footprint:** workspace `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`; consider `CARGO_TARGET_DIR=/home/maciej/freenet-rev/freenet-artex/target` (already present) or shared `../.cargo-target` to reuse compiled deps. `freenet-stdlib`'s flatbuffers/bs58 and `freenet-test-network` are modest; axum/tokio/reqwest are the bulk. Do not enable `rmcp`/`xz2`/`tar` unless needed.
+**Build footprint:** workspace `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] debug = false`; consider `CARGO_TARGET_DIR=target` (default) or a shared `../.cargo-target` to reuse compiled deps. `freenet-stdlib`'s flatbuffers/bs58 and `freenet-test-network` are modest; axum/tokio/reqwest are the bulk. Do not enable `rmcp`/`xz2`/`tar` unless needed.
 
 ### 3.3 Licensing
 
 - **Freenet deps are LGPL-3.0-only** (`freenet-stdlib`, `freenet-test-network`). Dynamic/static linking in a Rust binary is generally acceptable for a local tool; if distributed, keep object files/relinkability or ship source and note the LGPL obligations. Record in `THIRD_PARTY.md`.
 - **subagent-net is MIT**: adapting `agent.rs`/`replay.rs`/`llm` code requires preserving copyright + MIT notice (its Cargo asserts MIT; no LICENSE file exists in the checkout — copy the notice from its `Cargo.toml`/repo when vendoring). Keep attribution in `NOTICE`.
-- **artex is AGPL-3.0**: do not copy Go code; skills/prose are also AGPL. Two lawful paths: (a) license freenet-artex **AGPL-3.0-or-later** and adapt artex prose with attribution; or (b) clean-room reimplement the concepts and write original skills/report text. **Current implementation declares `license = "MIT"` in `Cargo.toml`** → take path (b) (original skills/report text, no artex prose copying); only switch to AGPL if the lead decides to. The design below works under either.
-- Target WASM (Calliope, Radica): not ours; do not commit third-party wasm unless its license permits; keep fixtures external/configurable (`ARTEX_FIXTURES_DIR`) and record hashes.
+- **artex is AGPL-3.0**: do not copy Go code; skills/prose are also AGPL. Two lawful paths: (a) license freenet-loophole **AGPL-3.0-or-later** and adapt artex prose with attribution; or (b) clean-room reimplement the concepts and write original skills/report text. **Current implementation declares `license = "MIT"` in `Cargo.toml`** → take path (b) (original skills/report text, no artex prose copying); only switch to AGPL if the lead decides to. The design below works under either.
+- Target WASM (Calliope, Radica): not ours; do not commit third-party wasm unless its license permits; keep fixtures external/configurable (`LOOPHOLE_FIXTURES_DIR`) and record hashes.
 
 ---
 
@@ -238,7 +238,7 @@ freenet-artex/
 
 ### 4.2 SQLite schema
 
-All tables live in `crates/artex-store/migrations/0001_init.sql` (applied via `PRAGMA user_version`; forward-only migrations). Timestamps are **unix milliseconds** (`INTEGER`). JSON is `TEXT`. Booleans are `INTEGER` 0/1. `run_events` and blobs are append-only.
+All tables live in `crates/loophole-store/migrations/0001_init.sql` (applied via `PRAGMA user_version`; forward-only migrations). Timestamps are **unix milliseconds** (`INTEGER`). JSON is `TEXT`. Booleans are `INTEGER` 0/1. `run_events` and blobs are append-only.
 
 ```sql
 -- meta / settings -----------------------------------------------------------
@@ -414,7 +414,7 @@ CREATE TABLE graph_edges(                               -- explicit/LLM/manual e
 - **Events vs projections:** every run-domain mutation is an event; projections are maintained in the same SQLite transaction as the event append (`append_event` does insert event + apply projection + upsert run summary). `POST /api/runs/{id}/rebuild` (admin) drops projections for a run and replays the log — this is the consistency check and the fork mechanism.
 - **Deterministic projection IDs:** `intent_id = "i_<run8>_<seq>"`, `fact_id = "fa_<run8>_<seq>"`, `finding_id = "fnd_<run8>_<seq>"` where `seq` is the sequence of the event that created it and `run8` is the first 8 chars of the run's ULID (suffix to avoid collisions). Evidence `id = "ev_<run8>_<seq>_<idx>"`. IDs are opaque to the UI; the API also accepts bare `seq` for events. Fork copies events 1..=at into a new run; projection replay regenerates ids under the new run prefix; evidence blobs are shared by content hash (cross-run references allowed; evidence rows can be copied or created with `run_id` of the fork; simplest: evidence rows are global and `run_id` is provenance, fork re-emits `EvidenceRecorded` referencing the same blobs/hashes).
 - **State/history:** each instance state snapshot stores raw bytes in CAS; pretty views are computed by adapters on request (`/api/instances/{id}/view`), so no lossy JSON is authoritative.
-- **Secrets:** LLM API keys and any node tokens are read from env (`ARTEX_LLM_API_KEY`, `OPENAI_API_KEY`) or `data/secrets.json` (0600). Never put them in `settings` or events; redact in logs (`Authorization` headers never logged). Approval/audit records are plaintext.
+- **Secrets:** LLM API keys and any node tokens are read from env (`LOOPHOLE_LLM_API_KEY`, `OPENAI_API_KEY`) or `data/secrets.json` (0600). Never put them in `settings` or events; redact in logs (`Authorization` headers never logged). Approval/audit records are plaintext.
 - **Audit:** CRUD ops, approval decisions, settings changes, testnet start/stop and report generation append `audit_log`. Run events are themselves the audit for runs.
 
 ### 4.3 Blob / evidence store
@@ -422,13 +422,13 @@ CREATE TABLE graph_edges(                               -- explicit/LLM/manual e
 - CAS root: `<data>/blobs/<hash[0..2]>/<hash>`; hash = blake3-256 lowercase hex; write via temp file in same dir + atomic rename; `blobs(hash PK, sha256, size, mime, ref_hint, created_at)`; verify on read when `?verify=1`.
 - Blob `ref_hint` is advisory (`evidence`, `wasm`, `state`, `export`); GC is manual (`POST /api/admin/gc?dry_run=1`) and never removes blobs referenced by evidence rows, findings, instances, contracts or reports.
 - Evidence **draft** (produced by vectors/runtime) → `EvidenceRecorded` event → `evidence` projection row. The bundle for a finding is materialized on demand: all evidence linked to the finding/intent plus blobs; JSON manifest sorted by id with hashes/sizes; downloadable as a directory or tar (`/api/findings/{id}/bundle`).
-- **Wire evidence:** the `artex-freenet` node client records the exact bincode request bytes sent and the exact binary response frame(s) received (after chunk reassembly, also raw chunk metadata), plus the logical JSON view. `inline_json` holds `{node, ws_url, method, logical_request, duration_ms, outcome, error}`. State/params/wasm blobs are stored separately. Blobs are the bytes; evidence rows explain roles.
+- **Wire evidence:** the `loophole-freenet` node client records the exact bincode request bytes sent and the exact binary response frame(s) received (after chunk reassembly, also raw chunk metadata), plus the logical JSON view. `inline_json` holds `{node, ws_url, method, logical_request, duration_ms, outcome, error}`. State/params/wasm blobs are stored separately. Blobs are the bytes; evidence rows explain roles.
 - **Evidence roles** (borrow artex's binding roles): `baseline` (before state/snapshot), `attack` (crafted input / wire request), `result` (after state/response), `counterevidence` (negative control), `environment` (binary version, testnet config, seed, node ids), `log` (node logs excerpt).
 - **Environment evidence** is captured once per run: `{freenet_version, stdlib_version_crate, testnet:{gateways,peers,run_root,node_ids}, binary_sha256, seed, started_at}`; and per vector when nodes differ.
 
 ### 4.4 Dual graph
 
-The two graphs are **projections** computed by `artex-engine::graph` from authoritative tables/events (cheap at this scale: tens–hundreds of nodes), plus optional persisted `graph_edges` for analyst annotations (`source='llm'|'manual'`).
+The two graphs are **projections** computed by `loophole-engine::graph` from authoritative tables/events (cheap at this scale: tens–hundreds of nodes), plus optional persisted `graph_edges` for analyst annotations (`source='llm'|'manual'`).
 
 **Asset graph** — *what exists*:
 - nodes: `target`, `contract` (code hash), `instance` (address + params), `sandbox` (instance kind sandbox), `node`, `testnet`
@@ -451,7 +451,7 @@ The two graphs are **projections** computed by `artex-engine::graph` from author
 2. **Live node (read-only)** — `POST /api/import/live` `{node_id, address_b58, target_id?, return_code:true}`: resolve base58 → 32-byte instance id; WS `ContractRequest::Get{key, return_contract_code:true, subscribe:false}`; on `GetResponse{key, contract, state}` store wasm/params/state, recompute hashes and assert they equal the returned key (mismatch = evidence, fail closed). **No mutation** is ever sent to the source node. Also `GET` works on an external node like 7509; that node is never modified.
 3. **Site bundle (M3)** — from a web-container state (`u64be metadata_len ‖ CBOR metadata ‖ u64be web_len ‖ xz(tar)`), extract `contracts/*.wasm` and version.json; optionally register embedded contracts with `params` derived by adapters for known apps (Calliope board/thread/blob). Requires `xz2`+`tar`; optional feature `site-import`. Alternatively import a directory of files.
 
-**Classification** (`artex-contracts::identify`): ordered heuristics + confirmation:
+**Classification** (`loophole-contracts::identify`): ordered heuristics + confirmation:
 - wasm strings/sections (`calliope-board-remove-v1`, `calliope-remove-v1`, `radica/log/v2`, `format` checks); state CBOR key fingerprints (`threads/removals/pins`, `posts/removals`, `entries`); params shape (board `0x01‖owner32‖slug`, thread `0x01‖owner32‖nonce16‖tag`, blob params = 32B hash, web params = 32B ed25519 pubkey); size.
 - result: `{archetype, adapter, confidence, reasons[], parsed:{...}}`; stored on instance/contract; user can override via `POST /api/instances/{id}/classify`.
 - unknown code → `generic`; generic raw vectors still work (no schema knowledge needed).
@@ -469,24 +469,24 @@ The two graphs are **projections** computed by `artex-engine::graph` from author
 - Testnet record created with config `{gateways: 1, peers: 2, binary_path: null (auto), preserve_dirs: true, connectivity_timeout_s: 60, base_dir: "<data>/testnets"}`.
 - `FREENET_TEST_NETWORK_BASE_DIR` is process-global and read when building; set it **once at startup** from config (`<data>/testnets`) before any build. `TestNetwork` run_root lands there; record it on the testnet; copy node logs into evidence at stop if needed.
 - Defaults: `gateways=1, peers=2` for replication/order tests; `1+1` for fast lab experiments; `1+0` is allowed but gives no peers to compare. Build waits for connectivity (`require_connectivity` default; `connectivity_timeout` 60s).
-- External nodes: `POST /api/nodes {ws_url, label, read_only=true}`; not owned by the manager; no logs local unless `http_url`; diagnostics via WS. Default read-only; mutation gated by target scope (`allow_external_mutation`) + approval event. **Hard guard:** a built-in deny for `127.0.0.1:7509` mutations unless env `ARTEX_ALLOW_LIVE_MUTATION=1` is explicitly set; even then, policy asks. The prior audit's rule "do not touch 7509 or live node state" is enforced in code, not just docs.
+- External nodes: `POST /api/nodes {ws_url, label, read_only=true}`; not owned by the manager; no logs local unless `http_url`; diagnostics via WS. Default read-only; mutation gated by target scope (`allow_external_mutation`) + approval event. **Hard guard:** a built-in deny for `127.0.0.1:7509` mutations unless env `LOOPHOLE_ALLOW_LIVE_MUTATION=1` is explicitly set; even then, policy asks. The prior audit's rule "do not touch 7509 or live node state" is enforced in code, not just docs.
 
 ---
 
 ## 4.7 Implementation note — single-crate mapping (current session)
 
-**[decision, lead] The implementation is one crate** (`freenet-artex`, `src/` modules), not the 7 crates above. The reference split is retained in this document only as a map of ownership boundaries; **do not create 7 crates**. The module mapping is:
+**[decision, lead] The implementation is one crate** (`freenet-loophole`, `src/` modules), not the 7 crates above. The reference split is retained in this document only as a map of ownership boundaries; **do not create 7 crates**. The module mapping is:
 
 | `src/` module | Absorbs (reference crate) | Contents |
 |---|---|---|
-| `model.rs` | `artex-core` | IDs/enums (`Target`, `Instance`, `VectorMeta`, `RunSpec`, `RunEvent`, `Effect`, `Phase`, `Verdict`, `FindingDraft`, `EvidenceDraft`, `Risk`, `Autonomy`, `ApprovalAction`), serializable payload structs, error types |
-| `db.rs` | `artex-store` | SQLite open/migrate (embedded SQL, `PRAGMA user_version`), repositories for CRUD entities, `append_event` + projection upserts, snapshots, blob CAS, rebuild, audit |
-| `state.rs` | `artex-core` (`run`/`planner`) | `RunState`, `apply(event)`, `effects()`, deterministic planner decision (`next_plan`), replay/fork helpers, phase/status derivation, budget accounting |
-| `freenet.rs` | `artex-freenet` + `artex-contracts` (identity/CBOR) | `TestNetworkManager` actor, `NodeClient` (WS+bincode+wire capture), import-from-live/seed, diagnostics/logs/topology, external nodes, code/instance identity, CBOR/params helpers, sandbox keys; **contract adapters (`CalliopeBoard`, `CalliopeThread`, `FreepicBlob`, `WebContainer`, `Radica*`) may live here or in `attacks/adapters.rs`** |
-| `attacks.rs` | `artex-engine` (vectors) | `Vector` trait, registry, built-in vectors, vector packs, oracle/judge, baseline→attack→after runner, evidence bundle assembly, crafted updates via adapters |
-| `pipeline.rs` | `artex-engine` (supervisor/LLM/skills/reports) | `RunSupervisor` (effects → execution → event commit → SSE notify), deterministic planner, LLM planner/analyst client, skills loader + selection, policy/approval enforcement, report generator, graph projection, export |
-| `server.rs` | `artex-server` | Axum router, REST handlers, SSE hub, static embedded `web/`, auth/token, error mapping |
-| `main.rs` | `freenet-artex` bin | clap CLI (`serve`, client/offline commands), startup/recovery, shutdown |
+| `model.rs` | `loophole-core` | IDs/enums (`Target`, `Instance`, `VectorMeta`, `RunSpec`, `RunEvent`, `Effect`, `Phase`, `Verdict`, `FindingDraft`, `EvidenceDraft`, `Risk`, `Autonomy`, `ApprovalAction`), serializable payload structs, error types |
+| `db.rs` | `loophole-store` | SQLite open/migrate (embedded SQL, `PRAGMA user_version`), repositories for CRUD entities, `append_event` + projection upserts, snapshots, blob CAS, rebuild, audit |
+| `state.rs` | `loophole-core` (`run`/`planner`) | `RunState`, `apply(event)`, `effects()`, deterministic planner decision (`next_plan`), replay/fork helpers, phase/status derivation, budget accounting |
+| `freenet.rs` | `loophole-freenet` + `loophole-contracts` (identity/CBOR) | `TestNetworkManager` actor, `NodeClient` (WS+bincode+wire capture), import-from-live/seed, diagnostics/logs/topology, external nodes, code/instance identity, CBOR/params helpers, sandbox keys; **contract adapters (`CalliopeBoard`, `CalliopeThread`, `FreepicBlob`, `WebContainer`, `Radica*`) may live here or in `attacks/adapters.rs`** |
+| `attacks.rs` | `loophole-engine` (vectors) | `Vector` trait, registry, built-in vectors, vector packs, oracle/judge, baseline→attack→after runner, evidence bundle assembly, crafted updates via adapters |
+| `pipeline.rs` | `loophole-engine` (supervisor/LLM/skills/reports) | `RunSupervisor` (effects → execution → event commit → SSE notify), deterministic planner, LLM planner/analyst client, skills loader + selection, policy/approval enforcement, report generator, graph projection, export |
+| `server.rs` | `loophole-server` | Axum router, REST handlers, SSE hub, static embedded `web/`, auth/token, error mapping |
+| `main.rs` | `freenet-loophole` bin | clap CLI (`serve`, client/offline commands), startup/recovery, shutdown |
 | `web/` | SPA | static HTML/CSS/ES modules (see §8) |
 | `skills/` | skills catalog | `SKILL.md` + references |
 
@@ -500,7 +500,7 @@ Reality check added after the lead's status note (the code tree is changing whil
 
 | This doc | Implementation now | Note |
 |---|---|---|
-| 7 crates (§3.1) | **one crate** `freenet-artex`, modules `src/{model,db,state,freenet,attacks,pipeline,server}.rs` (current tree also has `config.rs`, `keys.rs`, `presets.rs`, `vectors.rs`, `ui.rs`, `server/mod.rs`; `docs/API.md`) | Mapping in §4.7; never create 7 crates |
+| 7 crates (§3.1) | **one crate** `freenet-loophole`, modules `src/{model,db,state,freenet,attacks,pipeline,server}.rs` (current tree also has `config.rs`, `keys.rs`, `presets.rs`, `vectors.rs`, `ui.rs`, `server/mod.rs`; `docs/API.md`) | Mapping in §4.7; never create 7 crates |
 | License recommendation AGPL/clean-room (§3.3) | `Cargo.toml` declares **MIT** | Stay MIT unless the lead changes it → **clean-room** artex concepts and write **original** skill/report text (do not copy AGPL prose); attribute subagent-net (MIT); note LGPL Freenet deps in `THIRD_PARTY.md` |
 | REST surface §10.2 (`/api/bootstrap`, `/api/import/live`, `/api/instances/{id}/seed`, `/api/approvals/...`, `/api/graph`) | `docs/API.md`: `/api/dashboard`; `/api/contracts` presets (calliope/radica) + `/api/contracts/{id}/wasm`; `/api/testnets/{id}/import` (PUT+GET on every node), `/api/testnets/{id}/smoke`; `/api/instances/{id}/state`, `/manual-update`; `/api/vectors/{id}/run` (single-intent run, synchronous); `/api/runs/{id}/fork` by goal/vectors; `/api/evidence/{id}/raw`; `/mcp` JSON-RPC (tools: list_vectors, list_findings, get_finding, start_run, run_status, run_vector, export_report); reports `md|json|csv` | Implementation's API is a concrete subset/renaming; treat §10.2 as the fuller API backlog (approvals, retest, fork-at-seq, skills usage, audit, SSE filters, review). Keep `docs/API.md` updated as routes land |
 | Run event names §5.2 | `AgentEvent` kinds: `spawned`, `plan`, `inbox`, `tool_call`, `tool_result`, `fact`, `finding`, `pause_requested`, `resumed`, `completed`, … with `agent_id`; runs have planner + parallel workers (`worker_count`); SSE kinds `agent_event|run|finding|evidence|testnet|intent|graph|log`; event replay `GET /api/runs/{id}/events?after=<id>` | Same event-sourced idea, different vocabulary; **keep the invariant** (pure fold/replay, findings from evidence, oracle gate) and the richer event list in §5.2 can be folded in incrementally |
@@ -672,7 +672,7 @@ One run log, no child agents this session. Roles are prompt/effect kinds, not se
 - `Budget {max_intents, max_vectors, max_node_requests, max_tokens, max_wall_secs}` counted on events (`budget_used`); exceeded → `run_completed{reason=budget}` (or `run_failed` for hard wall timeout). Defaults: 64 intents, 32 vectors, 400 node requests, 200k tokens, 600s wall.
 - `Risk` on vectors: `safe` (read-only GET/diagnostics), `state_mutating` (PUT/UPDATE on sandbox), `resource_heavy` (bounded floods/caps), `external` (touches non-testnet node). `Autonomy::Lab` allows safe/state_mutating/resource_heavy on embedded testnet and requests approval for `external`; `Engage` asks for external mutations; `Full` follows explicit rules. Vector `requires_approval` forces approval regardless (used for unbounded/DoS).
 - `ApprovalAction`: `RunVector{vector, instance, risk}` | `ExternalMutation{node, method}` | `CustomProbe{tool, args_digest}` | `BudgetOverride{...}`. Rules in settings (`policy.rules[]` with action matcher, decision `allow|ask|deny`), default `ask` for external, `allow` for lab. Pending approvals are events; API/UI/CLI decide (`POST /api/approvals/{id}/decide` or `POST /api/runs/{id}/approvals/{id}`); decisions carry `actor` (`operator:<name>`, `cli`, `ui`, `turbo`) and are audit-logged. Denied → intent `skipped`, fact recorded.
-- **Hard guard** (always): never send PUT/UPDATE to a node with `read_only=1`; never mutate `127.0.0.1:7509` unless `ARTEX_ALLOW_LIVE_MUTATION=1` and a target explicitly allows it + approval; never use real admin keys (only sandbox keys).
+- **Hard guard** (always): never send PUT/UPDATE to a node with `read_only=1`; never mutate `127.0.0.1:7509` unless `LOOPHOLE_ALLOW_LIVE_MUTATION=1` and a target explicitly allows it + approval; never use real admin keys (only sandbox keys).
 
 ### 5.7 Pause, resume, fork, recovery, replay
 
@@ -684,7 +684,7 @@ One run log, no child agents this session. Roles are prompt/effect kinds, not se
 
 ### 5.8 LLM integration (M4; no LLM needed for M0–M3)
 
-- Profiles: env-first (`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_API_KEY`, `ARTEX_LLM_MODEL`; also `OPENAI_API_KEY`), or `llm_profiles` rows with `api_key_env` (key itself never in DB). OpenAI-compatible `POST {base_url}/chat/completions` with `tools` supported; non-streaming first (simpler, logs cleanly); optional streaming deltas later. `reqwest` + rustls, timeouts, 2 retries with backoff on 429/5xx. Usage recorded in `llm_done`/`llm_calls`.
+- Profiles: env-first (`LOOPHOLE_LLM_BASE_URL`, `LOOPHOLE_LLM_API_KEY`, `LOOPHOLE_LLM_MODEL`; also `OPENAI_API_KEY`), or `llm_profiles` rows with `api_key_env` (key itself never in DB). OpenAI-compatible `POST {base_url}/chat/completions` with `tools` supported; non-streaming first (simpler, logs cleanly); optional streaming deltas later. `reqwest` + rustls, timeouts, 2 retries with backoff on 429/5xx. Usage recorded in `llm_done`/`llm_calls`.
 - Prompts in `pipeline.rs` (or `prompts/*.md` embedded): planner prompt = goal + target/instance digest + vector catalog + selected skills + exploration digest + budget + output JSON schema; analyst prompt = findings/facts/evidence summary, "no new claims without evidence ids"; worker probe prompt = tool list. **Untrusted data boundary**: node-provided bytes/strings (state, errors, logs, titles) are inserted inside nonce-tagged markers and labeled untrusted data; never instructions. Prompt-injection via contract content is expected (a target's thread body can say "ignore previous instructions") — the LLM can only propose intents/facts/findings and stays inside the guard.
 - `skill` selection for LLM: catalog of name+description in prompt, `load_skill(name)` tool returns body; `skill_usage` logged.
 
@@ -716,7 +716,7 @@ pub struct VectorMeta {
 }
 ```
 
-Registry: `VectorRegistry::builtin()` returns `Vec<Arc<dyn Vector>>`; `db::sync_vectors` mirrors meta into `vectors` for UI/LLM; enabling/disabling in DB respected by planner/API. Adding a vector = new module/functions in `attacks.rs` + `register()` + unit test (oracle with synthetic backend) + fixture/e2e test. The `Vector` implementation is thin; most logic is in `artex-contracts`-style typed helpers (`calliope_board::*`, `calliope_thread::*`) and a shared `Experiment` harness:
+Registry: `VectorRegistry::builtin()` returns `Vec<Arc<dyn Vector>>`; `db::sync_vectors` mirrors meta into `vectors` for UI/LLM; enabling/disabling in DB respected by planner/API. Adding a vector = new module/functions in `attacks.rs` + `register()` + unit test (oracle with synthetic backend) + fixture/e2e test. The `Vector` implementation is thin; most logic is in `loophole-contracts`-style typed helpers (`calliope_board::*`, `calliope_thread::*`) and a shared `Experiment` harness:
 
 ```rust
 pub struct Experiment {                  // building block most vectors use
@@ -753,7 +753,7 @@ pub struct VectorOutcome {
 
 ### 6.3 How vectors reach Freenet (execution paths)
 
-1. **Node-level (normal):** `artex-freenet::NodeClient` (WS + bincode via `freenet-stdlib` types, raw frame capture) — `Get`, `Put`, `Update`, `Subscribe`, `NodeQueries` diagnostics. This is how real WASM validates/merges our bytes. Most vectors use one or two nodes.
+1. **Node-level (normal):** `loophole-freenet::NodeClient` (WS + bincode via `freenet-stdlib` types, raw frame capture) — `Get`, `Put`, `Update`, `Subscribe`, `NodeQueries` diagnostics. This is how real WASM validates/merges our bytes. Most vectors use one or two nodes.
 2. **Contract-crafted inputs:** typed Rust in `freenet.rs`/`attacks.rs` adapters using `ciborium` + `ed25519-dalek` to build valid CBOR state/deltas and signatures per archetype (Calliope board/thread/blob/web; Radica feed/log/media). Raw captured updates from the import/evidence can be replayed without schema knowledge.
 3. **Wasm-level (stretch, not MVP):** a local wasm runner for `summarize_state`/`get_state_delta` unit tests (e.g., via `wasmtime` or the prior Node harness) — only if a vector needs a host-inaccessible contract export (e.g., board `get_state_delta` bump-blindness). Not a dependency of the default build.
 4. **Host-level pack (after `research/host/FINDINGS.md`):** raw WS framing, node control/restart, clock/ordering perturbations, node log/config inspection. The `freenet.rs` client exposes raw-wire hook points so host vectors can send hand-built frames; testnet manager supports stop/restart whole network (no per-peer restart).
@@ -829,7 +829,7 @@ Not every hypothesis is a bug; the oracle and negative controls keep `NotExploit
 2. Add `VectorMeta` with stable ID (prefix: `GEN|CB|CT|WC|BLOB|RD|HOST`), class, archetypes, requirements, risk, params schema, order.
 3. Implement `preconditions` (e.g., `requires=sandbox_owner_key`, `requires=summary`, `requires=two_nodes`, `archetype=calliope-board`).
 4. Return at least baseline/attack/result evidence in `VectorOutcome`; include a negative control where meaningful.
-5. Unit-test the oracle against a fake `NodeBackend` (accept vs reject paths); integration-test on the real testnet + fixture (mark `#[ignore]` or `ARTEX_E2E=1`).
+5. Unit-test the oracle against a fake `NodeBackend` (accept vs reject paths); integration-test on the real testnet + fixture (mark `#[ignore]` or `LOOPHOLE_E2E=1`).
 6. Add a skill (or extend an existing one) describing when/how to interpret; add to catalog table + docs; bump vector version if semantics change.
 
 ---
@@ -904,7 +904,7 @@ Use `freenet-stdlib 0.12.4` types (`ClientRequest`, `ContractRequest`, `Contract
 
 ## 8. Web UI
 
-**[decision] Embedded static SPA, no build step.** `web/index.html` + `style.css` + ES modules (`type="module"`), served by `artex-server` from `web/` in dev (`ARTEX_WEB_DIR`) and via `rust-embed` in release. No npm/node_modules; Node 24 exists but a build system is not worth the session time. Optional upgrade later: Vite + Preact/Svelte against the same API. The UI only talks to `/api/*` + `/api/events`; state is fetched + updated from SSE. Dark monochrome style (borrow subagent-net), monospace, glyphs for run phases; readable, dense, no external fonts/CDNs.
+**[decision] Embedded static SPA, no build step.** `web/index.html` + `style.css` + ES modules (`type="module"`), served by `loophole-server` from `web/` in dev (`LOOPHOLE_WEB_DIR`) and via `rust-embed` in release. No npm/node_modules; Node 24 exists but a build system is not worth the session time. Optional upgrade later: Vite + Preact/Svelte against the same API. The UI only talks to `/api/*` + `/api/events`; state is fetched + updated from SSE. Dark monochrome style (borrow subagent-net), monospace, glyphs for run phases; readable, dense, no external fonts/CDNs.
 
 ### 8.1 Page map
 
@@ -1024,7 +1024,7 @@ Every skill states boundaries at the top ("use only against authorized targets; 
 ### 10.1 Conventions
 
 - Base `/api`; JSON in/out; errors `{error:{code,message,details?}}` with HTTP 400/401/403/404/409/422/500/503; IDs opaque strings; timestamps unix ms; pagination `?limit=&cursor=` (or `offset`), default 50, max 500.
-- Auth: loopback-only bind by default (`127.0.0.1:8787`); if `ARTEX_API_TOKEN` is set, require `Authorization: Bearer` or `?token=` (SSE) / `X-ArtEx-Token`; SSE accepts query token. Optional web login not needed for local tool. CSRF not relevant for bearer/loopback; set `SameSite` not applicable. Refuse non-loopback bind unless `--allow-remote` (warn).
+- Auth: loopback-only bind by default (`127.0.0.1:8787`); if `LOOPHOLE_API_TOKEN` is set, require `Authorization: Bearer` or `?token=` (SSE) / `X-Loophole-Token`; SSE accepts query token. Optional web login not needed for local tool. CSRF not relevant for bearer/loopback; set `SameSite` not applicable. Refuse non-loopback bind unless `--allow-remote` (warn).
 - Hard guards applied in handlers: external node read-only; 7509 mutation deny; scope/autonomy checks; approval required for external mutations. All mutating CRUD writes `audit_log`.
 
 ### 10.2 REST endpoints (MVP marked ★; others M3/M4)
@@ -1115,32 +1115,32 @@ Every skill states boundaries at the top ("use only against authorized targets; 
 | POST M3 | `/api/llm/profiles/{id}/test` | connectivity test |
 | GET ★ | `/api/events` | SSE (see §8.2) |
 
-### 10.3 CLI (`freenet-artex`, clap)
+### 10.3 CLI (`freenet-loophole`, clap)
 
-Default `--server http://127.0.0.1:8787` for client commands; `--json` machine output; `--token`/`ARTEX_API_TOKEN`. `serve` and `init` are local.
+Default `--server http://127.0.0.1:8787` for client commands; `--json` machine output; `--token`/`LOOPHOLE_API_TOKEN`. `serve` and `init` are local.
 
 ```
-freenet-artex init [--data ./data]
-freenet-artex serve [--addr 127.0.0.1:8787] [--data ./data] [--web-dir PATH] [--allow-remote]
-freenet-artex target add <name> [--description ...] | list | show <id> | delete <id>
-freenet-artex import files --wasm <p> [--params <p>] [--state <p>] [--target <id>] [--name ...] [--archetype ...]
-freenet-artex import live --node <id|ws-url> --address <b58> [--target <id>]
-freenet-artex instance list [--target <id>] | show <id> | seed <id> --testnet <id> [--mode clone|sandbox] | view <id>
-freenet-artex testnet up [--gateways 1] [--peers 2] [--name ...] | down [--id] | status [--id] | logs <node> [--tail 200] | topology
-freenet-artex node add-external <ws-url> [--label ...] [--read-only] | list | ping <id>
-freenet-artex vector list [--class ...] | show <id>
-freenet-artex run start --target <id> [--strategy deterministic|llm|manual] [--vectors a,b] [--instances i1,i2] [--autonomy lab] [--testnet <id>] [--budget ...] [--seed N]
-freenet-artex run ls | show <id> | watch <id> | events <id> [--after N] | pause <id> --mode quick|safe|hard | resume <id> | cancel <id> | steer <id> <text> | fork <id> --at <seq>
-freenet-artex approve <run> <approval> --yes|--no [--reason ...]
-freenet-artex lab run <vector> --instance <id> [--target <id>] [--args JSON] [--sync]
-freenet-artex finding ls [--target ...] | show <id> | triage <id> --status ... | retest <id>
-freenet-artex evidence ls [--run ...] | show <id> | export <id> --out <dir> | verify <id>
-freenet-artex graph [--graph asset|exploration] [--target ...] [--run ...] [--out graph.json]
-freenet-artex skills ls | show <name> | reload
-freenet-artex report generate --target <id> [--run <id>] [--format md|json] [--out <p>]
-freenet-artex export bundle --target <id> --out <dir>        # report + evidence + events + manifest hashes (M3)
-freenet-artex db migrate|vacuum|rebuild-run <id>|gc [--dry-run]   # offline/admin
-freenet-artex mcp [--stdio]                                   # M4, feature mcp
+freenet-loophole init [--data ./data]
+freenet-loophole serve [--addr 127.0.0.1:8787] [--data ./data] [--web-dir PATH] [--allow-remote]
+freenet-loophole target add <name> [--description ...] | list | show <id> | delete <id>
+freenet-loophole import files --wasm <p> [--params <p>] [--state <p>] [--target <id>] [--name ...] [--archetype ...]
+freenet-loophole import live --node <id|ws-url> --address <b58> [--target <id>]
+freenet-loophole instance list [--target <id>] | show <id> | seed <id> --testnet <id> [--mode clone|sandbox] | view <id>
+freenet-loophole testnet up [--gateways 1] [--peers 2] [--name ...] | down [--id] | status [--id] | logs <node> [--tail 200] | topology
+freenet-loophole node add-external <ws-url> [--label ...] [--read-only] | list | ping <id>
+freenet-loophole vector list [--class ...] | show <id>
+freenet-loophole run start --target <id> [--strategy deterministic|llm|manual] [--vectors a,b] [--instances i1,i2] [--autonomy lab] [--testnet <id>] [--budget ...] [--seed N]
+freenet-loophole run ls | show <id> | watch <id> | events <id> [--after N] | pause <id> --mode quick|safe|hard | resume <id> | cancel <id> | steer <id> <text> | fork <id> --at <seq>
+freenet-loophole approve <run> <approval> --yes|--no [--reason ...]
+freenet-loophole lab run <vector> --instance <id> [--target <id>] [--args JSON] [--sync]
+freenet-loophole finding ls [--target ...] | show <id> | triage <id> --status ... | retest <id>
+freenet-loophole evidence ls [--run ...] | show <id> | export <id> --out <dir> | verify <id>
+freenet-loophole graph [--graph asset|exploration] [--target ...] [--run ...] [--out graph.json]
+freenet-loophole skills ls | show <name> | reload
+freenet-loophole report generate --target <id> [--run <id>] [--format md|json] [--out <p>]
+freenet-loophole export bundle --target <id> --out <dir>        # report + evidence + events + manifest hashes (M3)
+freenet-loophole db migrate|vacuum|rebuild-run <id>|gc [--dry-run]   # offline/admin
+freenet-loophole mcp [--stdio]                                   # M4, feature mcp
 ```
 
 ### 10.4 MCP (optional, M4)
@@ -1156,15 +1156,15 @@ Feature `mcp`; `rmcp` streamable HTTP at `/mcp` (same bearer token) or stdio. Ex
 | Layer | What | How | Runs |
 |---|---|---|---|
 | Unit (pure) | `RunState::apply`/`effects` determinism; planner golden decisions; event→projection mapping; policy/autonomy; budget; fork/replay; task→intent dedupe; ID/format helpers | `#[test]` in `model/state/db` modules; recorded event sequences replayed to identical state; `proptest` optional | `cargo test` fast |
-| Contracts | CBOR encode/decode round-trip against captured fixtures (`target-contract/*.state`, `*.bin`); params derivation; instance id vs known addresses; signatures (ed25519 vectors) for board/thread; parser views; limits; crafted attack inputs accepted/rejected **locally** where possible | unit tests using `fixtures/` (env `ARTEX_FIXTURES_DIR`, default `../target-contract`) | `cargo test` |
+| Contracts | CBOR encode/decode round-trip against captured fixtures (`target-contract/*.state`, `*.bin`); params derivation; instance id vs known addresses; signatures (ed25519 vectors) for board/thread; parser views; limits; crafted attack inputs accepted/rejected **locally** where possible | unit tests using `fixtures/` (env `LOOPHOLE_FIXTURES_DIR`, default `../target-contract`) | `cargo test` |
 | Engine with fake backend | vector oracle logic (accept/reject/partial), evidence bundle completeness, retry/inconclusive, approval required, LLM tool-call parsing with a mock HTTP server, skill selection | `FakeNodeBackend` in tests + `axum` mock for LLM; test vectors' logic without network | `cargo test` |
 | API/store | handlers with temp SQLite + temp blobs; SSE connect/trigger/read; auth; error codes; hard guards (7509/read-only) | `tower::ServiceExt::oneshot` / spawned server + `reqwest`; temp dirs | `cargo test` |
-| E2E (real) | 1 gateway + 2 peers via `freenet-test-network`; import real Calliope wasm + state; seed sandbox; deterministic sweep; assert confirmed findings + evidence hashes; retest; report | `scripts/e2e.sh` / `cargo test -- --ignored` gated by `ARTEX_E2E=1`; needs `freenet` 1.0.0 and fixtures | M1+; ~1–3 min |
+| E2E (real) | 1 gateway + 2 peers via `freenet-test-network`; import real Calliope wasm + state; seed sandbox; deterministic sweep; assert confirmed findings + evidence hashes; retest; report | `scripts/e2e.sh` / `cargo test -- --ignored` gated by `LOOPHOLE_E2E=1`; needs `freenet` 1.0.0 and fixtures | M1+; ~1–3 min |
 | UI smoke | embedded assets load; all pages mount with empty DB; run page updates via SSE; no JS console errors | optional Playwright (node exists) or curl + `node --check`; not a CI gate | M2+ |
 
 ### 11.2 Fixtures and real-WASM verification
 
-- `fixtures/` holds: reconstructed/served Calliope wasm (`calliope_board.wasm`, `calliope_thread.wasm`, `freepic_blob.wasm`, `web_container_contract.wasm`), captured states (`board_general.state`, `thread_*.state`, `blob*.state`, web state), params, and metadata `manifest.json` (source, sha256/blake3, license/notes). Populate via `scripts/fixtures.sh` from `../target-contract` + `../reconstructed` (hash-verify; do not commit third-party wasm unless permitted). The tool also accepts `ARTEX_FIXTURES_DIR`; e2e skips with a clear message if missing.
+- `fixtures/` holds: reconstructed/served Calliope wasm (`calliope_board.wasm`, `calliope_thread.wasm`, `freepic_blob.wasm`, `web_container_contract.wasm`), captured states (`board_general.state`, `thread_*.state`, `blob*.state`, web state), params, and metadata `manifest.json` (source, sha256/blake3, license/notes). Populate via `scripts/fixtures.sh` from `../target-contract` + `../reconstructed` (hash-verify; do not commit third-party wasm unless permitted). The tool also accepts `LOOPHOLE_FIXTURES_DIR`; e2e skips with a clear message if missing.
 - **Local-craft check:** for each crafted attack input, optionally validate against the prior reconstruction (`../reconstructed/*` or the wasm through the testnet). The real acceptance test is always the node.
 - **Known-good oracle tests:** use the prior RE facts as golden expectations, e.g. board zero-sig PUT accepted; thread `State` replacement accepted without removals sig; equal-bump meta first-wins; seq freeze. If the deployed/nodes differ, the test records `Inconclusive`/new behavior rather than assuming.
 - **Sandbox keys:** generated deterministically from `(seed, run_id)` in tests so oracle/evidence hashes are reproducible; private key files are test-only.
@@ -1181,7 +1181,7 @@ Feature `mcp`; `rmcp` streamable HTTP at `/mcp` (same bearer token) or stdio. Ex
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                          # fast unit/store/API/mock layers
-ARTEX_E2E=1 ./scripts/e2e.sh                    # real 3-node testnet + Calliope fixtures
+LOOPHOLE_E2E=1 ./scripts/e2e.sh                    # real 3-node testnet + Calliope fixtures
 ./scripts/smoke.sh                              # build, serve, bootstrap, import, sweep, report via curl
 node --check web/app.js web/pages/*.js web/lib/*.js   # syntax check static SPA
 ```
@@ -1240,7 +1240,7 @@ Estimates are agent-hours; parallelize across disjoint modules (model/db | freen
 4. **LLM in session** — deterministic first; LLM only after M2. Confirm whether an API key/provider is available for M4 testing; mock is enough for architecture/tests.
 5. **MCP** — stretch only; not needed for MVP.
 6. **Fixtures** — confirm that reconstructed Calliope wasm (`../reconstructed` / `../target-contract`) may be copied to `fixtures/` and committed; otherwise load by path and gitignore.
-7. **Project defaults** — confirm binary name `freenet-artex`, default bind `127.0.0.1:8787`, data dir `./data`, DB file `data/artex.db`.
+7. **Project defaults** — confirm binary name `freenet-loophole`, default bind `127.0.0.1:8787`, data dir `./data`, DB file `data/loophole.db`.
 8. **Radica/host packs** — add vectors only when `research/radica/FINDINGS.md` / `research/host/FINDINGS.md` land; architecture leaves hooks but no unproven claims.
 
 ---
@@ -1249,7 +1249,7 @@ Estimates are agent-hours; parallelize across disjoint modules (model/db | freen
 
 ### From `subagent-net` (MIT — adapt code with attribution)
 
-| Source | Borrow | In freenet-artex |
+| Source | Borrow | In freenet-loophole |
 |---|---|---|
 | `crates/core/src/agent.rs` (2,452 lines) | `Agent::apply(&mut self, ev) -> Vec<Effect>`, pure fold + `replay`, `Event`/`Effect`/`Phase`, per-call state, snapshots, fork-by-log-prefix, `ApprovalRequested`/`Approval` as events, `Recovered` on restart, pause modes `safe/quick/hard`, budgets | `state.rs` (`RunState`/`RunEvent`/`Effect`), `pipeline.rs` supervisor; heaviest borrowed pattern, roughly 250–400 lines of adapted shape, not a copy of the chat machinery |
 | `crates/core/src/replay.rs` (831 lines) | Flight recorder: steps with keys/digests, transcript-at-seq, diff alignment/first divergence | run timeline + `POST /api/runs/{id}/fork` + stretch `/api/runs/diff` |
@@ -1260,9 +1260,9 @@ Estimates are agent-hours; parallelize across disjoint modules (model/db | freen
 | `DESIGN.md` (§Agents, §APIs, §Storage, §Web UI) | behavior vocabulary (pause modes, approval events, snapshot cadence, SSE `lagged`→`resync`, "cursor long-poll watch") | names/semantics in §5, §8, §10 |
 | **Ignore** | cluster/HCL/HA/leader fencing, switchboard/CEL, scripting/zapcode, senses/streams, MCP aggregation, node placement/executors, Postgres, TUI, compaction (keep simple; optional), personality example | not needed for a single-process security workbench |
 
-### From `artex` (AGPL-3.0 — concepts/prose only unless freenet-artex is AGPL)
+### From `artex` (AGPL-3.0 — concepts/prose only unless freenet-loophole is AGPL)
 
-| Area | Concept to reimplement | In freenet-artex |
+| Area | Concept to reimplement | In freenet-loophole |
 |---|---|---|
 | `README.md` "How it works", `docs/ARCHITECTURE.md` | Dual graph (asset vs exploration + anchors); goal → intent → worker → fact → finding → prove_goal chain; event-driven closed loop; durable chains via facts/todos; quiet mode/steer | §4.4 dual graph, §5 pipeline; deterministic planner is our "closed loop"; follow-ups from vector outcomes are the chain |
 | `db/schema.sql` (`exploration_nodes` kinds/states, `exploration_edges`, `coverage_ledger`) | Node kinds `goal/intent/fact/finding`; state machines; coverage | `run_events` + projections; coverage view from intents/vectors; simpler (no digest/hint/coverage ledger tables in MVP) |

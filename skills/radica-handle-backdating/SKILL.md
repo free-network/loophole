@@ -69,7 +69,7 @@ with future claims/attestations is folded by clients (Tier-1 binding limits impa
 Run the real-code reproducer (Node + the real wasm; no node needed for the fold/planner cases):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_handles_oracle.mjs
 jq -r '.summary' research/radica/evidence/handles-oracle.json
 jq -r '.cases[] | [.name, .verdict.expected, (.handleOwnerAfterAttestation//"")] | @tsv' \
@@ -92,7 +92,7 @@ curl -s -X POST $BASE/api/testnets -H 'content-type: application/json' -d '{"nam
 TN=$(curl -s $BASE/api/testnets | jq -r '.[]|select(.status=="running")|.id'|head -1)
 curl -s -X POST $BASE/api/vectors/radica.handle-backdate/run \
   -H 'content-type: application/json' -d '{"testnet_id":"'"$TN"'"}' | jq
-# CLI: freenet-artex vector run radica.handle-backdate
+# CLI: freenet-loophole vector run radica.handle-backdate
 ```
 
 For FDA-R-08 run `jq -c '.caseF_default_issuers_unverified' research/radica/evidence/handles-oracle.json`:

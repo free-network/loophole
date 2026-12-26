@@ -46,7 +46,7 @@ attributed to the original author.
 Run the legacy-feed reproducer (real `contract.wasm`, client verifier, and fdev node checks):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_feed_legacy.mjs
 jq -c '.checks.cross_feed' research/radica/evidence/feed-legacy.json
 jq -c '.checks.node | {feedY_key,feedZ_key,y_has_victim_comment,update_replay_legacy,z_after_replay_has_victim_comment,z_after_replay_comment,update_replay_v3_control,update_replay_legacy_like_control}' \

@@ -1,8 +1,8 @@
-# freenet-artex skills
+# freenet-loophole skills
 
 The skills library is the operator/agent playbook set for the workbench. It lives in `skills/`, one
 directory per skill with a `SKILL.md` (YAML frontmatter + Markdown body), and is served by the running
-server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-artex skills list|show`).
+server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-loophole skills list|show`).
 
 Status at 2026-12-26: **25 skills** — 18 vector/host/recon/control skills covering every `skill:`
 referenced by `src/vectors.rs` (30 vectors: 6 Calliope findings, 9 Radica findings, 9 host vectors, 6
@@ -33,7 +33,7 @@ negative controls), plus 7 workflow skills.
 | `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; disk and port hygiene; never 7509. |
 | `freenet-contract-state-engineering` | workflow | — | Params/key derivations, canonical CBOR/JSON layouts, post ids, signatures, PoW, harnesses and manual updates. |
 | `freenet-vector-catalog` | workflow | — | Catalog map (27 vectors), classes/flags, coverage audit, how to add/change vectors and skills. |
-| `artex-pipeline-usage` | workflow | — | Runs, intents, agents, events, deterministic/LLM planning, pause/resume/cancel/fork, budgets, reports. |
+| `loophole-pipeline-usage` | workflow | — | Runs, intents, agents, events, deterministic/LLM planning, pause/resume/cancel/fork, budgets, reports. |
 | `evidence-and-findings` | workflow | — | Evidence roles/capture, finding model, confirmation gate, false-positive handling, review. |
 | `exploit-report-authoring` | workflow | — | Generate/review md/json/csv reports: scope, per-finding detail, evidence manifest, disproven leads, remediation. |
 | `mcp-and-api-driving` | workflow | — | REST/SSE/CLI and MCP JSON-RPC driving for external agents; tools, polling, safety, reload. |
@@ -132,7 +132,7 @@ Parsing rules as implemented in `src/skills.rs` (tolerant, no YAML dependency):
 5. Directories without `SKILL.md` are ignored; nested files (e.g. `reference.md`) are optional future
    additions and are not indexed today.
 6. After editing any skill file, reload with `POST /api/skills/reload`; verify with
-   `GET /api/skills/<name>` (body present) and `freenet-artex skills list` (reads the local data dir).
+   `GET /api/skills/<name>` (body present) and `freenet-loophole skills list` (reads the local data dir).
 
 ## Body conventions
 
@@ -168,7 +168,7 @@ commands/API/CLI, expected outputs and failure handling, evidence checklist, pit
 7. **Validate** (example):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd loophole
 # every referenced skill exists
 for s in $(grep -o 'skill: "[^"]*"' src/vectors.rs | sed 's/skill: "//;s/"//' | sort -u); do
   test -f "skills/$s/SKILL.md" || echo "MISSING skill $s"

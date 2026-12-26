@@ -1,6 +1,6 @@
 # Tool checks derived from the host audit
 
-Concrete checks for the freenet-artex Rust tool. Each lists: what to run, which
+Concrete checks for the freenet-loophole Rust tool. Each lists: what to run, which
 host code it exercises, expected `PASS`/`VULN` signal, and safety. All network
 probes MUST run on private local nodes (ports 7539+ / 31380+); never 7509.
 
@@ -79,7 +79,7 @@ Calliope board specifics to encode (from `reconstructed/calliope-board/src/lib.r
 ## C. Network ordering / trust probes (private 1 gateway + 2 peers)
 
 Use the local test-network harness (`freenet-test-network 0.1.25`, as in
-`freenet-artex/probes/net-spike`) or `freenet local` nodes on 7539+ / 31380+.
+`freenet-loophole/probes/net-spike`) or `freenet local` nodes on 7539+ / 31380+.
 Each probe records: node states (bytes + hash), summaries, host error/log lines,
 client responses, and elapsed time.
 

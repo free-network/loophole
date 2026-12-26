@@ -15,3 +15,7 @@ research/**/node*/
 __pycache__/
 *.pyc
 research/**/scripts/_cases_*.json
+
+# Host-specific build settings (e.g. Nix OpenSSL store paths).
+# Copy .cargo/config.example.toml to .cargo/config.toml if you need one.
+.cargo/config.toml

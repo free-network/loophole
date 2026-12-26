@@ -43,7 +43,7 @@ to pin a thread at the top of the canonical order, where no legitimate update ca
 Direct-WASM probe on the real general board (43 threads, 1 pin):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_board.py
 jq -c '{target:.fda_c06_target, hijack:.fda_c06_metadata_hijack_check, restore:.fda_c06_restore_attempt_check,
         above:.fda_c06_bump_above_ceiling_check, maxjoin:.fda_c06_replies_max_equal_bump_check}' \

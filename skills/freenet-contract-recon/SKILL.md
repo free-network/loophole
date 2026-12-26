@@ -1,6 +1,6 @@
 ---
 name: freenet-contract-recon
-description: "Invoke this skill for Freenet contract reconnaissance and the freenet-artex negative controls: identify a contract from its WASM/params/state, run the blob immutability (FDA-N-04), web-container signature/version (FDA-N-05), thread State/Delta merge-parity (FDA-N-01) and thread update-seq (FDA-N-03) controls, and keep outdated report claims from becoming false findings."
+description: "Invoke this skill for Freenet contract reconnaissance and the freenet-loophole negative controls: identify a contract from its WASM/params/state, run the blob immutability (FDA-N-04), web-container signature/version (FDA-N-05), thread State/Delta merge-parity (FDA-N-01) and thread update-seq (FDA-N-03) controls, and keep outdated report claims from becoming false findings."
 category: recon
 tags: [recon, control, negative-control, calliope, blob, web, thread, merge-parity, validation]
 vector_ids:
@@ -60,7 +60,7 @@ valid delta removal deleted P1 (`evidence/node/th_after_state_p3.state.cbor`, `t
 `th_after_delta_goodrem…`, logs 01–12). Evidence: `research/calliope/evidence/thread/n01_*`.
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_thread.py
 jq -c 'with_entries(select(.key|startswith("n01_")))' research/calliope/evidence/thread/results.json
 # workbench: POST /api/vectors/control.thread-state-merge-parity/run  (implemented: true)

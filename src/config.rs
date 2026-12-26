@@ -36,20 +36,20 @@ fn manifest_dir() -> PathBuf {
 impl Config {
     pub fn from_env() -> Self {
         let data_dir = PathBuf::from(env_or(
-            "ARTEX_DATA_DIR",
+            "LOOPHOLE_DATA_DIR",
             manifest_dir().join("data").to_string_lossy().to_string(),
         ));
         let assets_dir = PathBuf::from(env_or(
-            "ARTEX_ASSETS_DIR",
+            "LOOPHOLE_ASSETS_DIR",
             manifest_dir().join("assets").to_string_lossy().to_string(),
         ));
         let skills_dir = PathBuf::from(env_or(
-            "ARTEX_SKILLS_DIR",
+            "LOOPHOLE_SKILLS_DIR",
             manifest_dir().join("skills").to_string_lossy().to_string(),
         ));
         let gateway_default = "stdio".to_string();
         let freenet_binary = env_or("FREENET_BIN", gateway_default.clone());
-        let bind = env_or("ARTEX_ADDR", "127.0.0.1:8787");
+        let bind = env_or("LOOPHOLE_ADDR", "127.0.0.1:8787");
         Self {
             data_dir,
             bind,
@@ -57,16 +57,16 @@ impl Config {
             skills_dir,
             freenet_binary,
             fdev_binary: env_or("FDEV_BIN", "fdev"),
-            default_gateways: env_or("ARTEX_GATEWAYS", "1").parse().unwrap_or(1),
-            default_peers: env_or("ARTEX_PEERS", "2").parse().unwrap_or(2),
-            default_workers: env_or("ARTEX_WORKERS", "3").parse().unwrap_or(3),
-            default_max_steps: env_or("ARTEX_MAX_STEPS", "64").parse().unwrap_or(64),
-            default_token_budget: env_or("ARTEX_TOKEN_BUDGET", "200000").parse().unwrap_or(200_000),
-            autonomy: env_or("ARTEX_AUTONOMY", "full").parse().unwrap_or(Autonomy::Full),
-            llm_base_url: env_or("ARTEX_LLM_BASE_URL", "https://api.deepseek.com/v1"),
-            llm_api_key: env_or("ARTEX_LLM_API_KEY", ""),
-            llm_model: env_or("ARTEX_LLM_MODEL", "deepseek-chat"),
-            testnet_timeout_secs: env_or("ARTEX_TESTNET_TIMEOUT", "90").parse().unwrap_or(90),
+            default_gateways: env_or("LOOPHOLE_GATEWAYS", "1").parse().unwrap_or(1),
+            default_peers: env_or("LOOPHOLE_PEERS", "2").parse().unwrap_or(2),
+            default_workers: env_or("LOOPHOLE_WORKERS", "3").parse().unwrap_or(3),
+            default_max_steps: env_or("LOOPHOLE_MAX_STEPS", "64").parse().unwrap_or(64),
+            default_token_budget: env_or("LOOPHOLE_TOKEN_BUDGET", "200000").parse().unwrap_or(200_000),
+            autonomy: env_or("LOOPHOLE_AUTONOMY", "full").parse().unwrap_or(Autonomy::Full),
+            llm_base_url: env_or("LOOPHOLE_LLM_BASE_URL", "https://api.deepseek.com/v1"),
+            llm_api_key: env_or("LOOPHOLE_LLM_API_KEY", ""),
+            llm_model: env_or("LOOPHOLE_LLM_MODEL", "deepseek-chat"),
+            testnet_timeout_secs: env_or("LOOPHOLE_TESTNET_TIMEOUT", "90").parse().unwrap_or(90),
         }
     }
 
@@ -81,7 +81,7 @@ impl Config {
     }
 
     pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("artex.db")
+        self.data_dir.join("loophole.db")
     }
 
     pub fn evidence_dir(&self) -> PathBuf {

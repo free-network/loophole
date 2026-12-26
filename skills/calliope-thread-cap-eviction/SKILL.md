@@ -46,7 +46,7 @@ dropped too. No signature, owner key or removal is needed.
 Direct-WASM probe on the real 15-post rooms thread state (`max_seq=14`, ceiling 270):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_thread.py     # or: bash research/calliope/scripts/run_all.sh
 jq -c '{flood:.fda_c01_flood_300posts_check, wipe:.fda_c01_over_ceiling_wipe_300at2pow32,
         wipe299:.fda_c01_over_ceiling_299at5000, legit:.fda_c01_legit_append_check,
@@ -80,7 +80,7 @@ BASE=http://127.0.0.1:8787
 TN=$(curl -s $BASE/api/testnets | jq -r '.[]|select(.status=="running")|.id'|head -1)
 curl -s -X POST $BASE/api/vectors/calliope.thread-cap-eviction/run \
   -H 'content-type: application/json' -d '{"testnet_id":"'"$TN"'"}' | jq
-# CLI: freenet-artex vector run calliope.thread-cap-eviction
+# CLI: freenet-loophole vector run calliope.thread-cap-eviction
 ```
 
 Success: after the Delta, zero original post ids remain in a valid state (300 attacker posts, or the

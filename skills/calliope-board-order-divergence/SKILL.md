@@ -45,7 +45,7 @@ byte-identical summaries and exchange an empty delta — a permanent split that 
 Direct-WASM probe (base thread `TID` at bump `B0`, two entries A/B at `B0+1` with different titles):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_board.py
 jq -c '{order:.fda_c04_order_dependence, summaries:.fda_c04_summaries, blind:.fda_c04_summary_blind,
         fullstate:.fda_c04_fullstate_merge, control:.fda_c04_control_different_bumps}' \

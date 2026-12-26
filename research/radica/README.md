@@ -22,7 +22,7 @@ Reproducible evidence for [FINDINGS.md](./FINDINGS.md): Radica Freenet contracts
 ## Start a private node
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex/research/radica
+cd /home/maciej/freenet-rev/freenet-loophole/research/radica
 freenet local --ws-api-port 7531 --network-port 31371 \
   --data-dir work/node0/data --log-dir work/node0/logs --config-dir work/node0/config \
   --disable-auto-update --skip-load-from-network --log-level warn &

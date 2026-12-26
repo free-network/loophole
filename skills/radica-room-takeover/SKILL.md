@@ -54,7 +54,7 @@ Run the client-chain + real-`log.wasm` reproducer (`research/radica/scripts/repr
 real `shared/roomFold.js`, real `PrivateRoomManager`/`crypto.ts`, real `log.wasm` + private node 7531):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 node research/radica/scripts/repro_room_takeover.mjs
 jq -c '.summary' research/radica/evidence/room-takeover.json
 jq -c '{fold:.fold.after_attacker_descriptor.creator, actor:.setup.attacker,

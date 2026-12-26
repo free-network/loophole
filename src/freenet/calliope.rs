@@ -80,7 +80,7 @@ pub fn lab_board_params(slug: &str) -> Vec<u8> {
 /// Fresh unique thread params owned by the lab key. The nonce is derived from the tag so the
 /// params are deterministic for a given tag while still unique across runs.
 pub fn lab_thread_params(tag: &str) -> Vec<u8> {
-    let nonce_hash = blake3::hash(format!("freenet-artex:thread-nonce:{tag}").as_bytes());
+    let nonce_hash = blake3::hash(format!("freenet-loophole:thread-nonce:{tag}").as_bytes());
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&nonce_hash.as_bytes()[..16]);
     thread_params(&keys::pubkey_bytes(LAB_OWNER_LABEL), &nonce, tag)

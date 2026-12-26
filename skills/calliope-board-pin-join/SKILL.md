@@ -60,7 +60,7 @@ Direct-WASM probe (`research/calliope/scripts/probe_board.py`; case names in
 `evidence/board/results.json`):
 
 ```bash
-cd /home/maciej/freenet-rev/freenet-artex
+cd /home/maciej/freenet-rev/freenet-loophole
 python3 research/calliope/scripts/probe_board.py
 jq -c '{seq:.n02_pin_replay_sequence, matrix:.n02_pin_merge_matrix, older:.n02_older_true_pin_vs_newer_false,
         zero:.n02_control_zero_sig_pin}' research/calliope/evidence/board/results.json

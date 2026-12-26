@@ -1,8 +1,8 @@
-# freenet-artex HTTP API
+# freenet-loophole HTTP API
 
-Base URL: `http://127.0.0.1:8787` (default; `ARTEX_ADDR` overrides).
+Base URL: `http://127.0.0.1:8787` (default; `LOOPHOLE_ADDR` overrides).
 All endpoints are JSON except SSE, evidence raw bytes and report downloads.
-No authentication by default (bind to localhost); see `ARTEX_BIND` guidance in the README.
+No authentication by default (bind to localhost); see `LOOPHOLE_BIND` guidance in the README.
 
 The domain types are defined in `src/model.rs`. Successful responses return the object
 directly (no envelope). Errors return `{"error": "..."}` with a non-2xx status.

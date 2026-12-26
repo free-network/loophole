@@ -54,16 +54,16 @@ pub fn empty_thread_state() -> Vec<u8> {
 pub fn lab_board_params() -> Vec<u8> {
     let mut p = vec![0x01u8];
     p.extend_from_slice(&keys::pubkey_bytes(LAB_OWNER_LABEL));
-    p.extend_from_slice(b"artex-lab");
+    p.extend_from_slice(b"loophole-lab");
     p
 }
 
 pub fn lab_thread_params() -> Vec<u8> {
     let mut p = vec![0x01u8];
     p.extend_from_slice(&keys::pubkey_bytes(LAB_OWNER_LABEL));
-    let nonce = blake3::hash(b"freenet-artex:lab-thread-nonce:v1");
+    let nonce = blake3::hash(b"freenet-loophole:lab-thread-nonce:v1");
     p.extend_from_slice(&nonce.as_bytes()[..16]);
-    p.extend_from_slice(b"@artex-lab");
+    p.extend_from_slice(b"@loophole-lab");
     p
 }
 
@@ -210,11 +210,11 @@ pub fn seed(state: &AppState) -> Result<()> {
         "preset-calliope-board-lab",
         "Calliope board · lab key",
         "calliope_board",
-        "Calliope board contract with a known owner key (artex lab) and empty state. Supports signed pin/remove experiments.",
+        "Calliope board contract with a known owner key (loophole lab) and empty state. Supports signed pin/remove experiments.",
         &c.join("calliope_board.wasm"),
         lab_board_params(),
         empty_board_state(),
-        "freenet-artex lab instance of real Calliope WASM",
+        "freenet-loophole lab instance of real Calliope WASM",
     )?;
     write_artifact(
         state,
@@ -225,7 +225,7 @@ pub fn seed(state: &AppState) -> Result<()> {
         &c.join("calliope_thread.wasm"),
         lab_thread_params(),
         empty_thread_state(),
-        "freenet-artex lab instance of real Calliope WASM",
+        "freenet-loophole lab instance of real Calliope WASM",
     )?;
 
     // --- Radica, real WASM with deterministic lab keys --------------------
@@ -274,7 +274,7 @@ pub fn seed(state: &AppState) -> Result<()> {
         src_radica,
     )?;
     {
-        let state_bytes = b"freenet-artex-media-fixture:v1".to_vec();
+        let state_bytes = b"freenet-loophole-media-fixture:v1".to_vec();
         let params = blake3::hash(&state_bytes).as_bytes().to_vec();
         write_artifact(
             state,

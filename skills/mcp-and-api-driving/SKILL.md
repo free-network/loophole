@@ -1,6 +1,6 @@
 ---
 name: mcp-and-api-driving
-description: "Invoke this skill when driving freenet-artex from another agent, script or CLI over its REST/SSE API or its MCP JSON-RPC endpoint: health and testnet checks, starting runs or single vectors, polling events, reading findings and exporting reports."
+description: "Invoke this skill when driving freenet-loophole from another agent, script or CLI over its REST/SSE API or its MCP JSON-RPC endpoint: health and testnet checks, starting runs or single vectors, polling events, reading findings and exporting reports."
 category: workflow
 tags: [mcp, api, json-rpc, sse, curl, automation, external-agent]
 vector_ids: []
@@ -10,26 +10,26 @@ updated_at: 2026-12-26
 
 # MCP and API Driving
 
-freenet-artex is a local workbench: a REST/SSE server plus a minimal Streamable-HTTP MCP endpoint at the
+freenet-loophole is a local workbench: a REST/SSE server plus a minimal Streamable-HTTP MCP endpoint at the
 same address. This skill is the external-agent contract for driving it without the UI.
 
 ## When to use
 
 - An external agent/tool should list vectors, run a vector, check a run, read a finding, or export a report.
-- You are scripting a regression sweep or wiring freenet-artex into another orchestrator.
+- You are scripting a regression sweep or wiring freenet-loophole into another orchestrator.
 - A curl call returned an error or an unexpected JSON shape.
 
 ## Endpoint and safety
 
-- Base URL: `http://127.0.0.1:8787` (`ARTEX_ADDR` overrides). No authentication by default; bind to
+- Base URL: `http://127.0.0.1:8787` (`LOOPHOLE_ADDR` overrides). No authentication by default; bind to
   localhost only. **Never expose the API on a routable interface** — every endpoint can start testnets and
   run destructive contracts.
 - Errors are non-2xx with body `{"error": "..."}`; successful responses return the object directly (no
   envelope), except SSE, raw evidence bytes and report downloads.
 - Port 7509 is the live network node and is out of scope; the workbench's mutation guard denies it unless
-  `ARTEX_ALLOW_LIVE_MUTATION=1`. Leave it unset.
-- The API is a thin layer over the same state as the CLI: `freenet-artex --server <url> <subcommand>`
-  passes `ARTEX_URL`. Note `freenet-artex skills list|show` reads the local data dir, not the server; use
+  `LOOPHOLE_ALLOW_LIVE_MUTATION=1`. Leave it unset.
+- The API is a thin layer over the same state as the CLI: `freenet-loophole --server <url> <subcommand>`
+  passes `LOOPHOLE_URL`. Note `freenet-loophole skills list|show` reads the local data dir, not the server; use
   `GET /api/skills` / `GET /api/skills/:id` for the running server's catalog.
 
 ## REST quick reference
@@ -123,5 +123,5 @@ id>` on the REST events endpoint rather than relying on SSE replay. Poll at ~1 s
 
 ## Related
 
-`artex-pipeline-usage`, `freenet-testnet-harness`, `freenet-vector-catalog`, `evidence-and-findings`,
+`loophole-pipeline-usage`, `freenet-testnet-harness`, `freenet-vector-catalog`, `evidence-and-findings`,
 `exploit-report-authoring`.
