@@ -12,3 +12,6 @@ node_modules/
 research/**/work/
 research/**/node*/
 *.dis
+__pycache__/
+*.pyc
+research/**/scripts/_cases_*.json

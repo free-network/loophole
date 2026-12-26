@@ -409,11 +409,13 @@ for probes. Key points:
 
 ## Live verification (2026-12-26)
 
-- **End-to-end demo:** `freenet-artex demo --serve --peers 2` on a fresh data directory ran
-  **18/18 executable vectors** through the agent pipeline: 18 intents done, 0 failed, 18 proven
-  findings, 90 run-linked evidence blobs (102 total including seed notes), 27 facts, 140 events,
-  and a **175,596-byte** Markdown report (`docs/reports/demo-report.md`; original under
-  `data/reports/`). The daemon then served the UI with the live 3-node testnet.
+- **End-to-end demo:** `freenet-artex demo --serve --peers 2` (release binary 18 MB, fresh data
+  directory) ran **18/18 executable vectors** through the agent pipeline as run
+  `run_26e9e16b009d`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
+  facts, 140 events, and a **175,670-byte** Markdown report (`docs/reports/demo-report.md`;
+  original under `data/reports/`). The daemon then served the UI with the live 3-node testnet;
+  smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log instances hosted on
+  all 3 nodes**.
 - **Seed findings:** 12 additional code-proven/research findings (host FDA-H-01..09, Radica
   R-07/R-08/R-09) are imported as `open`/research-seed, so the UI shows 30 findings total
   (2 critical, 8 high, 8 medium, 5 low, 7 info) without misrepresenting host code proofs as live

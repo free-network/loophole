@@ -156,14 +156,21 @@ def dec_delta(b):
 def run_wasm(contract, cases):
     """cases: list of {fn, params(hex), state(hex), extra(hex)}; returns decoded list."""
     tmp = os.path.join(BASE, 'scripts', f'_cases_{os.getpid()}.json')
-    with open(tmp, 'w') as f:
-        json.dump(cases, f)
-    env = dict(os.environ, BOARD_WASM=WASM[contract])
-    p = subprocess.run(['node', HARNESS, 'batch', tmp], capture_output=True, text=True, env=env)
-    os.unlink(tmp)
-    if p.returncode != 0:
-        raise RuntimeError('harness failed: ' + p.stderr[:2000])
-    return json.loads(p.stdout)
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(cases, f)
+        env = dict(os.environ, BOARD_WASM=WASM[contract])
+        p = subprocess.run(['node', HARNESS, 'batch', tmp], capture_output=True, text=True, env=env)
+        if p.returncode != 0:
+            raise RuntimeError('harness failed: ' + p.stderr[:2000])
+        return json.loads(p.stdout)
+    finally:
+        # Always remove the per-process case file, even if the harness failed or the
+        # process was interrupted (a leftover `_cases_<pid>.json` is not evidence).
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def _mk(fn, params, state, extra=b''):
