@@ -4225,9 +4225,9 @@ fn handle_intent_assign(state: &Arc<AppState>, caller: &Caller, args: &Value) ->
                 )));
             }
             let rr = r.role.trim().to_ascii_lowercase();
-            if rr != "worker" {
+            if !matches!(rr.as_str(), "worker" | "reverse") {
                 return Err(ToolFailure::error(format!(
-                    "agent '{agent_id}' is a {rr}; only workers can be assigned intents"
+                    "agent '{agent_id}' is a {rr}; only worker or reverse agents can be assigned intents"
                 )));
             }
         }
@@ -6405,6 +6405,54 @@ mod tests {
         assert_eq!(state.db.list_goals("run_i").unwrap().len(), 2);
         let res = call(&state, "control", "nope_tool", json!({}), pm.clone()).await;
         assert!(is_err(&res), "{res}");
+
+        // Reverse workers are worker-like: the planner can assign them intents (and only one
+        // open intent each), they see it in run_context and can call tools.* on it.
+        add_agent(&state, "run_i", "reverse-1", "reverse", Some("planner-1"));
+        let res = call(
+            &state,
+            "control",
+            "intent_add",
+            json!({"goal_id": goal_id, "title": "Reverse-inspect the Calliope thread asset"}),
+            pm.clone(),
+        )
+        .await;
+        assert!(!is_err(&res), "{res}");
+        let intent_r = structured(&res)["intent_id"].as_str().unwrap().to_string();
+        let res = call(
+            &state,
+            "control",
+            "intent_assign",
+            json!({"intent_id": intent_r, "agent_id": "reverse-1"}),
+            pm.clone(),
+        )
+        .await;
+        assert!(!is_err(&res), "reverse assign: {res}");
+        assert_eq!(structured(&res)["intent"]["assigned_agent_id"], "reverse-1");
+        let rm = meta("reverse-1", Some("planner-1"), "run_i");
+        let res = call(&state, "tools", "run_context", json!({}), rm.clone()).await;
+        assert!(!is_err(&res), "{res}");
+        assert_eq!(structured(&res)["agent"]["role"], "reverse");
+        assert_eq!(structured(&res)["intent"]["id"], intent_r.as_str());
+        // A reverse agent already holding an open intent cannot be assigned another one.
+        let res = call(
+            &state,
+            "control",
+            "intent_add",
+            json!({"goal_id": goal_id, "title": "Second reverse task"}),
+            pm.clone(),
+        )
+        .await;
+        let intent_r2 = structured(&res)["intent_id"].as_str().unwrap().to_string();
+        let res = call(
+            &state,
+            "control",
+            "intent_assign",
+            json!({"intent_id": intent_r2, "agent_id": "reverse-1"}),
+            pm.clone(),
+        )
+        .await;
+        assert!(is_err(&res), "double-assign guard: {res}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

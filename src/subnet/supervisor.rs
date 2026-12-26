@@ -1393,7 +1393,7 @@ impl Sup {
                 }
             }
         }
-        if role == "worker" {
+        if role == "worker" || role == "reverse" {
             let _ = self.map_worker_intent(agent_id, transcript);
         }
     }

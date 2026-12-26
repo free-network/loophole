@@ -171,6 +171,10 @@ echo "$vr" | jq -c '{run: .run.id, status: .run.status, findings: [.findings[] |
 FID="$(echo "$vr" | jq -r '.findings[0].id // empty')"
 [ -n "$FID" ] || fail "oracle run produced no finding"
 [ "$(curl -fsS "$BASE/api/findings/$FID" | jq -r '.finding.status')" = "confirmed" ] || fail "finding $FID is not confirmed"
+# The import testnet is no longer needed: stop it so the clean-room/fix retests have lab
+# slots (the lab limit is 3 running/starting testnets, and a server may already run a primary).
+curl -fsS -X DELETE "$BASE/api/testnets/$TN_AFF" >/dev/null 2>&1 || true
+echo "stopped import testnet $TN_AFF (frees a lab testnet slot)"
 
 say "5. auto clean-room retest (restricted loophole-retester agent)"
 CR_ID=""
@@ -192,7 +196,11 @@ else
   [ -n "$AGENT_ID" ] || fail "clean-room retest has no retester agent id"
   curl -fsS "$BASE/api/retests/$CR_ID/transcript" | jq -c '{retest_id, agent_id, available, messages: ((.transcript.messages // []) | length)}'
   CR_TN="$(curl -fsS "$BASE/api/retests/$CR_ID" | jq -r '.testnet_id // empty')"
-  [ -n "$CR_TN" ] && CREATED_TESTNETS+=("$CR_TN")
+  if [ -n "$CR_TN" ]; then
+    # Free the clean-room testnet slot for the fix retest (history keeps the stopped id).
+    curl -fsS -X DELETE "$BASE/api/testnets/$CR_TN" >/dev/null 2>&1 || true
+    echo "stopped clean-room testnet $CR_TN (frees a lab testnet slot)"
+  fi
 fi
 
 say "6. fix/regression retest against the fixed reference version"

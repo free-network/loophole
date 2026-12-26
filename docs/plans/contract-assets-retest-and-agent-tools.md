@@ -391,7 +391,7 @@ All five stages are implemented in the single crate; the verification report is
 | 2. Assets | done | `src/assets/**` (store/capture/http/tools/tests), `src/freenet/ws.rs` (`get_contract_with_code`, GET only), DB tables in `src/db.rs`, boot seeding in `src/main.rs`, router merge + finding enrichment in `src/server/mod.rs`, run/intent scope (`Run.asset_ids`, `Intent.asset_ids`), finding links, graph projection, CLI `assets`, UI Assets page + detail |
 | 3. Retests | done | `src/retest/**` (runner/tools/http/tests), DB `retests`, policy `AgentRole::Retester` + restricted allowlist, MCP caller resolution for `retest:<id>`, auto clean-room triggers, CLI `findings retest` + `retests`, UI finding Retests panel + transcript modal |
 | 4. Reverse worker + Calliope skills | done | `prompts/agent/{reverse,retester}.md`, `skills/calliope-reverse/**` (117 resources), `contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests`, `docs/SKILLS.md` (30 skills), HCL mixtures `reverse`/`retester` |
-| 5. Final | done | `docs/API.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/UI.md`, `docs/SKILLS.md`, report + fixtures + screenshots, full test suite, live restart + E2E, commits |
+| 5. Final | done | `docs/API.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/UI.md`, `docs/SKILLS.md`, [`docs/reports/assets-retests-e2e-report.md`](../reports/assets-retests-e2e-report.md) + fixtures + screenshots, full test suite (206 tests: 196 passed / 10 ignored), live data backup + clean restart, live assets/retests E2E, live autonomous reverse-worker runs (`run_bbaaafc910af` goal proven, `run_f2c5c4f0d469` completed), commits + push |
 
 ### Deviations / decisions made during implementation
 
@@ -421,6 +421,22 @@ All five stages are implemented in the single crate; the verification report is
   and used by `scripts/e2e-assets-retests.sh`.
 - **`_display`/`_reason` in policy digests.** `policy::args_digest` strips `_display` so hook
   digests match workbench `ToolCall.args_digest` (effective args); `redact_args` drops `_display`.
+- **Reverse workers hold intents.** The planner can assign intents to `reverse` agents like to
+  `worker` agents (`intent_assign` accepts both; the supervisor's prompt→intent fallback also
+  maps reverse agents). Found by the first live reverse-worker run and fixed (regression test in
+  `agent_mcp::tools::tests::run_context_intents_assignment_and_completion`).
+- **Cross-run finding links.** Agents may only link findings of their own run (or unscoped
+  manual findings) to assets via `asset_link_finding` (policy + handler); linking another run's
+  finding is denied by design — use the operator API/UI or record a fact. The live demo runs
+  surfaced this and were adjusted accordingly.
+- **Auto clean-room recursion guard.** `maybe_auto_clean_room` skips findings whose
+  `instance_id` belongs to an active retest's prepared instance, and the retester's `vector_run`
+  returns the oracle result directly without copying findings into the original run or
+  auto-triggering retests; the retester's sandbox relay/workspace are keyed by the retest id.
+  Found during the temp-server E2E (a clean-room retester's `vector_run` had spawned another
+  clean-room retest chain) and fixed (regression test in `retest::tests`).
+- **Live verification.** See the report for the fresh-data E2E, live E2E after the backup +
+  clean restart, Playwright UI suite (39/39) and the live autonomous reverse-worker runs.
 - **Asset deletion / graph.** Force-delete removes asset rows, versions, stored bytes, relations and
   finding links, but lab/real deployments and retests always block (history); the graph has no
   delete helpers, so deleted assets may leave their graph node behind.
