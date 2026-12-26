@@ -1,12 +1,34 @@
 # Plan: autonomous tool-using agent runs on subagent-net + bwrap/Nix toolbox
 
-Status: **proposal for review — not implemented**. Date: 2026-12-26.
+Status: **implementing (decisions locked; M0 + M1a + M3 surfaces done; M1b/M2 in progress)**. Date: 2026-12-26.
 Scope: freenet-loophole on Linux (x86_64), NixOS-style host with Nix + bubblewrap.
 **This revision replaces the earlier custom-loop plan: autonomous runs are built on
 `~/plan-ai/subagent-net` (its agent runtime, LLM client, subagents, tools, hooks, approvals,
 pause/fork) instead of a bespoke planner/worker/tool loop.** ArTeX remains the workflow
 reference for goals → intents → facts → findings → proof (ArTeX itself is Docker-based and built on
 Norma; we do not run ArTeX or Docker).
+
+## 0. Implementation progress (2026-12-26)
+
+Tracked in git on `main` (stage commits, all green at each commit):
+
+| Stage | Commit | State |
+| --- | --- | --- |
+| Sandbox foundation: plan, vendored subagent-net, Nix toolbox, bwrap runner, relay + free web egress, Freenet source fetch, **ro `/freenet-src`** mount, doctor | `f12f2f9` | **done** — `cargo test --lib`: 74 passed / 7 ignored; real-bwrap tests (`doctor`, `exec` isolation/limits/nix, `relay_and_egress`) pass via `LOOPHOLE_SANDBOX_TESTS=1 … --ignored`. `proxy_github=200`, plain HTTP 301, example.com blocked, direct 8787 000. Freenet source `20b0f978` (2026-12-26, v1.0.0) readable + EROFS; installed binary `1.0.0 (7907b3fc)`. |
+| Domain foundation: model/DB tables (goals, constraints, tool_calls, approvals, subnet_agents/events/cluster), config tokens/prompts, agent prompts, integration seams | `25f46c9` | **done** |
+| M3 product surface: autonomous run creation/dispatch, run detail, API routes (steer, goals/constraints, tool-calls, workspace, transcript, sandbox check, subnet status, tools), CLI, reports, UI, docs, `agent-toolbox` skill, NOTICE | `a43022d` | **done (wiring to M2 functions)** |
+| Stale docs/skills fixes + autonomous tests (creation, root goal, report sections) | `639a067` | **done** — 76 passed / 7 ignored |
+| M1b: `agent-mcp` stdio bridge + `/api/agent/tools*` + tool handlers (`get_freenet_source_path`, `sandbox_exec`, domain, `vector_run`) | — | in progress (`m1b`) |
+| M2: generated HCL, `subnet dev` sidecar, hub client, supervisor, policy hook, approvals, mirroring | — | in progress (`m2`) |
+| M4: live E2E (real testnet + DeepSeek), hardening, final clean instance | — | pending |
+
+Locked decisions (from §10): `subnet dev` sidecar; vendored snapshot (MIT, `NOTICE.md`); separate
+goals/planner/worker mixtures; role-scoped control/tools stdio MCP bridges; oracle-only confirmed
+findings; `web` free by default with github.com in the fixed allowlist; pinned-nixpkgs nix free;
+approvals only for allowlist expansion, `direct` egress and scope/budget changes; fork v1 = new run
+with copied goals/constraints/open facts/workspace + fresh planner; planner `max_children` 2
+(default) / shared per-run workspace; Freenet source reference exposed read-only at `/freenet-src`
+and via `get_freenet_source_path`.
 
 ## 1. Goal and non-goals
 
