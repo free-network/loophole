@@ -5,7 +5,10 @@
 *.db
 *.db-shm
 *.db-wal
+# Local secrets (copy .env.example to .env); never commit real keys.
 .env
+.env.*
+!.env.example
 .DS_Store
 node_modules/
 # Vendored vulnerable Radica client fixtures used at runtime by FDA-R-07/08/09 oracles.

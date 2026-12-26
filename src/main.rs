@@ -291,6 +291,10 @@ fn implemented_vector_ids() -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Load `.env` before clap reads env-backed options and before Config::from_env(). Variables
+    // already set in the environment win; values are never logged. RUST_LOG from `.env` takes
+    // effect because this runs before the tracing subscriber is initialized.
+    let dotenv = freenet_loophole::config::load_dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -298,6 +302,16 @@ async fn main() -> Result<()> {
         )
         .with_target(false)
         .init();
+    match dotenv {
+        Ok(Some(loaded)) => tracing::info!(
+            path = %loaded.path.display(),
+            applied = loaded.applied,
+            total = loaded.total,
+            "loaded .env (existing environment variables win)"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("could not load .env: {e:#}"),
+    }
 
     let cli = Cli::parse();
     let cfg = build_config(cli.data_dir.clone());

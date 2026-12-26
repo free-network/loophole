@@ -133,7 +133,7 @@ impl LlmClient {
         }
         if self.api_key.trim().is_empty() {
             return Err(anyhow!(
-                "LLM API key is not configured (set LOOPHOLE_LLM_API_KEY or PUT /api/settings llm_api_key); no request was sent"
+                "LLM API key is not configured (set LOOPHOLE_LLM_API_KEY or DEEPSEEK_API_KEY in the environment/.env, or PUT /api/settings llm_api_key); no request was sent"
             ));
         }
         if self.base_url.trim().is_empty() {

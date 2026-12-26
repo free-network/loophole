@@ -51,7 +51,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/skills/:id` | **Skill detail** | `GET /api/skills/:id`, `GET /api/vectors` (related labels) | Safe markdown render, generated TOC with smooth scroll, metadata/path/version, related vector links, category styling, reload |
 | `#/reports` | **Reports** | `GET /api/reports`, `GET /api/reports/:id/download`, `POST /api/reports`, `GET /api/runs?limit=100` | Master/detail: report list, inline preview (markdown rendered / JSON pretty / CSV table) with Raw toggle, download, copy raw, generate modal (title, scope, md/json/csv) |
 | `#/reports/:id` | Reports with a selected report | same | Deep link into a report preview |
-| `#/settings` | **Settings** | `GET/PUT /api/settings`, `GET /api/health` | LLM base URL/model/API key (masked, show/hide, only sent when retyped), autonomy radio cards, testnet/worker defaults, freenet binary + resolved path, sticky save bar with dirty state/discard, health card (live check), API/MCP endpoints, data paths, persisted overrides (secret-masked) |
+| `#/settings` | **Settings** | `GET/PUT /api/settings`, `GET /api/health` | LLM base URL/model/API key (masked, show/hide, only sent when retyped; environment/`.env` values are the defaults until overridden), autonomy radio cards, testnet/worker defaults, freenet binary + resolved path, sticky save bar with dirty state/discard, health card (live check), API/MCP endpoints, data paths, persisted overrides (secret-masked) |
 | anything else | **404** | — | Link back to Overview / Attack Lab / Findings |
 
 ### Query parameters supported inside hashes
@@ -491,7 +491,7 @@ Exercised in headless Chromium (Playwright) against the real release server:
 - **Mobile** — 390×844: no horizontal overflow (`scrollWidth == innerWidth`), off-canvas
   navigation with scrim, stacked overview, 2-col KPI rail, mobile topbar with theme toggle,
   bottom-sheet modals.
-- **Server tests** — `cargo test --lib`: 62 passed, 0 failed, 4 ignored; `node --check web/app.js`;
+- **Server tests** — `cargo test --lib`: 64 passed, 0 failed, 4 ignored; `node --check web/app.js`;
   release build embeds the UI (`include_str!`).
 - **Re-verified 2026-12-26 (executable findings):** with the 21-finding demo state, all pages were
   re-checked in both themes (zero console/page errors, no horizontal overflow), the findings page
@@ -503,6 +503,11 @@ Exercised in headless Chromium (Playwright) against the real release server:
   resize re-provisioned the network to the new node count with imported instances still hosted
   (`smoke ok`). An ignored integration test (`freenet::testnet::tests::resize_roundtrip`) covers
   grow, multi-gateway reshape, shrink, state-hash preservation and post-stop rejection.
+- **Re-verified 2026-12-26 (`.env`):** with a local `.env` (`LOOPHOLE_LLM_API_KEY` + model
+  `deepseek-flash`), the binary logs `loaded .env`, `/api/health` reports LLM ready with the model,
+  and the Settings page shows the base URL/model with the key masked (`********`) and absent from the
+  DOM in both themes; zero console/page errors. Alias loading (`DEEPSEEK_API_KEY`/`DEEPSEEK_MODEL`)
+  and the missing-`LOOPHOLE_ENV_FILE` warning were also checked.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.

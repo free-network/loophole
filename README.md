@@ -56,6 +56,27 @@ One-command demo + live UI:
 # in another terminal: ./target/release/freenet-loophole run start "audit all contracts" --testnet demo
 ```
 
+### Configuration and `.env`
+
+Copy [`.env.example`](.env.example) to `.env` (gitignored — never commit real keys) and fill in the
+optional LLM credentials:
+
+```bash
+cp .env.example .env
+# .env
+LOOPHOLE_LLM_BASE_URL=https://api.deepseek.com/v1   # OpenAI-compatible endpoint (default)
+LOOPHOLE_LLM_API_KEY=sk-...                         # or DEEPSEEK_API_KEY / OPENAI_API_KEY
+LOOPHOLE_LLM_MODEL=deepseek-flash                   # or DEEPSEEK_MODEL (default deepseek-chat)
+```
+
+The binary loads `.env` at startup from the working directory — falling back to the repository root,
+or an explicit `LOOPHOLE_ENV_FILE=/path/.env` — **before** CLI options and configuration are read, so
+`LOOPHOLE_ADDR`, `LOOPHOLE_DATA_DIR`, `LOOPHOLE_PEERS`, `RUST_LOG`, etc. can live there too. Variables
+already set in the process environment are never overwritten. Keys are never logged or emitted in
+events; `GET /api/settings` returns them masked. Without a key the planner stays deterministic; with a
+key, `planner=llm` / `auto` (or the Settings page) can use the LLM. Settings saved in the UI/API
+persist as SQLite overrides and take precedence over environment defaults.
+
 ### Screenshots
 
 The UI ships with **light and dark themes** — it follows the OS preference until you toggle it
@@ -284,6 +305,7 @@ src/
   server/    Axum REST + SSE + MCP + embedded UI
   main.rs    CLI
 web/         dependency-free SPA (embedded into the binary)
+.env.example template for the optional gitignored `.env` (LLM key/model/base URL, runtime settings)
 skills/      25 SKILL.md playbooks
 assets/      real Calliope/Radica WASM + captured states, pinned Radica client snapshot,
              optional audit-archive JSON (research fixtures; see assets/README.md)

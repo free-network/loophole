@@ -446,7 +446,8 @@ asymmetry (`FDA-H-01` → `FDA-C-03`, `FDA-R-02`), update coalescing/ordering (`
   and settings. `/api/findings` is 297,980 bytes (~3 ms) and `/api/dashboard` 180,732 bytes (~9 ms).
 - **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)` returned
   FDA-R-07 and FDA-C-02.
-- **Tests:** `cargo test --lib` → 62 passed, 0 failed, 4 ignored; the full attack runner sweep
+- **Tests:** `cargo test --lib` → 64 passed, 0 failed, 4 ignored (including `.env` parser and
+  existing-environment-wins tests); the full attack runner sweep
   (`attacks::runner::run_attacks -- --ignored`) produced **21/21 proven**, 0 not proven, 0 errors in
   48.4 s; the ignored testnet resize roundtrip (`freenet::testnet::tests::resize_roundtrip`) grows,
   reshapes and shrinks a real network while preserving an imported instance's state hash.

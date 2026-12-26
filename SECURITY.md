@@ -55,8 +55,12 @@ not reuse them as production identities.
   its Wasmtime sandbox; the tool itself does not execute untrusted WASM in-process.
 - Evidence blobs are addressed by BLAKE3 over their exact bytes; reports link hashes. Paths are
   limited to the data directory (no user-controlled traversal in evidence/report paths).
-- API keys for the optional LLM are stored in SQLite settings; the API returns them masked. Do
-  not expose the data directory. Use a local model or an environment key for sensitive targets.
+- API keys for the optional LLM can come from the process environment or a local `.env` file
+  (gitignored; `.env.example` contains placeholders only, and `.env` is recommended to be mode
+  `0600`), or be stored in SQLite settings via the Settings API. Real environment variables win over
+  `.env`. The API returns keys masked, keys are never logged or emitted in events, and the settings
+  page only sends a newly typed value. Do not commit `.env`, expose the data directory, or put keys
+  in reports/evidence. Use a local model or an environment key for sensitive targets.
 - The Radica client-fold vectors (`FDA-R-07/08/09`) execute the pinned vendored Radica modules in Node
   (`assets/radica-client/`, MIT). Those are trusted audited fixtures, not untrusted target code; the
   `--experimental-strip-types` flag is only needed to import the vendored `.ts` sources. Node is not

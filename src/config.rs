@@ -1,8 +1,9 @@
-//! Runtime configuration. Environment wins over defaults; mutable values live in
-//! the `settings` table and are resolved through [`crate::state::AppState`].
+//! Runtime configuration. Environment wins over defaults; a local `.env` file can populate the
+//! environment at startup (see [`load_dotenv`]); mutable values live in the `settings` table and
+//! are resolved through [`crate::state::AppState`].
 
 use crate::model::Autonomy;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,19 @@ pub struct Config {
 
 fn env_or(name: &str, default: impl Into<String>) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+/// First non-empty variable among `names`, else `default`. Provider aliases let both
+/// `LOOPHOLE_LLM_*` and `DEEPSEEK_*` (plus `OPENAI_API_KEY`) work from the environment or `.env`.
+fn env_first(names: &[&str], default: &str) -> String {
+    for name in names {
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                return v;
+            }
+        }
+    }
+    default.to_string()
 }
 
 fn manifest_dir() -> PathBuf {
@@ -63,9 +77,15 @@ impl Config {
             default_max_steps: env_or("LOOPHOLE_MAX_STEPS", "64").parse().unwrap_or(64),
             default_token_budget: env_or("LOOPHOLE_TOKEN_BUDGET", "200000").parse().unwrap_or(200_000),
             autonomy: env_or("LOOPHOLE_AUTONOMY", "full").parse().unwrap_or(Autonomy::Full),
-            llm_base_url: env_or("LOOPHOLE_LLM_BASE_URL", "https://api.deepseek.com/v1"),
-            llm_api_key: env_or("LOOPHOLE_LLM_API_KEY", ""),
-            llm_model: env_or("LOOPHOLE_LLM_MODEL", "deepseek-chat"),
+            llm_base_url: env_first(
+                &["LOOPHOLE_LLM_BASE_URL", "DEEPSEEK_BASE_URL"],
+                "https://api.deepseek.com/v1",
+            ),
+            llm_api_key: env_first(
+                &["LOOPHOLE_LLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"],
+                "",
+            ),
+            llm_model: env_first(&["LOOPHOLE_LLM_MODEL", "DEEPSEEK_MODEL"], "deepseek-chat"),
             testnet_timeout_secs: env_or("LOOPHOLE_TESTNET_TIMEOUT", "90").parse().unwrap_or(90),
         }
     }
@@ -133,4 +153,228 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+
+// ---------------------------------------------------------------------------
+// `.env` support
+// ---------------------------------------------------------------------------
+
+/// Result of loading a `.env` file at startup.
+#[derive(Debug, Clone)]
+pub struct DotenvLoaded {
+    pub path: PathBuf,
+    /// Variables added to the process environment (existing variables are never overwritten).
+    pub applied: usize,
+    /// Variables parsed from the file.
+    pub total: usize,
+}
+
+/// Load environment variables from a `.env` file at startup.
+///
+/// Lookup order:
+/// 1. `LOOPHOLE_ENV_FILE` when set (a missing explicit file is an error);
+/// 2. `.env` in the current working directory;
+/// 3. `.env` in the repository root (`CARGO_MANIFEST_DIR`), so launching the binary from another
+///    directory still finds the project file.
+///
+/// Variables already present in the process environment always win; `.env` only fills in unset
+/// ones. Nothing is loaded when no file exists. Values are never logged.
+pub fn load_dotenv() -> Result<Option<DotenvLoaded>> {
+    if let Some(explicit) = std::env::var("LOOPHOLE_ENV_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let path = PathBuf::from(explicit);
+        if !path.is_file() {
+            return Err(anyhow!(
+                "LOOPHOLE_ENV_FILE points to a missing file: {}",
+                path.display()
+            ));
+        }
+        return apply_dotenv_file(&path).map(Some);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".env"));
+    }
+    let manifest = manifest_dir().join(".env");
+    if !candidates.contains(&manifest) {
+        candidates.push(manifest);
+    }
+    for path in candidates {
+        if path.is_file() {
+            return apply_dotenv_file(&path).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn apply_dotenv_file(path: &Path) -> Result<DotenvLoaded> {
+    let contents = std::fs::read_to_string(path)
+        .with_context(|| format!("read .env file {}", path.display()))?;
+    let pairs = parse_dotenv(&contents);
+    let total = pairs.len();
+    let mut applied = 0usize;
+    for (key, value) in pairs {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(&key, value);
+            applied += 1;
+        }
+    }
+    Ok(DotenvLoaded {
+        path: path.to_path_buf(),
+        applied,
+        total,
+    })
+}
+
+/// Parse `.env` contents into `(key, value)` pairs.
+///
+/// Supports blank lines, `#` comments, an optional `export ` prefix, single-quoted literal values,
+/// double-quoted values with `\n`, `\r`, `\t`, `\"` and `\\` escapes, and unquoted values with
+/// trailing ` #` comments. Lines without `=` or with an invalid variable name are ignored.
+fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in contents.lines() {
+        let line = raw.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let mut chars = key.chars();
+        let valid = match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        };
+        if !valid {
+            continue;
+        }
+        out.push((key.to_string(), parse_dotenv_value(value)));
+    }
+    out
+}
+
+fn parse_dotenv_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return rest[..end].to_string();
+        }
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                '"' => return out,
+                other => out.push(other),
+            }
+        }
+    }
+    // Unquoted (or unterminated quote): strip an inline comment introduced by whitespace + '#'.
+    let mut end = raw.len();
+    for (i, c) in raw.char_indices() {
+        if c == '#'
+            && i > 0
+            && raw[..i]
+                .chars()
+                .last()
+                .map(|p| p.is_whitespace())
+                .unwrap_or(false)
+        {
+            end = i;
+            break;
+        }
+    }
+    raw[..end].trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn parse_dotenv_handles_comments_quotes_escapes_and_exports() {
+        let pairs = parse_dotenv(
+            r#"
+# full-line comment
+LOOPHOLE_LLM_API_KEY=sk-test-123
+export LOOPHOLE_LLM_MODEL=deepseek-flash
+QUOTED="hello world"
+SINGLE='literal # not a comment'
+ESCAPED="line1\nline2\"q\"\\end"
+INLINE=value # trailing comment
+HASH_IN_VALUE=abc#def
+EMPTY=
+BAD LINE
+1BAD=x
+NO_EQUALS
+"#,
+        );
+        let map: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+        assert_eq!(map.get("LOOPHOLE_LLM_API_KEY").map(String::as_str), Some("sk-test-123"));
+        assert_eq!(map.get("LOOPHOLE_LLM_MODEL").map(String::as_str), Some("deepseek-flash"));
+        assert_eq!(map.get("QUOTED").map(String::as_str), Some("hello world"));
+        assert_eq!(map.get("SINGLE").map(String::as_str), Some("literal # not a comment"));
+        assert_eq!(map.get("ESCAPED").map(String::as_str), Some("line1\nline2\"q\"\\end"));
+        assert_eq!(map.get("INLINE").map(String::as_str), Some("value"));
+        assert_eq!(map.get("HASH_IN_VALUE").map(String::as_str), Some("abc#def"));
+        assert_eq!(map.get("EMPTY").map(String::as_str), Some(""));
+        assert!(!map.contains_key("BAD LINE"));
+        assert!(!map.contains_key("1BAD"));
+        assert!(!map.contains_key("NO_EQUALS"));
+    }
+
+    #[test]
+    fn dotenv_does_not_override_existing_environment_and_ignores_missing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-dotenv-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        std::fs::write(
+            &path,
+            "LOOPHOLE_DOTENV_TEST_NEW=from-file\nLOOPHOLE_DOTENV_TEST_EXISTING=from-file\n",
+        )
+        .unwrap();
+        std::env::set_var("LOOPHOLE_DOTENV_TEST_EXISTING", "from-env");
+        std::env::remove_var("LOOPHOLE_DOTENV_TEST_NEW");
+        let loaded = apply_dotenv_file(&path).unwrap();
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.total, 2);
+        assert_eq!(loaded.applied, 1);
+        assert_eq!(std::env::var("LOOPHOLE_DOTENV_TEST_NEW").unwrap(), "from-file");
+        assert_eq!(std::env::var("LOOPHOLE_DOTENV_TEST_EXISTING").unwrap(), "from-env");
+        std::env::remove_var("LOOPHOLE_DOTENV_TEST_NEW");
+        std::env::remove_var("LOOPHOLE_DOTENV_TEST_EXISTING");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A missing explicit path is an error; missing default candidates are not.
+        let missing = dir.join("nope.env");
+        assert!(apply_dotenv_file(&missing).is_err());
+    }
 }
