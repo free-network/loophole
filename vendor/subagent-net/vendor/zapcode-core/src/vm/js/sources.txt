@@ -1,0 +1,321 @@
+// node 22's source text of its functions written in JavaScript (made by
+// running node 22): `\u0001owner method`, then the text.
+__global__ setTimeout
+function setTimeout(callback, after, ...args) {
+  validateFunction(callback, 'callback');
+  const timeout = new Timeout(callback, after, args.length ? args : undefined, false, true);
+  insert(timeout, timeout._idleTimeout);
+  return timeout;
+}
+__global__ setInterval
+function setInterval(callback, repeat, ...args) {
+  validateFunction(callback, 'callback');
+  const timeout = new Timeout(callback, repeat, args.length ? args : undefined, true, true);
+  insert(timeout, timeout._idleTimeout);
+  return timeout;
+}
+__global__ setImmediate
+function setImmediate(callback, ...args) {
+  validateFunction(callback, 'callback');
+  return new Immediate(callback, args.length ? args : undefined);
+}
+__global__ clearTimeout
+function clearTimeout(timer) {
+  if (timer?._onTimeout) {
+    timer._onTimeout = null;
+    unenroll(timer);
+    return;
+  }
+  if (typeof timer === 'number' || typeof timer === 'string') {
+    const timerInstance = knownTimersById[timer];
+    if (timerInstance !== undefined) {
+      timerInstance._onTimeout = null;
+      unenroll(timerInstance);
+    }
+  }
+}
+__global__ clearInterval
+function clearInterval(timer) {
+  // clearTimeout and clearInterval can be used to clear timers created from
+  // both setTimeout and setInterval, as specified by HTML Living Standard:
+  // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-setinterval
+  clearTimeout(timer);
+}
+__global__ clearImmediate
+function clearImmediate(immediate) {
+  if (!immediate || immediate._destroyed)
+    return;
+
+  immediateInfo[kCount]--;
+  immediate._destroyed = true;
+
+  if (immediate[kRefed] && --immediateInfo[kRefCount] === 0) {
+    // We need to use the binding as the receiver for fast API calls.
+    binding.toggleImmediateRef(false);
+  }
+  immediate[kRefed] = null;
+
+  emitDestroy(immediate[async_id_symbol]);
+
+  immediate._onImmediate = null;
+
+  immediateQueue.remove(immediate);
+}
+__global__ queueMicrotask
+function queueMicrotask(callback) {
+  validateFunction(callback, 'callback');
+
+  const asyncResource = new AsyncResource(
+    'Microtask',
+    defaultMicrotaskResourceOpts,
+  );
+  asyncResource.callback = callback;
+
+  enqueueMicrotask(FunctionPrototypeBind(runMicrotask, asyncResource));
+}
+__global__ structuredClone
+function structuredClone(value, options) {
+  if (arguments.length === 0) {
+    throw new ERR_MISSING_ARGS('The value argument must be specified');
+  }
+
+  const idlOptions = webidl.converters.StructuredSerializeOptions(
+    options,
+    {
+      __proto__: null,
+      prefix: "Failed to execute 'structuredClone'",
+      context: 'Options',
+    },
+  );
+
+  const serializedData = nativeStructuredClone(value, idlOptions);
+  return serializedData;
+}
+__global__ atob
+function atob(input) {
+  if (arguments.length === 0) {
+    throw new ERR_MISSING_ARGS('input');
+  }
+
+  const result = _atob(`${input}`);
+
+  switch (result) {
+    case -2: // Invalid character
+      throw lazyDOMException('Invalid character', 'InvalidCharacterError');
+    case -1: // Single character remained
+      throw lazyDOMException(
+        'The string to be decoded is not correctly encoded.',
+        'InvalidCharacterError');
+    case -3: // Possible overflow
+      // TODO(@anonrig): Throw correct error in here.
+      throw lazyDOMException('The input causes overflow.', 'InvalidCharacterError');
+    default:
+      return result;
+  }
+}
+__global__ btoa
+function btoa(input) {
+  // The implementation here has not been performance optimized in any way and
+  // should not be.
+  // Refs: https://github.com/nodejs/node/pull/38433#issuecomment-828426932
+  if (arguments.length === 0) {
+    throw new ERR_MISSING_ARGS('input');
+  }
+  const result = _btoa(`${input}`);
+  if (result === -1) {
+    throw lazyDOMException('Invalid character', 'InvalidCharacterError');
+  }
+  return result;
+}
+__global__ Timeout
+class Timeout {
+  // Timer constructor function.
+  // The entire prototype is defined in lib/timers.js
+  constructor(callback, after, args, isRepeat, isRefed) {
+    after *= 1; // Coalesce to number or NaN
+    if (!(after >= 1 && after <= TIMEOUT_MAX)) {
+      if (after > TIMEOUT_MAX) {
+        process.emitWarning(`${after} does not fit into` +
+                            ' a 32-bit signed integer.' +
+                            '\nTimeout duration was set to 1.',
+                            'TimeoutOverflowWarning');
+      }
+      after = 1; // Schedule on next tick, follows browser behavior
+    }
+
+    this._idleTimeout = after;
+    this._idlePrev = this;
+    this._idleNext = this;
+    this._idleStart = null;
+    this._onTimeout = callback;
+    this._timerArgs = args;
+    this._repeat = isRepeat ? after : null;
+    this._destroyed = false;
+
+    if (isRefed)
+      incRefCount();
+    this[kRefed] = isRefed;
+    this[kHasPrimitive] = false;
+
+    initAsyncResource(this, 'Timeout');
+  }
+
+  // Make sure the linked list only shows the minimal necessary information.
+  [inspect.custom](_, options) {
+    return inspect(this, {
+      ...options,
+      // Only inspect one level.
+      depth: 0,
+      // It should not recurse.
+      customInspect: false,
+    });
+  }
+
+  refresh() {
+    if (this[kRefed])
+      active(this);
+    else
+      unrefActive(this);
+
+    return this;
+  }
+
+  unref() {
+    if (this[kRefed]) {
+      this[kRefed] = false;
+      if (!this._destroyed)
+        decRefCount();
+    }
+    return this;
+  }
+
+  ref() {
+    if (!this[kRefed]) {
+      this[kRefed] = true;
+      if (!this._destroyed)
+        incRefCount();
+    }
+    return this;
+  }
+
+  hasRef() {
+    return this[kRefed];
+  }
+}
+__global__ Immediate
+class Immediate {
+  constructor(callback, args) {
+    this._idleNext = null;
+    this._idlePrev = null;
+    this._onImmediate = callback;
+    this._argv = args;
+    this._destroyed = false;
+    this[kRefed] = false;
+
+    initAsyncResource(this, 'Immediate');
+
+    this.ref();
+    immediateInfo[kCount]++;
+
+    immediateQueue.append(this);
+  }
+
+  ref() {
+    if (this[kRefed] === false) {
+      this[kRefed] = true;
+
+      if (immediateInfo[kRefCount]++ === 0) {
+        // We need to use the binding as the receiver for fast API calls.
+        binding.toggleImmediateRef(true);
+      }
+    }
+    return this;
+  }
+
+  unref() {
+    if (this[kRefed] === true) {
+      this[kRefed] = false;
+      if (--immediateInfo[kRefCount] === 0) {
+        // We need to use the binding as the receiver for fast API calls.
+        binding.toggleImmediateRef(false);
+      }
+    }
+    return this;
+  }
+
+  hasRef() {
+    return !!this[kRefed];
+  }
+}
+__ext__@Timeout.prototype refresh
+refresh() {
+    if (this[kRefed])
+      active(this);
+    else
+      unrefActive(this);
+
+    return this;
+  }
+__ext__@Timeout.prototype unref
+unref() {
+    if (this[kRefed]) {
+      this[kRefed] = false;
+      if (!this._destroyed)
+        decRefCount();
+    }
+    return this;
+  }
+__ext__@Timeout.prototype ref
+ref() {
+    if (!this[kRefed]) {
+      this[kRefed] = true;
+      if (!this._destroyed)
+        incRefCount();
+    }
+    return this;
+  }
+__ext__@Timeout.prototype hasRef
+hasRef() {
+    return this[kRefed];
+  }
+__ext__@Timeout.prototype close
+function() {
+  clearTimeout(this);
+  return this;
+}
+__ext__@Timeout.prototype @@toPrimitive
+function() {
+  const id = this[async_id_symbol];
+  if (!this[kHasPrimitive]) {
+    this[kHasPrimitive] = true;
+    knownTimersById[id] = this;
+  }
+  return id;
+}
+__ext__@Immediate.prototype ref
+ref() {
+    if (this[kRefed] === false) {
+      this[kRefed] = true;
+
+      if (immediateInfo[kRefCount]++ === 0) {
+        // We need to use the binding as the receiver for fast API calls.
+        binding.toggleImmediateRef(true);
+      }
+    }
+    return this;
+  }
+__ext__@Immediate.prototype unref
+unref() {
+    if (this[kRefed] === true) {
+      this[kRefed] = false;
+      if (--immediateInfo[kRefCount] === 0) {
+        // We need to use the binding as the receiver for fast API calls.
+        binding.toggleImmediateRef(false);
+      }
+    }
+    return this;
+  }
+__ext__@Immediate.prototype hasRef
+hasRef() {
+    return !!this[kRefed];
+  }

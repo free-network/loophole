@@ -18,6 +18,7 @@ pub mod model;
 pub mod pipeline;
 pub mod presets;
 pub mod report;
+pub mod sandbox;
 pub mod server;
 pub mod skills;
 pub mod state;

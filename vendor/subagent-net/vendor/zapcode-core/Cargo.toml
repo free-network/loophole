@@ -1,0 +1,80 @@
+[package]
+name = "zapcode-core"
+version = "1.5.3" # x-release-please-version
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/TheUncharted/zapcode"
+description = "A minimal, secure TypeScript subset interpreter — parse, compile, execute, snapshot"
+homepage = "https://github.com/TheUncharted/zapcode"
+keywords = ["typescript", "interpreter", "sandbox", "ai", "mcp"]
+categories = ["compilers", "wasm"]
+
+[dependencies]
+oxc_parser = "0.117.0"
+oxc_ast = "0.117.0"
+oxc_allocator = "0.117.0"
+oxc_span = "0.117.0"
+oxc_syntax = "0.117.0"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+postcard = { version = "1.1.3", features = ["alloc"] }
+indexmap = { version = "2.13.0", features = ["serde"] }
+thiserror = "2.0.18"
+num-bigint = { version = "0.4", features = ["serde"] }
+num-traits = "0.2"
+num-integer = "0.1"
+# (0026) regress 0.12.0 is vendored in src/regress (interruptible by the time limit); its one dependency:
+memchr = "2"
+url = "2"
+# (subnet patch 0025) Intl: ICU4X 2.2 (CLDR 48.2, as node 22's ICU 78), and
+# jiff's bundled tzdb (2026a, never the host's).
+icu = { version = "=2.2.0", features = ["compiled_data", "unstable"] }
+icu_normalizer = "=2.2.0"
+icu_experimental = { version = "=0.5.0", features = ["compiled_data"] }
+icu_provider = { version = "=2.2.0", features = ["sync", "baked"] }
+icu_locale_core = { version = "=2.2.0" }
+jiff = { version = "=0.2.31", default-features = false, features = ["std", "alloc", "tzdb-bundle-always"] }
+jiff-tzdb = "=0.1.6"
+writeable = "0.6"
+# (0027) crypto.subtle.digest, and the bytes crypto draws from the logged randomness.
+# (0033) The 0.11 generation, as the crates below.
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
+# (0031) node's `crypto.createHash("md5")` (`__digest`).
+md-5 = "0.11"
+# (0033) node's crypto (ciphers, signatures, key pairs, key encodings, key
+# agreement, certificates) and crypto.subtle: RustCrypto's pure-Rust crates;
+# their randomness a ChaCha20 stream seeded from the run's logged one.
+aes = "0.9"
+chacha20 = { version = "0.10", features = ["rng"] }
+chacha20poly1305 = "0.11"
+rand_core = "0.10"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "pkcs5", "hazmat"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+pkcs8 = { version = "0.11", features = ["pem", "encryption"] }
+spki = { version = "0.8", features = ["pem"] }
+der = { version = "0.8", features = ["pem", "oid"] }
+x509-cert = "0.3"
+hmac = "0.13"
+hkdf = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+scrypt = { version = "0.12", default-features = false }
+pkcs1 = "0.8"
+signature = "3"
+# (0034) node's Ed448 and X448 keys: RustCrypto's, whose 0.14 generation is a
+# pre-release yet (pinned).
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing", "alloc"] }
+x448 = { version = "=0.14.0-pre.12", default-features = false }
+# (0027) The search collations' baked data (src/intl/data/collation_search.rs.data).
+zerovec = "0.11"
+potential_utf = "0.1"
+
+# (0042) The time limit counts the thread's CPU time (`sandbox::cpu`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+

@@ -24,6 +24,12 @@ pub struct Config {
     pub llm_api_key: String,
     pub llm_model: String,
     pub testnet_timeout_secs: u64,
+    /// Nix FHS toolbox build output (scripts/build-toolbox.sh; default nix/toolbox/result).
+    pub toolbox_dir: PathBuf,
+    /// subagent-net `subnet` binary built from the vendored snapshot (scripts/build-subnet.sh).
+    pub subnet_bin: String,
+    /// Latest Freenet source reference checkout (scripts/fetch-freenet-source.sh; default data/freenet-source).
+    pub freenet_src_dir: PathBuf,
 }
 
 fn env_or(name: &str, default: impl Into<String>) -> String {
@@ -43,7 +49,7 @@ fn env_first(names: &[&str], default: &str) -> String {
     default.to_string()
 }
 
-fn manifest_dir() -> PathBuf {
+pub fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
@@ -87,6 +93,24 @@ impl Config {
             ),
             llm_model: env_first(&["LOOPHOLE_LLM_MODEL", "DEEPSEEK_MODEL"], "deepseek-chat"),
             testnet_timeout_secs: env_or("LOOPHOLE_TESTNET_TIMEOUT", "90").parse().unwrap_or(90),
+            toolbox_dir: PathBuf::from(env_or(
+                "LOOPHOLE_TOOLBOX",
+                manifest_dir().join("nix/toolbox/result").to_string_lossy().to_string(),
+            )),
+            subnet_bin: env_or(
+                "SUBNET_BIN",
+                manifest_dir()
+                    .join("target/subnet-vendor/debug/subnet")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            freenet_src_dir: PathBuf::from(env_or(
+                "LOOPHOLE_FREENET_SRC",
+                manifest_dir()
+                    .join("data/freenet-source")
+                    .to_string_lossy()
+                    .to_string(),
+            )),
         }
     }
 
