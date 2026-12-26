@@ -33,6 +33,20 @@ evidence, sandbox metadata) and streams it to the UI/SSE.
 - `tools.intent_complete` — finish your intent with a summary (outcome `done|failed|blocked`).
 - `tools.evidence_read`, `tools.testnet_info`, `tools.vectors_list`, `tools.skills_list`,
   `tools.skills_read` — read-only helpers.
+- **Target provisioning** (both servers, except `evidence_write` which is tools-only):
+  - `vector_create` / `vector_update` / `vector_get` / `vector_delete` / `vector_validate` /
+    `vector_resource_write` — author a **custom oracle vector** (Python/Node/Bash) for a new
+    target; `vector_get` returns the script + verdict protocol; the vector runs via `vector_run`
+    (lab sandbox, `/vector` resources) and a proven verdict becomes a confirmed finding.
+  - `skill_create` / `skill_update` / `skill_delete` / `skill_resource_write` — record the target
+    playbook/template as an agent-authored skill (bundled skills are read-only).
+  - `evidence_write(label, kind?, text?|content_base64?, ...)` — store run-scoped evidence bytes
+    (max 1 MiB) to cite in `record_fact`/`propose_finding`/`retest_record_result`.
+  - `lab_instance_state(instance_id, node_index?, max_bytes?)` — bounded read of a lab instance's
+    current state (state_len/hash/hex prefix + base64 prefix), for state_before/after evidence.
+  - `asset_version_add(..., workspace_path="target/contracts/x.wasm")` uploads a WASM file from
+    **your** sandbox `/workspace` (the workbench maps it to the run workspace); a `/workspace/...`
+    or plain relative `wasm_path` is mapped too. See `target-provisioning` for the full route.
 
 Planners use `control.*` (goals, constraints, intents, `goal_prove`, `goal_abandon`, reads)
 instead of sandbox tools.
@@ -53,6 +67,9 @@ instead of sandbox tools.
   direct internet fails. Two controlled hops are provided:
   - **`lab` (testnet relay):** `ws://127.0.0.1:<port>` for each node in `/workspace/testnet.json`
     (env `WS_API_PORT` is set to the first node's port). `fdev`/`fdev-node` talk to these ports.
+    Files you write in `/workspace` are the run workspace: `asset_version_add(workspace_path=...)`
+    reads them from the host side, and a custom vector's sandbox gets a fresh `/workspace` (only
+    its `/vector` resources carry over).
   - **`web` (free allowlisted egress):** an HTTP proxy at `http://127.0.0.1:18080`
     (`HTTP_PROXY`/`HTTPS_PROXY` are set; `NO_PROXY=127.0.0.1,localhost,::1`). Allowed hosts:
     `github.com`, `api.github.com`, `raw.githubusercontent.com`, `codeload.github.com`,

@@ -194,6 +194,15 @@ const GOALS_DENIED_TOOLS: &[&str] = &[
     "retest_start",
     "retest_cancel",
     "fetch_crate_source",
+    // target provisioning mutators: the goals agent only decomposes the operator goal
+    "vector_create",
+    "vector_update",
+    "vector_delete",
+    "vector_resource_write",
+    "skill_create",
+    "skill_update",
+    "skill_delete",
+    "skill_resource_write",
 ];
 
 /// Restricted toolset for the clean-room retester: it must work only from
@@ -220,6 +229,11 @@ const RETESTER_TOOLS: &[&str] = &[
     "get_freenet_source_path",
     "fetch_crate_source",
     "crate_source_list",
+    // read-only custom-vector inspection + evidence capture for the verdict
+    "vector_get",
+    "vector_validate",
+    "lab_instance_state",
+    "evidence_write",
 ];
 
 /// Arguments that must never be accepted from a model (host escape / mount /
@@ -602,7 +616,9 @@ fn check_cwd(args: &Value) -> Option<Outcome> {
     None
 }
 
-/// Check a vector id/code against the catalog; returns the canonical id.
+/// Check a vector id/code against the built-in catalog; returns the canonical vector.
+/// Kept pure for callers without an `AppState`; use [`resolve_vector_for`] when custom
+/// agent-authored vectors should also resolve.
 pub fn resolve_vector(raw: &str) -> Option<VectorDef> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -611,6 +627,11 @@ pub fn resolve_vector(raw: &str) -> Option<VectorDef> {
     crate::vectors::catalog()
         .into_iter()
         .find(|v| v.id == raw || v.code.eq_ignore_ascii_case(raw))
+}
+
+/// Resolve a vector id/code against the built-in catalog merged with custom vectors.
+pub fn resolve_vector_for(state: &AppState, raw: &str) -> Option<VectorDef> {
+    crate::custom_vectors::find_def(state, raw)
 }
 
 fn check_sandbox_exec(run: &Run, args: &Value) -> Option<Outcome> {
@@ -659,7 +680,7 @@ fn check_vector_run(state: &AppState, run: &Run, args: &Value) -> Option<Outcome
     else {
         return Some(Outcome::deny("vector_run requires a vector_id"));
     };
-    let Some(def) = resolve_vector(raw) else {
+    let Some(def) = resolve_vector_for(state, raw) else {
         return Some(Outcome::deny(format!("unknown vector {raw:?}")));
     };
     if !def.implemented {
@@ -916,7 +937,7 @@ fn check_retest_start(state: &AppState, run: &Run, args: &Value) -> Option<Outco
 /// Extra restrictions for the clean-room retester: only its own retest id, only
 /// the finding's target vector, only its prepared testnet/instance and lab-only
 /// network for sandbox probes.
-fn check_retester_targets(run: &Run, short: &str, args: &Value) -> Option<Outcome> {
+fn check_retester_targets(state: &AppState, run: &Run, short: &str, args: &Value) -> Option<Outcome> {
     let retest_id = run
         .subnet_tenant
         .as_deref()
@@ -950,7 +971,7 @@ fn check_retester_targets(run: &Run, short: &str, args: &Value) -> Option<Outcom
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let canonical = resolve_vector(raw).map(|d| d.id);
+                let canonical = resolve_vector_for(state, raw).map(|d| d.id);
                 let matches = canonical
                     .as_deref()
                     .map(|c| run.vector_ids.iter().any(|v| v == c))
@@ -1071,8 +1092,12 @@ pub fn evaluate(
             if !CONTROL_TOOLS.contains(&short) {
                 return Outcome::deny(format!("unknown control tool {tool:?}"));
             }
+            // The goals agent is read-only: deny testnet mutations and all other mutating
+            // provisioning/asset/retest tools, but allow the read-only `testnet_info` (the
+            // goals prompt tells it to call that for the run context).
             if role == AgentRole::Goals
-                && (short.starts_with("testnet_") || GOALS_DENIED_TOOLS.contains(&short))
+                && ((short.starts_with("testnet_") && short != "testnet_info")
+                    || GOALS_DENIED_TOOLS.contains(&short))
             {
                 return Outcome::deny(format!(
                     "goals agents are read-only: {tool:?} is not allowed for the goals role"
@@ -1102,7 +1127,7 @@ pub fn evaluate(
                         "clean-room retesters may not call {tool:?}; use retest_context, vector_run, sandbox_exec, workspace/skills tools and retest_record_result"
                     ));
                 }
-                if let Some(o) = check_retester_targets(run, short, args) {
+                if let Some(o) = check_retester_targets(state, run, short, args) {
                     return o;
                 }
             }
@@ -2266,5 +2291,134 @@ mod tests {
         assert!(red.get("_display").is_none(), "_display is not persisted in audit args");
         assert_eq!(red["token"], "***");
         assert_eq!(red["command"], "ls");
+    }
+    #[test]
+    fn provisioning_tools_role_gating() {
+        let (state, dir) = temp_state("prov-tools");
+        let run = make_run(&state, "run_prov");
+        let planner = "11111111-1111-1111-1111-111111111111";
+        let worker = "22222222-2222-2222-2222-222222222222";
+        let goals = "33333333-3333-3333-3333-333333333333";
+        let retester = "44444444-4444-4444-4444-444444444444";
+        make_agent(&state, &run, planner, "planner", "loophole-planner@h", None);
+        make_agent(&state, &run, worker, "worker", "loophole-worker@h", Some(planner));
+        make_agent(&state, &run, goals, "goals", "loophole-goals@h", None);
+        make_agent(&state, &run, retester, "retester", "loophole-retester@h", None);
+        let ev = |role, caller: &str, tool: &str, args: serde_json::Value| {
+            evaluate(&state, &run, role, caller, tool, &args).decision
+        };
+
+        // Planner (control) may author custom vectors/skills and read lab state.
+        for tool in [
+            "vector_create",
+            "vector_update",
+            "vector_get",
+            "vector_delete",
+            "vector_validate",
+            "vector_resource_write",
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_resource_write",
+            "lab_instance_state",
+        ] {
+            assert_eq!(
+                ev(AgentRole::Planner, planner, &format!("control.{tool}"), json!({})),
+                Decision::Allow,
+                "planner should be allowed control.{tool}"
+            );
+        }
+        // Planner has no tools.* server.
+        assert_eq!(
+            ev(AgentRole::Planner, planner, "tools.evidence_write", json!({"label": "x"})),
+            Decision::Deny
+        );
+
+        // Worker (tools) may author vectors/skills and write evidence.
+        for tool in [
+            "vector_create",
+            "vector_update",
+            "vector_get",
+            "vector_delete",
+            "vector_validate",
+            "vector_resource_write",
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_resource_write",
+            "evidence_write",
+            "lab_instance_state",
+        ] {
+            assert_eq!(
+                ev(AgentRole::Worker, worker, &format!("tools.{tool}"), json!({})),
+                Decision::Allow,
+                "worker should be allowed tools.{tool}"
+            );
+        }
+
+        // Goals is read-only: mutating provisioning tools are denied, reads allowed.
+        for tool in [
+            "vector_create",
+            "vector_update",
+            "vector_delete",
+            "vector_resource_write",
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_resource_write",
+        ] {
+            let d = evaluate(&state, &run, AgentRole::Goals, goals, &format!("control.{tool}"), &json!({}));
+            assert_eq!(d.decision, Decision::Deny, "goals must be denied control.{tool}");
+            assert!(d.reason.unwrap().contains("read-only"));
+        }
+        for tool in ["vector_get", "vector_validate", "lab_instance_state"] {
+            assert_eq!(
+                ev(AgentRole::Goals, goals, &format!("control.{tool}"), json!({})),
+                Decision::Allow,
+                "goals should be allowed control.{tool}"
+            );
+        }
+        // evidence_write is tools-server only.
+        assert_eq!(
+            ev(AgentRole::Goals, goals, "control.evidence_write", json!({"label": "x"})),
+            Decision::Deny
+        );
+        // goals may read the run testnet view (the goals prompt instructs it to call testnet_info)
+        // but never mutate testnets.
+        assert_eq!(
+            ev(AgentRole::Goals, goals, "control.testnet_info", json!({})),
+            Decision::Allow
+        );
+        let d = evaluate(&state, &run, AgentRole::Goals, goals, "control.testnet_create", &json!({}));
+        assert_eq!(d.decision, Decision::Deny);
+        assert!(d.reason.unwrap().contains("read-only"));
+
+        // Clean-room retester: read-only vector inspection + evidence capture allowed;
+        // any vector/skill mutation denied.
+        for tool in ["vector_get", "vector_validate", "lab_instance_state", "evidence_write"] {
+            assert_eq!(
+                ev(AgentRole::Retester, retester, &format!("tools.{tool}"), json!({})),
+                Decision::Allow,
+                "retester should be allowed tools.{tool}"
+            );
+        }
+        for tool in [
+            "vector_create",
+            "vector_update",
+            "vector_delete",
+            "vector_resource_write",
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_resource_write",
+        ] {
+            let d = evaluate(&state, &run, AgentRole::Retester, retester, &format!("tools.{tool}"), &json!({}));
+            assert_eq!(d.decision, Decision::Deny, "retester must be denied tools.{tool}");
+        }
+        assert!(retester_tool_allowed("evidence_write"));
+        assert!(retester_tool_allowed("lab_instance_state"));
+        assert!(!retester_tool_allowed("vector_create"));
+        assert!(!retester_tool_allowed("skill_create"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

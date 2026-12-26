@@ -14,7 +14,6 @@ use crate::agents::{AgentEventKind, AgentSession};
 use crate::attacks::AttackOutcome;
 use crate::model::*;
 use crate::state::{AppState, RunControl};
-use crate::vectors;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -181,7 +180,7 @@ fn emit_intent_created(state: &Arc<AppState>, run_id: &str, intent: &Intent, ski
     )?;
     let _ = state.add_graph_edge(Some(run_id), &goal_node, &inode, "spawns");
     if let Some(vid) = intent.vector_id.as_deref() {
-        if let Some(vdef) = vectors::find(vid) {
+        if let Some(vdef) = crate::custom_vectors::find_def(state, vid) {
             let vnode = format!("vector:{vid}");
             // Vector nodes are global asset nodes (same convention as the
             // attack engine), so every run graph can reference them.
@@ -291,7 +290,7 @@ fn link_finding_graph(state: &Arc<AppState>, run_id: &str, intent: &Intent, find
     let _ = state.add_graph_edge(Some(run_id), &format!("intent:{}", intent.id), &fnode, "produced");
     let _ = state.add_graph_edge(Some(run_id), &format!("goal:{run_id}"), &fnode, "yielded");
     if let Some(vid) = finding.vector_id.as_deref().or(intent.vector_id.as_deref()) {
-        if let Some(vdef) = vectors::find(vid) {
+        if let Some(vdef) = crate::custom_vectors::find_def(state, vid) {
             let vnode = format!("vector:{vid}");
             // Global asset node, matching the attack engine's convention.
             let _ = state.ensure_graph_node(
@@ -468,7 +467,10 @@ fn persist_fallback_finding(
             ev_ids.push(ev.id);
         }
     }
-    let vdef = intent.vector_id.as_deref().and_then(vectors::find);
+    let vdef = intent
+        .vector_id
+        .as_deref()
+        .and_then(|v| crate::custom_vectors::find_def(state, v));
     let now = now_iso();
     let mut details = if result.details.is_null() {
         json!({})
@@ -567,7 +569,7 @@ async fn run_intent_inner(
 ) -> Result<()> {
     let run_id = run.id.as_str();
     let vector_id = intent.vector_id.clone().unwrap_or_default();
-    let vector = vectors::find(&vector_id);
+    let vector = crate::custom_vectors::find_def(state, &vector_id);
     let agent_id = worker.id().to_string();
 
     // Mark the intent running and assigned to this worker agent.

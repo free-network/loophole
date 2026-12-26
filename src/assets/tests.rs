@@ -2734,3 +2734,128 @@ async fn live_capture_7509_read_only_when_key_set() {
         .unwrap();
     assert_eq!(version.code_hash_hex, res["captured"]["code_hash_hex"].as_str().unwrap());
 }
+
+#[tokio::test]
+async fn mcp_workspace_path_uploads_wasm_from_run_workspace() {
+    let (state, dir) = seeded_state("workspace-upload");
+    // A run workspace file written as if by sandbox_exec (host: <data>/runs/<id>/workspace).
+    let run_id = "run_ws_test";
+    let ws = crate::sandbox::ensure_workspace(&state, run_id).unwrap();
+    let web_art = state.db.get_artifact("preset-calliope-web").unwrap().unwrap();
+    let wasm = std::fs::read(&web_art.wasm_path).unwrap();
+    std::fs::create_dir_all(ws.join("target/contracts")).unwrap();
+    std::fs::write(ws.join("target/contracts/web.wasm"), &wasm).unwrap();
+    let data_dir = state.config.data_dir.display().to_string();
+
+    // Register an asset and upload via workspace_path (sandbox-relative path).
+    let reg = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_register",
+        &json!({"name": "WS Upload", "kind": "app"}),
+    )
+    .await
+    .unwrap();
+    let aid = reg["asset"]["id"].as_str().unwrap().to_string();
+    let v = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({
+            "asset_id": aid,
+            "workspace_path": "target/contracts/web.wasm",
+            "params_hex": web_art.params_hex,
+            "label": "from-workspace",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["version"]["code_hash_hex"], web_art.code_hash_hex);
+    assert_eq!(v["version"]["label"], "from-workspace");
+
+    // The sandbox view '/workspace/...' is mapped to the same run workspace.
+    let v2 = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({
+            "asset_id": aid,
+            "wasm_path": "/workspace/target/contracts/web.wasm",
+            "params_hex": "aabb",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v2["version"]["params_hex"], "aabb");
+    assert_eq!(v2["version"]["code_hash_hex"], web_art.code_hash_hex);
+
+    // A plain relative wasm_path in an agent call resolves against the run workspace too
+    // (the sandbox cwd is /workspace); the observed freehole run passed 'freehole/contracts/...'.
+    let v3 = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({
+            "asset_id": aid,
+            "wasm_path": "target/contracts/web.wasm",
+            "params_hex": "ccdd",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v3["version"]["code_hash_hex"], web_art.code_hash_hex);
+    assert_eq!(v3["version"]["params_hex"], "ccdd");
+
+    // Missing files, escapes and mixed arguments are rejected without leaking the data dir.
+    let err = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({"asset_id": aid, "workspace_path": "target/nope.wasm"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    assert!(!err.contains(&data_dir), "error leaked data dir: {err}");
+    let err = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({"asset_id": aid, "workspace_path": "../../../etc/passwd"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("clean relative"), "{err}");
+    let err = tools::dispatch(
+        &state,
+        run_id,
+        "agent",
+        "asset_version_add",
+        &json!({
+            "asset_id": aid,
+            "workspace_path": "target/contracts/web.wasm",
+            "wasm_path": "x.wasm",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+    // No run-scoped caller → no workspace root to resolve against.
+    let err = tools::dispatch(
+        &state,
+        "",
+        "",
+        "asset_version_add",
+        &json!({"asset_id": aid, "workspace_path": "target/contracts/web.wasm"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("run-scoped"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

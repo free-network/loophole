@@ -4,14 +4,17 @@ The skills library is the operator/agent playbook set for the workbench. It live
 directory per skill with a `SKILL.md` (YAML frontmatter + Markdown body), and is served by the running
 server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-loophole skills list|show`).
 
-Status at 2026-12-26: **30 skills** — 18 vector/host/recon/control skills covering every `skill:`
+Status at 2026-12-26: **31 skills** — 18 vector/host/recon/control skills covering every `skill:`
 referenced by `src/vectors.rs` (30 catalog vectors: 6 Calliope findings, 9 Radica findings, 9 host
 advisories, 6 negative controls; **21 executable** — all contract findings, the three Radica client-fold
 findings and the negative controls). The 9 host entries are catalog-only advisories (no executable
-host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 12 workflow/reverse-reference skills: the
-8 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents), the Calliope reverse
-bundle index `calliope-reverse`, `contract-reverse-engineering`, `rust-crate-sources` and
-`contract-assets-and-retests`. `calliope-reverse` also ships reference resources under
+host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 13 workflow/reverse-reference skills: the
+9 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents and
+`target-provisioning` for new targets/custom vectors), the Calliope reverse bundle index
+`calliope-reverse`, `contract-reverse-engineering`, `rust-crate-sources` and
+`contract-assets-and-retests`. Note: the count/toollist snapshot above refers to the built-in library;
+autonomous agents can also author new skills at runtime with `skill_create`/`skill_update`/
+`skill_resource_write` (bundled/operator skills are read-only via the `.agent-created` marker). `calliope-reverse` also ships reference resources under
 `skills/calliope-reverse/resources/` (see [Calliope reverse bundle](#calliope-reverse-bundle)).
 
 ## Index
@@ -48,6 +51,7 @@ bundle index `calliope-reverse`, `contract-reverse-engineering`, `rust-crate-sou
 | `agent-toolbox` | workflow | — | Autonomous-run agents inside the bwrap sandbox: tool catalog, testnet relay, free allowlisted web egress, nix, read-only Freenet source at `/freenet-src` (`get_freenet_source_path`), evidence/fact/finding recording, budget and untrusted-data rules. |
 | `rust-crate-sources` | workflow | — (`vector_ids: []`) | `fetch_crate_source` / `crate_source_list` / read-only `/crate-src`; exact-vs-latest versions; common Freenet contract crates (`freenet-stdlib` 0.8.5, ciborium 0.2, ed25519-dalek 2, blake3, serde, byteorder); inspecting sources, comparing Cargo deps, serialization/signature notes, curl fallback. |
 | `contract-assets-and-retests` | workflow | — (`vector_ids: []`) | Asset kinds app/utility/blob, registering/versioning/linking, read-only `asset_capture_real` (never mutate 7509), `asset_import` to lab testnets, run/intent asset scope, clean-room vs fix retests (`retest_start`/`retest_context`/`retest_record_result`, verdicts + negative control), `_display`/`_reason`. |
+| `target-provisioning` | workflow | — (`vector_ids: []`) | New-target route: sandbox intake (clone/hash/map), `asset_register`/`asset_version_add(workspace_path=…)`/`asset_link`/`asset_import`, `lab_instance_state`, authoring custom oracle vectors (`vector_create`/`vector_update`/`vector_get`/`vector_validate`/`vector_resource_write`, verdict JSON protocol, resources at `/vector`), `vector_run`, `evidence_write`, fix/clean-room retests, agent-authored skills (`skill_create`/`skill_resource_write`), pitfalls from live runs; ships `resources/vector-template.py`. |
 
 ### Vector-to-skill mapping (all 30 catalog entries; host rows are catalog-only advisories)
 
@@ -99,6 +103,7 @@ contract-assets/retest/reverse workstream are:
 | `skills/contract-reverse-engineering/SKILL.md` | recon | Generic method for the `loophole-reverse` worker (WASM/host/crate sources → reconstruct → probe → assets → facts/oracle → retest fixtures). |
 | `skills/rust-crate-sources/SKILL.md` | workflow | `fetch_crate_source`/`crate_source_list`, `/crate-src`, pinned versions and curl fallback. |
 | `skills/contract-assets-and-retests/SKILL.md` | workflow | Asset/version/relation/deployment model, read-only capture, lab import, clean-room vs fix retests, verdicts/negative control, `_display`/`_reason`. |
+| `skills/target-provisioning/SKILL.md` | workflow | Target-first provisioning for a new repo/contract/asset: assets + `workspace_path` uploads, lab import, custom oracle vector authoring/validation/run, evidence, retests, agent-authored skills; `resources/vector-template.py` is the oracle skeleton. |
 | `prompts/agent/reverse.md` | system prompt | `loophole-reverse` (mixture `reverse`), HCL embeds it; default budget 3M tokens. |
 | `prompts/agent/retester.md` | system prompt | `loophole-retester` (mixture `retester`), clean-room rules; default budget 2M tokens. |
 

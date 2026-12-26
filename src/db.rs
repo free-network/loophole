@@ -183,6 +183,10 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_finding_assets_finding ON finding_assets(finding_id);
             CREATE INDEX IF NOT EXISTS idx_finding_assets_asset ON finding_assets(asset_id);
+            CREATE TABLE IF NOT EXISTS custom_vectors (
+                id TEXT PRIMARY KEY, data TEXT NOT NULL, code TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS retests (
                 id TEXT PRIMARY KEY, finding_id TEXT NOT NULL, data TEXT NOT NULL,
                 mode TEXT NOT NULL, status TEXT NOT NULL, asset_id TEXT, created_at TEXT NOT NULL
@@ -1274,6 +1278,55 @@ impl Db {
     }
 
     // ---- retests ------------------------------------------------------------
+
+    // ---- agent-authored custom scripted vectors ----------------------------
+
+    pub fn save_custom_vector(&self, cv: &CustomVector) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO custom_vectors(id, data, code, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, code = excluded.code, updated_at = excluded.updated_at",
+            params![
+                cv.id,
+                json(cv)?,
+                cv.code,
+                cv.created_at,
+                if cv.updated_at.is_empty() { &cv.created_at } else { &cv.updated_at }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_custom_vector(&self, id: &str) -> Result<Option<CustomVector>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM custom_vectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_custom_vectors(&self) -> Result<Vec<CustomVector>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT data FROM custom_vectors ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CustomVector>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_custom_vector(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM custom_vectors WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 
     pub fn save_retest(&self, r: &Retest) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());

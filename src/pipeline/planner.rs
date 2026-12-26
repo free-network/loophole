@@ -25,7 +25,6 @@ use crate::llm::{extract_json_value, ChatMessage, LlmClient, TokenUsage};
 use crate::model::*;
 use crate::skills::{self, select_from};
 use crate::state::AppState;
-use crate::vectors;
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 
@@ -192,6 +191,19 @@ pub fn select_vectors(
             .collect();
     }
     base
+}
+
+/// True when the goal's tokens hit at least one implemented catalog vector (used to warn
+/// operators that a vector-mode run on a goal naming an external target would just sweep the
+/// built-in Calliope/Radica catalog).
+pub fn goal_matches_any_vector(goal: &str, catalog: &[VectorDef]) -> bool {
+    let tokens = skills::tokenize(goal);
+    if tokens.is_empty() {
+        return false;
+    }
+    catalog
+        .iter()
+        .any(|v| v.implemented && vector_hit(v, &tokens))
 }
 
 /// Pure deterministic plan: one intent per selected vector, catalog/requested
@@ -561,7 +573,7 @@ pub async fn plan_run(
     planner: &mut AgentSession,
 ) -> Result<PlanOutcome> {
     let settings = state.settings();
-    let catalog = vectors::catalog();
+    let catalog = crate::custom_vectors::catalog_with_custom(state);
     let skills = skills::load_skills(&state.config.skills_dir);
     let kind = target_instance_kind(state, run);
     let goal = run.goal.as_str();
@@ -689,7 +701,7 @@ mod tests {
     use super::*;
 
     fn catalog() -> Vec<VectorDef> {
-        vectors::catalog()
+        crate::vectors::catalog()
     }
 
     fn ids(plan: &[PlannedIntent]) -> Vec<&str> {
@@ -755,6 +767,32 @@ mod tests {
         let mut sorted = got.clone();
         sorted.sort_unstable();
         assert_eq!(got, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn goal_matches_any_vector_distinguishes_external_targets() {
+        let cat = catalog();
+        assert!(goal_matches_any_vector(
+            "audit calliope thread cap eviction with the oracle",
+            &cat
+        ));
+        assert!(goal_matches_any_vector("prove radica handle backdate", &cat));
+        assert!(
+            !goal_matches_any_vector("audit and exploit https://github.com/scobru/freehole", &cat),
+            "a repo URL must not match the Calliope/Radica catalog"
+        );
+        assert!(!goal_matches_any_vector("", &cat));
+        // The fallback sweep inside select_vectors is intentional for explicit catalog
+        // sweeps; the external-target guard lives at run creation (pipeline::create_run), not
+        // here. Verify the fallback still produces the attack catalog for broad goals.
+        let plan = plan_deterministic(
+            "audit and exploit https://github.com/scobru/freehole",
+            &cat,
+            &[],
+            None,
+            &[],
+        );
+        assert!(!plan.is_empty());
     }
 
     #[test]

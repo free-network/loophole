@@ -83,6 +83,9 @@ pub struct SandboxSpec {
     pub crate_src: Option<PathBuf>,
     /// Host directory bound read-only at /run/loophole/nix (nix.conf + pinned registry).
     pub nix_etc_dir: Option<PathBuf>,
+    /// Custom-vector directory (`<data>/vectors/<id>`) bound read-only at `/vector`
+    /// (script + fixtures for scripted oracle vectors).
+    pub vector_dir: Option<PathBuf>,
     pub nix_enabled: bool,
     pub network: NetworkProfile,
     /// argv when `shell` is false; a single shell script string (joined) when true.
@@ -110,6 +113,7 @@ impl SandboxSpec {
             freenet_src: None,
             crate_src: None,
             nix_etc_dir: None,
+            vector_dir: None,
             nix_enabled: false,
             network: NetworkProfile::default(),
             argv: Vec::new(),
@@ -207,6 +211,9 @@ pub fn sandbox_env(spec: &SandboxSpec) -> Result<BTreeMap<String, String>> {
     }
     if spec.crate_src.is_some() {
         env.insert("CRATE_SRC".into(), "/crate-src".into());
+    }
+    if spec.vector_dir.is_some() {
+        env.insert("VECTOR_DIR".into(), "/vector".into());
     }
     if spec.nix_enabled {
         env.insert("NIX_CONF_DIR".into(), "/run/loophole/nix".into());
@@ -378,6 +385,15 @@ pub fn build_bwrap_args(toolbox: &Toolbox, spec: &SandboxSpec, cwd_rel: &str) ->
         a.push("--ro-bind".into());
         a.push(cache.display().to_string());
         a.push("/crate-src".into());
+    }
+    // Custom-vector directory (script + fixture resources): read-only at /vector.
+    if let Some(vdir) = &spec.vector_dir {
+        if !vdir.is_dir() {
+            return Err(anyhow!("vector dir {} missing", vdir.display()));
+        }
+        a.push("--ro-bind".into());
+        a.push(vdir.display().to_string());
+        a.push("/vector".into());
     }
 
     // Controlled network hops (Unix sockets only; no host loopback).

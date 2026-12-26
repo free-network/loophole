@@ -295,3 +295,181 @@ earlier `...data-backup-20261226-191246` snapshot is also kept). The workbench w
 19:20, PID 1360659), fresh `primary` lab testnet `tn_9de28298190b`, fresh sidecar cluster
 version 1 (0 agents), 7 seeded assets (11 preset versions), 30 skills, 45/44 tools, and zero
 runs/findings/evidence/retests/reports.
+
+## 9. Follow-up (same day): target-first fix, freehole runs and target-provisioning MCP tools
+
+Sections 1–8 describe the contract-assets/retests/reverse workstream and its live verification.
+This section records the follow-up after the clean start: why the first freehole goal missed, the
+two live freehole runs, and the MCP tooling that makes new targets self-provisioning.
+
+### 9.1 Why `run_ce2793ebc19e` missed `https://github.com/scobru/freehole`
+
+- `run_a8f3b25a3da5` (vector mode, 18:29:32Z, `vector_ids=[]`): `select_vectors` falls back to all
+  implemented non-control catalog vectors when a goal matches none, so the run swept all 15
+  Calliope/Radica vectors (15 intents, 10 findings, 14 catalog fixtures) and never touched freehole.
+- `run_ce2793ebc19e` (autonomous, 18:32:27Z; cancelled 18:35:11Z at 2.66M tokens): the goals agent
+  decomposed the goal into four Calliope/Radica oracle groups plus a "Controls and freehole repo
+  recon" group, and wave 1 put three plain workers on catalog oracle intents; the repo was never
+  cloned (workspace only held `testnet.json`/`.loophole`).
+- Fixes: operator-target-first block in `build_context_text` (`src/subnet/supervisor.rs`), TARGET
+  CHECK + reverse-intake rules in the planner prompt, operator-goal requirement in the goals
+  prompt, pre-existing testnet instances labelled as earlier lab fixtures, a skills caveat,
+  `goal_matches_any_vector` (`src/pipeline/planner.rs`), a `create_run` guard rejecting vector-mode
+  runs whose external-target goal (URL/repo) the catalog does not cover and that pin no vectors
+  (message recommends `mode=autonomous`), and the New Run form defaulting to **Autonomous agents**
+  when an LLM is configured with the same guard in `web/app.js`. Regression tests:
+  `goal_matches_any_vector_distinguishes_external_targets`, the `vector_run` external-target guard
+  test in `src/pipeline/mod.rs`, and `planner_and_goals_prompts...` in `src/subnet/tests.rs`.
+
+### 9.2 Live freehole runs after the fix (target-first works; budget was the limit)
+
+| Run | Created → finished | Config | Outcome |
+| --- | --- | --- | --- |
+| `run_7feeaab89d58` | 18:39:41Z → 18:47:10Z | `mode=autonomous`, `goal_mode=decompose`, `worker_count=3`, target `tn_69301575f25b`, `token_budget=5M`, `max_tool_calls=120`, `max_wall_secs=900`, `max_rounds=3`, `max_agents=10` | 5 freehole-specific goals; 2 **reverse** workers cloned `scobru/freehole` (commit `5acb62e…`), hashed `chunk.wasm` / `wormhole_channel.wasm`, read `contracts/channel/src/lib.rs`; registered 4 FreeHole assets; 12 facts; intake + reverse-engineering goals proven; **failed: tool-call budget exhausted (121 > 120)** before the deploy/exploit/report goals; 0 findings; 4.58M tokens. No catalog vector was substituted. |
+| `run_6cf62cb420f0` | 18:48:36Z → 18:59:43Z | default budgets (`worker_count=3`, run-level tool/wall/token unlimited → planner agent 8M default), same target | 4 intents: bounded inventory (done), reverse `contracts/channel/src/lib.rs` (done), register assets + import onto lab testnet (done), initial clone/map (failed: a reverse worker over-read the repo and exhausted its token budget after ~460 steps / 6 compactions). 14 facts, 2 more FreeHole assets plus lab imports; **failed: planner agent token budget exhausted (8,049,023 used or reserved for children)**; 0 findings; 6.48M run tokens. |
+
+Both runs stayed on the operator target. Neither produced a confirmed exploit, so the goal is not
+yet proven; the target is now mapped and provisioned (contract source semantics, parameters, WASM
+hashes, assets and lab imports). Gaps exposed by these runs, and addressed below:
+
+- 4 × `asset_version_add(wasm_path="/workspace/freehole/contracts/…")` and 2 ×
+  `wasm_path="freehole/contracts/…"` failed with `read wasm_path: No such file or directory`:
+  the workbench read host paths while agents naturally use the sandbox view of `/workspace`.
+  Fixed with `workspace_path` and automatic mapping of `/workspace/...` and relative `wasm_path`
+  in agent calls (`src/assets/tools.rs`, test `mcp_workspace_path_uploads_wasm_from_run_workspace`).
+- The goals agent's `control.testnet_info` was denied (policy denied every `testnet_*` for goals
+  even though the goals prompt tells it to call that). Fixed with a read-only exception in
+  `src/subnet/policy.rs` and a policy test.
+- There was no executable oracle for a new target (the built-in vectors only cover Calliope/Radica).
+  Fixed by custom scripted vectors below.
+- A reverse worker over-read the repo and exhausted its budget; the new `target-provisioning`
+  skill instructs agents to clone/map once, write a target map and record facts early.
+
+### 9.3 Target-provisioning MCP tooling delivered
+
+**Custom oracle vectors** (`src/custom_vectors.rs`, DB table `custom_vectors`,
+`<data>/vectors/<id>/attack.{py,js,sh}` + resources):
+
+- MCP tools (both roles): `vector_create`, `vector_update`, `vector_get`, `vector_delete`,
+  `vector_validate`, `vector_resource_write`; existing `vectors_list`, `vector_run`, `run_context`
+  and intent validation now include custom vectors.
+- A custom vector is a Python/Node/Bash script executed in a **fresh bwrap sandbox with
+  `network=lab` only**: `/vector` = the vector directory (read-only), a fresh `/workspace` (removed
+  afterwards), `/workspace/testnet.json` with lab nodes/instances, relay env (`WS_API_PORT`,
+  `LOOPHOLE_VECTOR_ID/CODE/TESTNET_ID/INSTANCE_ID/RESULT_PATH`, `VECTOR_DIR`), and the toolbox
+  (`fdev-lab`/`fdev-node`, `python3`, `node`, `jq`, `socat`). The script must exit 0 after writing
+  a verdict JSON (`{proven: bool, title, summary, root_cause, exploit_steps, observations,
+  remediation, target, severity?, confidence?, facts, evidence:[{kind,label,text|bytes_base64,…}],
+  details}`) to `$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept
+  as execution-log evidence. `vector_get` returns the full result protocol; the gated real-sandbox
+  test and the live E2E below exercise it.
+- Verdict → existing oracle path: evidence blobs + facts are stored; **only `proven=true`** creates
+  a `confirmed` finding (with the vector's `code`), usable by `goal_prove`, retests and reports;
+  `proven=false` still records evidence and execution log. Findings are deduplicated per
+  (vector, instance). Built-in catalog vectors are read-only; deleting a custom vector is refused
+  while findings reference it. Limits: 128 KiB script, 8 MiB/resource, 20 files / 32 MiB total,
+  10–900 s timeout, 4 MiB verdict, 32 evidence items / 16 MiB; script syntax checked on
+  create/update (`python3 -m py_compile`, `node --check`, `bash -n`); ids/codes validated and unique
+  (auto id `custom.<slug>`, auto code `CUSTOM-NN`).
+- Wiring: `attacks::execute_vector/list_vectors/get_vector`; `pipeline` (`create_run`, fork,
+  `run_single_vector`, planner catalog, engine intents/graph, vector-mode guard uses the combined
+  catalog); `subnet::policy` resolution/scope checks; `retest::runner` target resolution + fix
+  retests; `report` catalog; agent tools (`run_context`, `vectors_list`, `vector_run`,
+  `intent_add`); REST `/api/vectors` `VectorView` now carries `custom: true` plus `language`,
+  `timeout_secs`, `script_file`, `script_len`, `script_sha256`, `resources`, `created_by/at`,
+  `updated_at` (`src/model.rs`, `src/attacks/mod.rs`); Attack Lab cards show a **custom** pill and
+  the script metadata (web/app.js).
+
+**Agent-authored skills** (`src/skill_admin.rs`): `skill_create`, `skill_update`, `skill_delete`,
+`skill_resource_write` (both roles). Skills are written under `skills_dir/<id>/SKILL.md` in the
+usual seven-key frontmatter (title from the first H1) + resources; `skill_update` bumps the version
+unless given; `skill_resource_write` validates path/size and confines writes to the skill directory.
+A `.agent-created` marker protects built-in/operator skills (update/delete/resource-write refused);
+the marker is excluded from the resource listing and hidden dot paths are rejected in
+`skills.rs`. `skills_list`/`skills_read`/`skill_resource` and the planner see new skills immediately.
+
+**Evidence + lab state**: `evidence_write` (tools role) stores run-scoped evidence bytes (≤1 MiB,
+kind/label/content_type/metadata ≤16 KiB, optional intent) and returns an id for `record_fact` /
+`propose_finding` / `retest_record_result`; `lab_instance_state` (both roles) returns a bounded
+read of a lab instance's state from a node (GET; default 4096 B, max 65536 B of `state_b64` plus
+`state_b64_returned_bytes/truncated`, `state_len`, `state_hash`, `state_hex_prefix`; never touches
+:7509). Both are usable by clean-room retesters (`vector_get`, `vector_validate`,
+`lab_instance_state`, `evidence_write` added to the retester allowlist).
+
+**Policy/HCL/tool registry** (`src/subnet/hcl.rs`, `src/subnet/policy.rs`, `src/agent_mcp/tools.rs`):
+56 control / 56 tools definitions (11 new both-role tools + `evidence_write` tools-only), HCL tool
+lists and read-only idempotent lists (`vector_get`, `vector_validate`, `lab_instance_state`)
+updated; goals denied vector/skill mutators and `testnet_*` except read-only `testnet_info`;
+retester denies vector/skill mutations. Tests updated to the exact 56/56 registry and HCL parity.
+
+**Skill + docs**: new `skills/target-provisioning/SKILL.md` (intake → assets/`workspace_path` →
+lab import → custom oracle → retest → skill authoring → goal closure → pitfalls) with
+`resources/vector-template.py`; README, `docs/API.md`, `docs/UI.md` and `docs/SKILLS.md` (31 skills)
+updated; reference skills `agent-toolbox`, `freenet-vector-catalog` and
+`contract-assets-and-retests` updated for the new tools and upload mapping.
+
+### 9.4 Verification
+
+- **Unit/integration tests**: `RUSTC_WRAPPER= cargo test --lib --quiet` → **223 tests, 212 passed,
+  0 failed, 11 ignored** (new: 8 `custom_vectors` incl. one gated real-sandbox test, 3
+  `skill_admin`, provisioning roundtrip in `agent_mcp/tools`, policy gating, workspace upload,
+  3 target-first regression tests; tool-registry/HTTP/HCL count assertions updated to 56/56).
+- **Gated real-sandbox custom-vector test**: `LOOPHOLE_LIVE_CUSTOM_VECTOR_TESTS=1
+  LOOPHOLE_TEST_FREENET_BIN=/home/maciej/.local/bin/freenet cargo test --lib --quiet
+  run_custom_vector_real_sandbox_and_finding -- --ignored` → **passed** (temp lab testnet, python
+  stub oracle in bwrap checking `/workspace/testnet.json` + `WS_API_PORT`, verdict `proven=true` →
+  confirmed finding with evidence ≥ 2: result evidence + execution log). The test also caught a
+  real bug: the synthetic run id made the relay Unix-socket path exceed `SUN_LEN`; the id is now
+  `v-<slug10>-<6hex>`.
+- **Live MCP E2E** (binary 20:00:01, testnet `tn_c5fc114db42c`, caller = the failed freehole run's
+  planner; scripts `/tmp/live-provisioning-{e2e,verify}.py`, log
+  `/tmp/live-provisioning-e2e.log`):
+  - `GET /api/agent/tools`: control **56** / tools **56**, all 12 new tools present.
+  - Custom-vector CRUD: `vector_create` → `custom.prov-smoke-1` (`PROV-SMOKE-1`, python,
+    `attack.py`, custom=true); `vector_get` by code returns script + result protocol;
+    `vector_validate` stored valid / inline broken script invalid; `vector_resource_write`
+    (`fixtures/smoke.txt`, 13 B); `vector_update` (name + timeout 120); `vectors_list` count 31
+    and custom flag; `vector_delete` → removed; `vector_validate` → unknown (error).
+  - Skill lifecycle: `skill_create` → `provisioning-smoke-skill`; `skill_resource_write`
+    (`resources/probe.txt`); `skills_read` lists it; `skill_update` → version 2; `skill_delete`;
+    bundled `target-provisioning` update refused read-only; `/api/skills` back to 31.
+  - Provisioning: `POST /api/assets/import {asset_id: asset_freepic_blob, testnet_id:
+    tn_c5fc114db42c}` → instance `inst_c4760b9386df`; `lab_instance_state(max_bytes=64)` → ok,
+    `state_len=81558`, returned 64 B, truncated=true, hash `0d34321a075df9bf…`.
+  - **Custom oracle run**: control vector `custom.prov-c-01` / `PROV-C-01` (class control,
+    severity info, python 1967 B, sha256 `c9088f32…`, fixture `fixtures/probe.txt`):
+    `POST /api/vectors/custom.prov-c-01/run` → run `run_c10b73901963` completed in 2.0 s;
+    `result.proven=true`; finding `PROV-C-01` confirmed (class control/Info), evidence
+    `ev_04bc608bcbcb` (note, 141 B) + `ev_b321168a6371` (execution log, 176 B); `/api/vectors`
+    entry `custom=true, proven=true, findings=1, runs=1` with language/script hash/author;
+    `/api/vectors/custom.prov-c-01/runs` lists the run; no `data/runs/v-*` left behind;
+    `vector_delete` refused: `referenced by finding(s) PROV-C-01`.
+  - The first E2E pass exposed that the REST `VectorView` omitted custom metadata; fixed by adding
+    the optional fields to `VectorView`/`vector_view` (test `vector_views_expose_custom_metadata`)
+    and re-verified after rebuild/restart.
+  - UI: served `/app.js` (200, 566 KB) contains the custom pill; `/` index 200.
+
+### 9.5 Final live state and notes
+
+- Final live workbench: binary built **20:09:58**, server PID **1402843**, sidecar PID **1402966**
+  (cluster v2), running primary lab testnet **`tn_305934040103`**, `http://127.0.0.1:8787` health
+  ok; the live Freenet node on **:7509 was never touched** (HTTP 200).
+- Preserved live data: **20 runs** (17 completed / 2 failed / 1 cancelled), **33 confirmed
+  findings** (32 earlier + `PROV-C-01`), **13 assets** (incl. 4 + 2 FreeHole assets from the two
+  runs), **31 vectors** (30 built-in + `custom.prov-c-01`), **31 skills**, 56/56 agent tools.
+  `run_a8f3b25a3da5`, the cancelled `run_ce2793ebc19e`, the two failed freehole runs, the earlier
+  findings and the E2E control finding/vector/imported instance were left in place (user data).
+- Custom-vector sandbox is deliberately **lab-only with a fresh workspace**: only `/vector`
+  resources persist into it; fetch target code with `sandbox_exec(network="web")` and either copy
+  what the oracle needs into resources or act on an already-imported lab instance (documented in
+  `vector_get`, the `target-provisioning` skill and `docs/API.md`).
+- Agent-authored skills are written under `skills_dir` (live: repo `skills/`); inspect/commit them
+  as operator-owned content; bundled skills are protected by the `.agent-created` marker check.
+- Budgets were the binding limit for the freehole runs (the first run's `max_tool_calls=120`; the
+  second run's default 8M planner token budget). I did not change global budget settings; for long
+  reverse+exploit targets consider raising `agent_planner_token_budget` / `agent_reverse_token_budget`
+  (Settings, regenerates HCL; sidecar restarts when idle) or splitting stages across runs/forks.
+  The new provisioning tools and `target-provisioning` skill reduce re-work, but the freehole
+  exploit still needs an agent run that authors and executes a custom oracle within budget.
+- Remaining compiler warnings are pre-existing (vendor `freenet-test-network`, unused `ApiResult`
+  alias, a sandbox test helper).

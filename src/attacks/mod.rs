@@ -23,7 +23,6 @@ pub mod runner;
 use crate::freenet::ws::{self, Reply, WsClient};
 use crate::model::*;
 use crate::state::AppState;
-use crate::vectors;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -358,12 +357,19 @@ pub async fn execute_vector(
     vector_id: &str,
     ctx: &AttackContext,
 ) -> Result<AttackOutcome> {
-    let def = vectors::find(vector_id).ok_or_else(|| anyhow!("unknown vector '{vector_id}'"))?;
+    let def = crate::custom_vectors::find_def(state, vector_id)
+        .ok_or_else(|| anyhow!("unknown vector '{vector_id}'"))?;
     // Resolve the working testnet early so a missing/stopped testnet fails fast and clearly.
     if ctx.testnet_id.is_empty() && ctx.instance_id.is_empty() {
         return Err(anyhow!(
             "no testnet selected for vector {vector_id}: start a testnet and pass testnet_id"
         ));
+    }
+    // Agent-authored scripted vectors run their own sandboxed program; the built-in
+    // catalog dispatches to the Rust attack modules.
+    if let Some(cv) = crate::custom_vectors::find_custom(state, &def.id)? {
+        let run = crate::custom_vectors::run_custom_vector(state, &cv, &def, ctx).await?;
+        return finalize(state, &def, ctx, run).await;
     }
     let run = run_attack(state, &def, ctx).await?;
     finalize(state, &def, ctx, run).await
@@ -710,13 +716,29 @@ fn vector_view(state: &AppState, def: VectorDef, findings: &[Finding], runs: &[R
     }
     matching_runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     let last_run = matching_runs.first().map(|r| r.created_at.clone());
-    Ok(VectorView {
+    let mut view = VectorView {
         def,
         proven,
         findings: vf.len(),
         runs: matching_runs.len(),
         last_run,
-    })
+        ..Default::default()
+    };
+    // Attach custom-vector metadata (language, script hash, resources, author…) for
+    // agent-authored vectors so API/UI consumers can tell them apart from built-ins.
+    if let Ok(Some(cv)) = crate::custom_vectors::get(state, &view.def.id) {
+        view.custom = Some(true);
+        view.language = Some(cv.language);
+        view.timeout_secs = Some(cv.timeout_secs);
+        view.script_file = Some(cv.script_file);
+        view.script_len = Some(cv.script_len);
+        view.script_sha256 = Some(cv.script_sha256);
+        view.resources = Some(cv.resources);
+        view.created_by = cv.created_by;
+        view.created_at = Some(cv.created_at);
+        view.updated_at = Some(cv.updated_at);
+    }
+    Ok(view)
 }
 
 /// Merge the static vector catalog with finding/run counters.
@@ -724,14 +746,14 @@ pub fn list_vectors(state: &AppState) -> Result<Vec<VectorView>> {
     let findings = state.db.list_findings()?;
     let runs = state.db.list_runs(500)?;
     let mut out = Vec::new();
-    for def in vectors::catalog() {
+    for def in crate::custom_vectors::catalog_with_custom(state) {
         out.push(vector_view(state, def, &findings, &runs)?);
     }
     Ok(out)
 }
 
 pub fn get_vector(state: &AppState, id: &str) -> Result<Option<VectorView>> {
-    let Some(def) = vectors::find(id) else {
+    let Some(def) = crate::custom_vectors::find_def(state, id) else {
         return Ok(None);
     };
     let findings = state.db.list_findings()?;

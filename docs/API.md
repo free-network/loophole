@@ -98,15 +98,31 @@ keep the UI light; `/api/contracts` includes `default_state_hex` only for small 
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
-| GET | `/api/vectors` | — | `VectorView[]` (catalog + proven/findings/runs counts) |
-| GET | `/api/vectors/:id` | — | `VectorView` |
-| POST | `/api/vectors/:id/run` | `AttackRequest` | `RunDetail` + `{finding, result}`; creates a single-intent run, executes it, and returns when done |
+| GET | `/api/vectors` | — | `VectorView[]` (built-in catalog **+ custom vectors** with `custom: true`, `language`, `timeout_secs`, `script_file`, `script_len`, `script_sha256`, `resources`, `created_by/at`, `updated_at`; plus proven/findings/runs counts) |
+| GET | `/api/vectors/:id` | — | `VectorView` (custom vectors resolve by id or finding code) |
+| POST | `/api/vectors/:id/run` | `AttackRequest` | `RunDetail` + `{finding, result}`; creates a single-intent run, executes it, and returns when done (works for custom vectors) |
 | GET | `/api/vectors/:id/runs` | — | `Run[]` |
 
 `AttackRequest.testnet_id` defaults to the first running testnet. `instance_id` selects an
 existing imported instance; when omitted the vector creates a fresh instance of the matching
 preset (real WASM) with lab parameters as needed, imports it on all nodes, attacks it, and
 records evidence. `params` is a vector-specific options object.
+
+**Custom vectors** are agent-authored scripted oracles created through MCP
+(`vector_create`/`vector_update`/`vector_get`/`vector_delete`/`vector_validate`/
+`vector_resource_write`); they are stored under `<data>/vectors/<id>/` (`attack.py|attack.js|attack.sh`
++ `resources/`). Running one executes the script in a fresh bubblewrap sandbox with
+`network=lab` only: the vector directory is mounted read-only at `/vector`, the run workspace is
+`/workspace` (fresh, removed afterwards), `/workspace/testnet.json` lists the lab nodes/instances,
+`WS_API_PORT` points at the gateway relay, and `fdev-lab`/`fdev-node <i>`/`python3`/`node`/`jq`/
+`socat` are available. The script must exit 0 after writing the verdict JSON (`{proven: bool,
+title, summary, root_cause, exploit_steps, observations, remediation, target, severity?,
+confidence?, facts, evidence:[{kind,label,text|bytes_base64}], details}`) to
+`$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept as
+execution-log evidence. Only `proven=true` creates a confirmed finding (`code` = the vector's
+code); `proven=false` still stores evidence/facts. `vector_get` returns the full result protocol.
+Deleting a custom vector is refused while findings reference it. Built-in catalog vectors stay
+read-only.
 
 ## Runs / agents / graph
 
@@ -143,7 +159,8 @@ records evidence. `params` is a vector-specific options object.
 | POST | `/api/agent/tool` | `{ role, name, arguments, meta }` (bearer MCP token) | MCP tool result |
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
-`autonomous`), `goal_mode` (`decompose` default | `operator` | `autonomous`), `allow_nix`,
+`autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`
+(`decompose` default | `operator` | `autonomous`), `allow_nix`,
 `network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, optional
 `asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
 planner context to those assets — an unscoped run sees the whole catalog), and budgets
@@ -157,14 +174,23 @@ other budgets / operator cancel).
 - **Vector runs** use the deterministic/LLM planner: intents (one per vector, or custom
   LLM-proposed intents) are executed by workers in parallel (`worker_count`), emitting agent
   events (`spawned`, `plan`, `inbox`, `tool_call`, `tool_result`, `fact`, `finding`,
-  `pause_requested`, `resumed`, `completed`, ...).
+  `pause_requested`, `resumed`, `completed`, ...). Vector mode only executes the built-in
+  Calliope/Radica oracle catalog: `POST /api/runs` rejects a vector-mode run whose goal names an
+  external target (URL/repo) that the catalog does not cover when no `vector_ids` are pinned —
+  use `mode=autonomous` (with a reverse/recon worker) for a new repo/URL/contract target, or pin
+  explicit vectors.
 - **Autonomous runs** (`run.kind = "autonomous"`) run on the vendored subagent-net sidecar: a
   goals agent decomposes the operator goal into a goal tree/constraints; a planner adds intents,
   spawns workers (`spawn_agent`), binds them (`intent_assign`), waits and calls `goal_prove` /
   `goal_abandon`; workers call `tools.*` handled by the workbench (sandbox_exec, workspace,
   record_fact, propose_finding, vector_run, intent_complete, get_freenet_source_path, ...).
   `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents`,
-  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). Only oracle
+  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). The
+  planner/goals prompts enforce **operator target first**: when the goal names an external
+  target (repository/URL/app/contract/asset), the first wave must be target intake/reverse
+  (clone/fetch in the sandbox, map its contracts/WASM/source, register assets/versions, import a
+  lab instance); pre-existing testnet instances are labelled as earlier lab fixtures and the
+  Calliope/Radica catalog vectors are not substituted for a different operator target. Only oracle
   `vector_run` results produce `confirmed` findings; agent `propose_finding` creates `open`
   candidates (`source: "agent"`). Both accept optional `asset_id`/`version_id` to link the
   finding to a contract asset (also inferred from a lab deployment of the target instance);
@@ -258,14 +284,39 @@ Groups added beyond the original planner/worker set:
 | Sources (crates.io + skill resources) | `fetch_crate_source`, `crate_source_list`, `skill_resource` |
 | Contract assets | `asset_list`, `asset_get`, `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_unlink`, `asset_capture_real`, `asset_import`, `asset_link_finding` |
 | Retests | `retest_start`, `retest_list`, `retest_get`, `retest_cancel` (both roles); `retest_context`, `retest_record_result` (tools role, retester only) |
+| Target provisioning — custom oracle vectors (both roles) | `vector_create`, `vector_update`, `vector_get`, `vector_delete`, `vector_validate`, `vector_resource_write`; plus the existing `vectors_list`/`vector_run` (tools) |
+| Target provisioning — agent-authored skills (both roles) | `skill_create`, `skill_update`, `skill_delete`, `skill_resource_write`; bundled/operator skills are read-only (`.agent-created` marker) |
+| Target provisioning — evidence + lab state | `evidence_write` (tools role: store run-scoped evidence bytes for `record_fact`/`propose_finding`/retest citations), `lab_instance_state` (both roles: bounded GET of a lab instance's state from a node) |
+
+Custom vectors are created with `vector_create(name, class, severity, summary, script, code?, id?,
+language?, timeout_secs?, targets?, description?, steps?, tags?, references?, destructive?)`,
+inspected with `vector_get` (script + exact verdict protocol), syntax/metadata-checked with
+`vector_validate` (stored vector and/or inline `script`), and given fixtures with
+`vector_resource_write(vector_id, path, content?|content_base64?)` (mounted at `/vector/<path>`).
+They appear in `vectors_list`, `run_context.vectors`, `GET /api/vectors` and the Attack Lab with a
+`custom` badge, and work with `vector_run`/`POST /api/vectors/:id/run`/retests exactly like
+built-in vectors (only proven verdicts back confirmed findings/goal proof). Agent-authored skills
+use `skill_create(title, description, body, id?, category?, tags?, vector_ids?, version?)` and
+`skill_resource_write(skill_id, path, ...)`; an update bumps the version automatically.
+
+Asset provisioning takes WASM straight from the run workspace: `asset_version_add` (and
+`asset_capture_real` manual mode) accept **`workspace_path`** — a path relative to the calling
+agent's sandbox `/workspace` — resolved host-side to `<data>/runs/<run>/workspace/<workspace_path>`
+and confined to that workspace. In an agent call a `wasm_path` written as `/workspace/...` or as a
+plain relative path (e.g. `freehole/contracts/chunk.wasm`, since the sandbox cwd is `/workspace`)
+is mapped the same way; absolute host/data paths in `wasm_path` still work for operator/API
+callers.
 
 Policy (`src/subnet/policy.rs`) allows `spawn_agent(type="worker"|"reverse")` from the planner
 only, restricts the clean-room retester to a small tool allowlist (no findings/facts/run_context/
-intents/asset writes/testnet mutations; `vector_run` only for the finding's target vector and
-prepared testnet/instance; `sandbox_exec` network `none`/`lab`), denies `testnet_*` and mutating
-asset/retest tools for the goals role, and enforces finding/run ownership for `asset_link_finding`,
-`retest_start`, `retest_cancel`. The MCP bridge enforces the retester allowlist as defense in
-depth. `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
+intents/asset writes/testnet mutations/vector or skill writes; `vector_run` only for the finding's
+target vector and prepared testnet/instance; `sandbox_exec` network `none`/`lab`; read-only
+`vector_get`/`vector_validate`/`lab_instance_state` + `evidence_write` allowed), denies
+`testnet_*` (except the read-only `testnet_info` the goals prompt uses) and mutating
+asset/retest/vector/skill tools for the goals role, and enforces
+finding/run ownership for `asset_link_finding`, `retest_start`, `retest_cancel`. The MCP bridge
+enforces the retester allowlist as defense in depth. Tool counts: 56 control / 56 tools.
+`agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
 
 ## Contract assets
 
@@ -278,7 +329,9 @@ and retest history. Assets, versions and bytes live under `<data>/contract-asset
 the catalog is seeded from preset artifacts at boot (`ensure_seeded`, idempotent). Real-world
 capture is **read-only**: WS `Get{return_contract_code:true}` against `ws://127.0.0.1:7509` (or any
 node URL) — the live node is never mutated; manual WASM/params/state upload is also supported.
-Captured/fixed versions can be imported into a lab testnet and retested.
+Captured/fixed versions can be imported into a lab testnet and retested. Agents uploading WASM
+from the sandbox use `asset_version_add(workspace_path=...)` (see the MCP notes above); the REST
+routes take a `wasm_path` readable by the server process (or `wasm_base64`).
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |

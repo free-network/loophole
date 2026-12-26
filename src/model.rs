@@ -381,6 +381,73 @@ pub struct VectorDef {
     pub references: Vec<String>,
 }
 
+/// Agent-authored scripted oracle vector. The definition lives in the DB; the script and any
+/// resource fixtures live under `<data>/vectors/<id>/` (`attack.py|attack.js|attack.sh`,
+/// `resources/...`). Converted to a `VectorDef` at runtime and executed inside the sandbox by the
+/// attack engine (see `src/custom_vectors.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CustomVector {
+    pub id: String,
+    /// Human-facing finding code, e.g. `FH-01` or `CUSTOM-01` (unique across vectors).
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "class")]
+    pub class: VectorClass,
+    pub severity: Severity,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// Script language: `python` | `node` | `bash`.
+    #[serde(default = "default_custom_vector_language")]
+    pub language: String,
+    /// Execution timeout (10..=900 s).
+    #[serde(default = "default_custom_vector_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub destructive: bool,
+    /// Filename of the script inside the vector directory (e.g. `attack.py`).
+    #[serde(default)]
+    pub script_file: String,
+    #[serde(default)]
+    pub script_sha256: String,
+    #[serde(default)]
+    pub script_len: usize,
+    /// Extra read-only fixture files mounted with the vector at `/vector/<path>`.
+    #[serde(default)]
+    pub resources: Vec<CustomVectorResource>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CustomVectorResource {
+    /// Relative path inside the vector directory (e.g. `fixtures/target.wasm`).
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub fn default_custom_vector_language() -> String {
+    "python".to_string()
+}
+
+pub fn default_custom_vector_timeout() -> u64 {
+    180
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VectorView {
     #[serde(flatten)]
@@ -390,6 +457,27 @@ pub struct VectorView {
     pub runs: usize,
     #[serde(default)]
     pub last_run: Option<String>,
+    // Custom (agent-authored) vector metadata; omitted for built-in catalog vectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<CustomVectorResource>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

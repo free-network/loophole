@@ -88,6 +88,18 @@ pub const CONTROL_TOOLS: &[&str] = &[
     "retest_list",
     "retest_get",
     "retest_cancel",
+    // target provisioning: custom vectors, skills, lab state
+    "vector_create",
+    "vector_update",
+    "vector_get",
+    "vector_delete",
+    "vector_validate",
+    "vector_resource_write",
+    "skill_create",
+    "skill_update",
+    "skill_delete",
+    "skill_resource_write",
+    "lab_instance_state",
 ];
 
 pub const TOOLS_TOOLS: &[&str] = &[
@@ -139,6 +151,19 @@ pub const TOOLS_TOOLS: &[&str] = &[
     "retest_cancel",
     "retest_context",
     "retest_record_result",
+    // target provisioning: custom vectors, skills, evidence, lab state
+    "vector_create",
+    "vector_update",
+    "vector_get",
+    "vector_delete",
+    "vector_validate",
+    "vector_resource_write",
+    "skill_create",
+    "skill_update",
+    "skill_delete",
+    "skill_resource_write",
+    "evidence_write",
+    "lab_instance_state",
 ];
 
 /// Read-only / idempotent tools: safe to re-run after a crash interrupted them.
@@ -165,6 +190,9 @@ pub const CONTROL_IDEMPOTENT: &[&str] = &[
     "asset_get",
     "retest_list",
     "retest_get",
+    "vector_get",
+    "vector_validate",
+    "lab_instance_state",
 ];
 
 pub const TOOLS_IDEMPOTENT: &[&str] = &[
@@ -190,6 +218,9 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
     "retest_list",
     "retest_get",
     "retest_context",
+    "vector_get",
+    "vector_validate",
+    "lab_instance_state",
 ];
 
 // Token budgets (per agent type; the workbench's run token budget is enforced
@@ -1046,16 +1077,31 @@ mod tests {
             "asset_capture_real",
             "asset_import",
             "retest_start",
+            "vector_create",
+            "vector_update",
+            "vector_get",
+            "vector_delete",
+            "vector_validate",
+            "vector_resource_write",
+            "skill_create",
+            "skill_update",
+            "skill_delete",
+            "skill_resource_write",
+            "lab_instance_state",
         ] {
             assert!(hcl_control.contains(name), "control must allow {name}");
             assert!(hcl_tools.contains(name), "tools must allow {name}");
         }
-        for name in ["retest_context", "retest_record_result"] {
+        for name in ["retest_context", "retest_record_result", "evidence_write"] {
             assert!(!hcl_control.contains(name), "control must not expose {name}");
             assert!(hcl_tools.contains(name), "tools must expose {name}");
         }
         assert!(CONTROL_IDEMPOTENT.contains(&"skill_resource"));
         assert!(TOOLS_IDEMPOTENT.contains(&"retest_context"));
+        for name in ["vector_get", "vector_validate", "lab_instance_state"] {
+            assert!(CONTROL_IDEMPOTENT.contains(&name), "control idempotent must include {name}");
+            assert!(TOOLS_IDEMPOTENT.contains(&name), "tools idempotent must include {name}");
+        }
     }
 
     #[test]

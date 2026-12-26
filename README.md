@@ -342,6 +342,34 @@ runtime instead of the deterministic planner:
   keys/tokens), timeout/kill, output caps, no host home/etc/loopback. Testnet access goes through
   a per-run Unix-socket relay; web access through an allowlisted CONNECT proxy; nix via the host
   daemon with a pinned nixpkgs registry.
+- **Operator target first.** The planner/goals prompts treat the operator goal as the only source
+  of target scope: when it names an external target (repository/URL/app/contract/asset) that is
+  not in the built-in catalog, the first wave is target intake — a `reverse`/`worker` agent
+  fetches/clones it in the sandbox (`sandbox_exec` network `web`, allowlist incl. GitHub),
+  identifies its Freenet contracts/WASM/source, registers assets/versions and imports a lab
+  instance — before any oracle-vector work. Pre-existing testnet instances are labelled as
+  earlier lab fixtures, and the Calliope/Radica catalog vectors/skills are not substituted for a
+  different operator target. The New Run form defaults to **Autonomous agents** when an LLM is
+  configured; a **Vector pipeline** run with an external-target goal and no pinned vectors is
+  rejected with guidance to use autonomous mode (vector mode only sweeps the built-in
+  Calliope/Radica oracle catalog).
+- **Target provisioning (custom vectors + authoring tools).** New targets are provisioned entirely
+  by agents through MCP tools: `asset_register`/`asset_version_add` (with **`workspace_path`** for
+  WASM cloned or fetched into the run's sandbox `/workspace`, mapped host-side to
+  `<data>/runs/<run>/workspace`; a relative or `/workspace/...` `wasm_path` in agent calls is
+  mapped the same way)/`asset_link`/`asset_import`, `lab_instance_state` for bounded
+  lab state snapshots, `evidence_write` for probe/state evidence, and **custom oracle vectors**:
+  `vector_create`/`vector_update`/`vector_get`/`vector_validate`/`vector_resource_write`/
+  `vector_delete`. A custom vector is a Python/Node/Bash script that runs in a fresh bubblewrap
+  sandbox (`network=lab`, fixtures mounted at `/vector`, relay env + `/workspace/testnet.json`)
+  and writes a JSON verdict to `$LOOPHOLE_RESULT_PATH`; the workbench turns it into evidence,
+  facts and (only when `proven=true`) a `confirmed` finding with the vector's code, usable by
+  `vector_run`, `POST /api/vectors/:id/run`, `goal_prove`, retests and the Attack Lab/UI (shown
+  with a `custom` badge). Agent-authored **skills** (`skill_create`/`skill_update`/
+  `skill_resource_write`/`skill_delete`) let an agent record the target map, provisioning steps
+  and oracle templates; bundled/operator skills are protected by a `.agent-created` marker and
+  stay read-only. The bundled **`target-provisioning`** skill + `resources/vector-template.py`
+  document the full route (intake → assets → lab import → oracle → retest → skill → report).
 - **Proof gates.** `propose_finding` only creates `open` candidates (`source=agent`); `goal_prove`
   is server-validated; `vector_run` is the only path to `confirmed` findings. Reports add goals/
   constraints/proof basis, agent tree, tool-call appendix, approvals and reproducibility metadata.
@@ -416,10 +444,12 @@ freenet-loophole retests list --finding <finding-id>
 `category`, `tags`, `vector_ids`, `version`, `updated_at`. A skill directory may also ship
 reference files under `resources/` (listed in `GET /api/skills/:id` and read by agents via
 `skill_resource` or `GET /api/skills/:id/resources/:path`, bounded and path-confined). The planner
-matches goal text and vector ids to skills, the UI renders them, and 30 skills are installed —
+matches goal text and vector ids to skills, the UI renders them, and 31 skills are installed —
 including the Calliope reverse bundle (`calliope-reverse` + 117 resources),
-`contract-reverse-engineering`, `rust-crate-sources` and `contract-assets-and-retests`. See
-`docs/SKILLS.md` for the index and how to add one.
+`contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests` and
+`target-provisioning` (with `resources/vector-template.py`). See `docs/SKILLS.md` for the index
+and how to add one (bundled skills are edited on disk; autonomous agents author new ones with
+`skill_create`/`skill_update`/`skill_resource_write`).
 
 ## Safety and scope
 

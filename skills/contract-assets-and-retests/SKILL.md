@@ -67,15 +67,21 @@ blob); Radica `radica_feed`/`radica_log` = utility, `radica_media` = blob. Use
    Update metadata with `asset_update(asset_id, name?, description?, tags?,
    metadata?)`.
 3. **Add a version:** `asset_version_add(asset_id, label?, source?, artifact_id? |
-   wasm_path? | wasm_base64? | preset?, params_hex?, state_hex?, notes?)`.
+   workspace_path? | wasm_path? | wasm_base64? | preset?, params_hex?, state_hex?, notes?)`.
    - `source=preset` for a seeded/built-in artifact (with `preset` or
      `artifact_id`), `real_world` for a captured/uploaded real contract,
      `fixed` for a patched/rebuilt contract intended to fix a finding,
      `reconstructed` for a from-source rebuild, `uploaded` for a manual WASM
      upload, `lab` for a lab-only build.
-   - `wasm_path` (a path the workbench can read) or `wasm_base64`, plus
-     `params_hex`/`state_hex` where the version needs a fixture; the tool records
-     hash/size and creates/updates the artifact as needed.
+   - `workspace_path` (a file in **this run's sandbox `/workspace`**, e.g.
+     `target/contracts/chunk.wasm` — the workbench resolves it to the run workspace
+     host path and confines it there) is the normal upload route for code cloned or
+     fetched by `sandbox_exec`/`workspace_write`. A `wasm_path` written as
+     `/workspace/...` or as a plain relative path (sandbox cwd is `/workspace`) is
+     mapped the same way; absolute host paths work for operator/API callers.
+     `wasm_base64` also works, plus `params_hex`/`state_hex`
+     where the version needs a fixture; the tool records hash/size and
+     creates/updates the artifact as needed.
    - Never overwrite a version to change its meaning — add a new version with a
      new label/source so findings/retests keep their references.
 4. **Link relations:** `asset_link(from_asset_id, to_asset_id, relation, note?)`;

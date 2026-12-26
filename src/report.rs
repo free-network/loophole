@@ -967,7 +967,7 @@ fn gather(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let catalog = crate::vectors::catalog();
+    let catalog = crate::custom_vectors::catalog_with_custom(state);
     let mut report_findings = Vec::with_capacity(findings.len());
     for f in findings {
         let mut evidence = state.db.evidence_for_finding(&f.id)?;

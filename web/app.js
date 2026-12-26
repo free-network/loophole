@@ -4707,7 +4707,7 @@ async function pageVectors(view, token) {
       <div class="vec-main">
         <div class="vec-head">
           <div class="vec-head-main">
-            <div class="vec-chips">${sevBadge(v.severity)} ${classChip(v.class)} <span class="code-chip">${esc(v.code || v.id)}</span> ${v.implemented ? pill('implemented', 'green', { dot: true }) : pill('planned', 'gray', { dot: true })} ${v.proven ? pill('proven', 'cyan', { iconName: 'check' }) : ''} ${v.destructive ? pill('state-write', 'amber', { iconName: 'zap' }) : ''}</div>
+            <div class="vec-chips">${sevBadge(v.severity)} ${classChip(v.class)} <span class="code-chip">${esc(v.code || v.id)}</span> ${v.implemented ? pill('implemented', 'green', { dot: true }) : pill('planned', 'gray', { dot: true })} ${v.custom ? pill('custom', 'violet', { dot: true }) : ''} ${v.proven ? pill('proven', 'cyan', { iconName: 'check' }) : ''} ${v.destructive ? pill('state-write', 'amber', { iconName: 'zap' }) : ''}</div>
             <h2 class="vec-title">${esc(v.name || v.id)}</h2>
             <p class="vec-summary">${esc(v.summary || 'No summary recorded.')}</p>
             <div class="vec-targets"><span>targets</span>${safeArray(v.targets).map((t) => `<span class="target-chip">${esc(t)}</span>`).join('') || '<span class="target-chip">any</span>'}<span class="mono" style="margin-left:4px;color:var(--dim);font-size:8.5px">${esc(v.id)}</span></div>
@@ -4730,6 +4730,7 @@ async function pageVectors(view, token) {
           <summary><span class="chev">${icon('chevron-right')}</span> Preconditions, exploit steps &amp; references</summary>
           <div class="vec-details-body">
             ${v.description ? `<p class="vec-desc">${esc(v.description)}</p>` : ''}
+            ${v.custom ? `<p class="hint" style="margin:2px 0 8px">Agent-authored custom oracle: ${esc(v.language || 'python')} script <span class="mono">${esc(v.script_file || '')}</span>${v.timeout_secs ? ` · timeout ${esc(String(v.timeout_secs))}s` : ''}${v.script_sha256 ? ` · sha256 <span class="mono" title="${esc(v.script_sha256)}">${esc(shortId(v.script_sha256, 16))}</span>` : ''}${v.created_by ? ` · by ${esc(v.created_by)}` : ''}. It runs in the lab sandbox against the vector target testnet; edit it with the vector_* MCP tools (vector_get returns script + result protocol).</p>` : ''}
             <div class="detail-cols">
               <div><div class="detail-block-title">${icon('flag')} Preconditions</div>${safeArray(v.preconditions).length ? `<ul class="bullet-list">${v.preconditions.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : '<div class="hint">No preconditions recorded.</div>'}</div>
               <div><div class="detail-block-title">${icon('terminal')} Exploit steps</div>${safeArray(v.steps).length ? `<ol class="step-list">${v.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : '<div class="hint">No steps recorded.</div>'}</div>
@@ -5179,6 +5180,10 @@ function openCreateRunModal(opts = {}) {
     const initialIds = new Set(opts.vectorIds && opts.vectorIds.length ? opts.vectorIds : (opts.bulk ? implemented.map((v) => v.id) : []));
     const defaultGoal = opts.goal || '';
     const llmReady = !!(health && health.llm_configured);
+    // Autonomous agents are the right default when an LLM is configured: a vector run only
+    // executes the built-in Calliope/Radica oracle catalog, so an arbitrary goal/target would
+    // otherwise "complete" with off-target catalog findings.
+    const defaultMode = llmReady ? 'autonomous' : 'vector';
     const modal = openModal({
       kicker: opts.bulk ? 'VECTOR SWEEP' : 'RUN',
       title: opts.bulk ? 'Run compatible vectors' : 'New agent run',
@@ -5188,10 +5193,10 @@ function openCreateRunModal(opts = {}) {
         <div class="field">
           <label class="field-label">Run engine</label>
           <div class="segmented" role="radiogroup" aria-label="Run engine">
-            <label class="seg-opt"><input type="radio" name="run-mode" value="vector" checked><span>${icon('list')} Vector pipeline</span></label>
-            <label class="seg-opt"><input type="radio" name="run-mode" value="autonomous"><span>${icon('cpu')} Autonomous agents ${llmReady ? '' : '(LLM key needed)'}</span></label>
+            <label class="seg-opt"><input type="radio" name="run-mode" value="vector"${defaultMode === 'vector' ? ' checked' : ''}><span>${icon('list')} Vector pipeline</span></label>
+            <label class="seg-opt"><input type="radio" name="run-mode" value="autonomous"${defaultMode === 'autonomous' ? ' checked' : ''}><span>${icon('cpu')} Autonomous agents ${llmReady ? '' : '(LLM key needed)'}</span></label>
           </div>
-          <p class="hint" style="margin-top:5px">Autonomous runs use subagent-net agents: a goals agent decomposes the objective, a planner spawns sandboxed workers and proves goals with oracle/evidence validation.</p>
+          <p class="hint" style="margin-top:5px"><b>Vector pipeline</b> only runs the built-in Calliope/Radica oracle catalog (pick vectors below) — it cannot audit a new repo/URL/contract. <b>Autonomous agents</b> use subagent-net: a planner spawns sandboxed workers/reverse workers, fetches or reverse-engineers the target, and proves goals with oracle/evidence validation. Use autonomous for any external target.</p>
         </div>
         <div id="run-auto-fields" hidden style="margin-top:11px">
           <div class="form-grid cols-3">
@@ -5346,6 +5351,11 @@ function openCreateRunModal(opts = {}) {
             if (vector_ids.length) body.vector_ids = vector_ids;
           } else {
             if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Vector runs need 1–16 worker agents.'); return; }
+            const looksExternal = /https?:\/\/|github\.com|gitlab\.com|git@/i.test(goal);
+            if (looksExternal && !vector_ids.length) {
+              showErr('Vector pipeline only runs the built-in Calliope/Radica oracle catalog, which does not cover this target. Switch Run engine to “Autonomous agents” (recommended — it can fetch/clone and reverse-engineer the target with a reverse worker), or select explicit vectors.');
+              return;
+            }
             body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
           }
           const assetIds = Array.from(m.el.querySelectorAll('input[name="run-asset"]:checked')).map((i) => i.value).filter(Boolean);

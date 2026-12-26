@@ -342,8 +342,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["role"], "tools");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 44);
-        assert_eq!(body["count"], 44);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 56);
+        assert_eq!(body["count"], 56);
         let names: Vec<&str> = body["tools"]
             .as_array()
             .unwrap()
@@ -356,6 +356,10 @@ mod tests {
         assert!(names.contains(&"asset_list"));
         assert!(names.contains(&"skill_resource"));
         assert!(names.contains(&"retest_context"));
+        assert!(names.contains(&"vector_create"));
+        assert!(names.contains(&"skill_create"));
+        assert!(names.contains(&"evidence_write"));
+        assert!(names.contains(&"lab_instance_state"));
         assert!(!names.contains(&"goal_add"));
         // Every tool schema carries the optional `_display` transcript label.
         for t in body["tools"].as_array().unwrap() {
@@ -373,7 +377,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 45);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 56);
         let r = client
             .get(format!("{base}/api/agent/tools?role=ops"))
             .bearer_auth(TOKEN)

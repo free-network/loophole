@@ -23,7 +23,6 @@ use super::{
 use crate::assets::{self, ImportToTestnetRequest};
 use crate::model::*;
 use crate::state::AppState;
-use crate::vectors;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -820,7 +819,7 @@ pub fn resolve_target(
     let targets: Vec<String> = finding
         .vector_id
         .as_deref()
-        .and_then(vectors::find)
+        .and_then(|v| crate::custom_vectors::find_def(state, v))
         .map(|v| v.targets)
         .unwrap_or_default();
     let version_arg = trim_opt(req.version_id.as_deref());
@@ -1019,7 +1018,7 @@ pub fn resolve_target(
 
     // 7. Vector target name → seeded asset / artifact-matching asset version.
     if let Some(vid) = trim_opt(finding.vector_id.as_deref()) {
-        let def = vectors::find(&vid)
+        let def = crate::custom_vectors::find_def(state, &vid)
             .ok_or_else(|| anyhow!("finding references unknown vector '{vid}'"))?;
         let mut ensured_seeded = false;
         let mut candidates: Vec<Asset> = Vec::new();
@@ -1501,7 +1500,7 @@ pub(crate) async fn build_retest_context(state: &AppState, retest: &Retest) -> R
     let vectors: Vec<Value> = finding
         .vector_id
         .as_deref()
-        .and_then(vectors::find)
+        .and_then(|v| crate::custom_vectors::find_def(state, v))
         .map(|v| {
             vec![json!({
                 "id": v.id,
@@ -1832,7 +1831,7 @@ async fn run_fix_inner(state: &Arc<AppState>, retest_id: &str) -> Result<()> {
             return Ok(());
         }
     };
-    match vectors::find(&vector_id) {
+    match crate::custom_vectors::find_def(state, &vector_id) {
         Some(def) => {
             if !def.implemented {
                 fail_retest(

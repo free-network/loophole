@@ -433,6 +433,10 @@ fn walk_resources(root: &Path, dir: &Path, out: &mut Vec<SkillResourceInfo>) {
         if rel == "SKILL.md" || rel.is_empty() {
             continue;
         }
+        // Hidden/control files (e.g. the `.agent-created` marker) are not skill resources.
+        if rel.split('/').any(|part| part.starts_with('.')) {
+            continue;
+        }
         out.push(SkillResourceInfo { kind: resource_kind(&rel).to_string(), path: rel, size: meta.len() });
     }
 }
@@ -465,6 +469,9 @@ pub fn read_skill_resource(state: &AppState, skill_id: &str, resource: &str) -> 
     let rel = rel.trim_start_matches('/');
     if rel.is_empty() || rel.split('/').any(|p| p == ".." || p == ".") {
         anyhow::bail!("resource path must be a relative path inside the skill directory");
+    }
+    if rel.split('/').any(|p| p.starts_with('.')) {
+        anyhow::bail!("resource path may not reference hidden/dot files");
     }
     let root = std::fs::canonicalize(&dir).map_err(|e| anyhow::anyhow!("skill dir: {e}"))?;
     let target = std::fs::canonicalize(dir.join(rel)).map_err(|_| anyhow::anyhow!("unknown resource '{rel}' in skill '{skill_id}'"))?;

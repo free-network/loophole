@@ -369,6 +369,18 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
     ));
     out.push_str(&format!("- Operator goal (immutable, source=operator):\n  {}\n", run.goal.trim()));
 
+    // Operator-target-first rule. Without this, a planner facing a new target (e.g. a repo URL)
+    // tends to substitute the built-in Calliope/Radica oracle catalog and pre-existing lab
+    // fixtures for the operator's actual target.
+    out.push_str(
+        "\n## Operator target first (critical)\n\
+         - The operator goal is the ONLY source of target scope. If it names a specific target — a repository/URL (e.g. `https://github.com/<org>/<repo>`), an app, a contract, a contract instance/key or an asset — that target is what this run must audit and exploit.\n\
+         - Do NOT substitute the built-in Calliope/Radica oracle catalog, the bundled Calliope/Radica skills or pre-existing lab fixtures for the operator's target. Oracle catalog vectors (`calliope.*`, `radica.*`, `control.*`) apply ONLY to the contracts they target, and only when those contracts are part of the operator's target scope.\n\
+         - If the operator names an external target that is not yet mapped in this run, the FIRST wave must be target intake on THAT target: spawn a `reverse` worker (or `worker` for a quick recon) that fetches/clones it inside the sandbox (`sandbox_exec` network=`web`; the free allowlist includes github.com, api.github.com, raw.githubusercontent.com, codeload.github.com, crates.io — e.g. `git clone --depth 1 <repo-url> /workspace/target` or `curl -L <url>`), identifies its Freenet contracts (WASM + Rust/JS sources), registers them as assets/versions (`control.asset_register`, `asset_version_add`, `asset_import`) on the lab testnet, and records facts/evidence. Only after that should you plan oracle-vector or sandbox verification against those contracts.\n\
+         - If the operator target cannot be fetched or understood from inside the sandbox (blocked host, missing source, opaque WASM), record that as a fact and report it — never silently pivot to a different target.\n\
+         - When goal_mode=autonomous, every subgoal you add must serve the operator goal's target; do not add goals for unrelated catalog contracts.\n"
+    );
+
     // Testnet + instances.
     if let Some(tid) = run.target_testnet_id.as_deref() {
         match state.db.get_testnet(tid) {
@@ -394,7 +406,10 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
         }
         match state.db.list_instances_for_testnet(tid) {
             Ok(insts) => {
-                out.push_str(&format!("- Deployed contract instances on `{tid}`: {}.\n", insts.len()));
+                out.push_str(&format!(
+                    "- Deployed contract instances on `{tid}`: {} (PRE-EXISTING lab fixtures from earlier runs — NOT the operator target unless the operator goal names their contract/asset; ignore them when the operator names a different target/repo).\n",
+                    insts.len()
+                ));
                 for i in insts.iter().take(16) {
                     out.push_str(&format!(
                         "  - `{}` kind={} name={:?} instance_id_b58={} artifact={}\n",
@@ -520,6 +535,7 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
             out.push_str(&format!("  - `{}` — {}{}\n", s.id, short(&s.title, 110), rc));
         }
         out.push_str("  (Read a skill body with skills_read; reference files it lists are read with skill_resource(skill_id, path).)\n");
+        out.push_str("  (Note: most bundled skills and ALL oracle vectors target the Calliope/Radica research contracts. They are NOT the operator's target unless the goal names those contracts. For a new external target start with `contract-reverse-engineering`, `rust-crate-sources` and `contract-assets-and-retests`, and spawn a `reverse` worker to fetch/map it.)\n");
         if skills.len() > 40 {
             out.push_str(&format!("  - … and {} more (skills_list lists all).\n", skills.len() - 40));
         }
@@ -587,7 +603,7 @@ pub fn build_goals_prompt(state: &AppState, run: &Run) -> Result<String> {
     p.push_str(
         "\n## Your task now\n\
          1. Call `control.run_context` first (then `control.testnet_info` / `control.vectors_list` / `control.skills_list` as needed) to see the exact state.\n\
-         2. Propose 2–6 concrete goals with `control.goal_add` (title, description, acceptance criteria, optional parent_id, priority, and whether it is oracle-provable or a recon/evidence goal). The operator root goal is already recorded; do not duplicate it.\n\
+         2. Propose 2–6 concrete goals with `control.goal_add` (title, description, acceptance criteria, optional parent_id, priority, and whether it is oracle-provable or a recon/evidence goal). The operator root goal is already recorded; do not duplicate it. Every goal must serve the operator goal's named target: if the operator names a repo/URL/contract/app/asset (e.g. `https://github.com/...`), do not create goals for unrelated catalog contracts (Calliope/Radica); make the first goal target intake/recon/reverse of that target and register its contracts as assets.\n\
          3. Add only explicit constraints the operator goal requires with `control.constraint_add` (kind allow|deny). The run already has operator scope/network/sandbox constraints; reference them, do not restate them as new ones unless the goal requires a specific extra rule.\n\
          4. Finish with a concise report: the goal tree (ids + titles + acceptance + oracle/recon type) and constraints. The planner will take over from there.\n\
          Do not call goal_prove, do not run tools/vectors, do not claim anything is proven, and do not loop on repeated calls.\n",
@@ -599,7 +615,7 @@ pub fn build_goals_prompt(state: &AppState, run: &Run) -> Result<String> {
 /// any goals proposed by the goals agent or operator).
 pub fn build_planner_prompt(state: &AppState, run: &Run, goals: &[Goal]) -> Result<String> {
     let mut p = String::new();
-    p.push_str("You are the planner agent for an autonomous freenet-loophole security run. You own this run: plan intents, spawn worker or reverse agents, bind them to intents, inspect their facts/reports, manage contract assets and retests, and prove or abandon goals.\n\n");
+    p.push_str("You are the planner agent for an autonomous freenet-loophole security run. You own this run: plan intents, spawn worker or reverse agents, bind them to intents, inspect their facts/reports, manage contract assets and retests, and prove or abandon goals. The operator goal defines the target; read `## Operator target first` below before planning.\n\n");
     p.push_str(&build_context_text(state, run));
 
     let goal_mode = run.goal_mode.as_deref().unwrap_or("decompose");
@@ -651,11 +667,13 @@ pub fn build_planner_prompt(state: &AppState, run: &Run, goals: &[Goal]) -> Resu
     p.push_str(
         "\n## Your loop\n\
          1. Call `control.run_context` and `control.goal_list` to read the current state (goals, constraints, open intents, facts, findings, remaining budget).\n\
-         2. For the highest-priority open goal, add focused intents with `control.intent_add(goal_id, title, description, success_criteria, priority?, vector_id?, asset_ids?)` → returns `intent_id`. Pass `asset_ids` (from `run_context.assets`) for intents about scoped contract assets.\n\
-         3. For each intent, `spawn_agent(type=\"worker\"|\"reverse\", prompt=\"Intent <intent_id> (<title>): … success criteria, target, asset/version/deployment ids, budget hints …\")` → its result contains the child agent id (`id`); then `control.intent_assign(intent_id, <child id>)`; then `wait_for(ids=[<child id>, …])` to wait for reports (you may run up to the configured number of workers in parallel). Use `type=\"reverse\"` for reverse-engineering/reconstruction tasks (calls `calliope-reverse`, `contract-reverse-engineering` and `rust-crate-sources` skills, inspects contract WASM + Freenet/crate sources, registers/versions assets); use `type=\"worker\"` for recon, oracle-vector verification and focused experiments.\n\
+         2. TARGET CHECK before adding any intent: read the operator goal. If it names a specific target (repo/URL/app/contract/asset) that is not yet mapped in this run, your FIRST intent(s) must be target intake for THAT target — e.g. `intent_add` \"Fetch and map <target>: clone repo in sandbox, identify Freenet contracts/WASM/source, register assets/versions, import to lab testnet\" (add `asset_ids` only when the asset already exists; register assets from the worker's report afterwards). Do NOT open with `calliope.*`/`radica.*` catalog vectors or reuse pre-existing testnet fixtures when the operator names a different target. Only when the operator target is (or contains) Calliope/Radica contracts (or after the target's contracts are mapped and match them) plan oracle-vector intents.\n\
+         2b. For the highest-priority open goal, add focused intents with `control.intent_add(goal_id, title, description, success_criteria, priority?, vector_id?, asset_ids?)` → returns `intent_id`. Pass `asset_ids` (from `run_context.assets`) for intents about scoped contract assets.\n\
+         3. For each intent, `spawn_agent(type=\"worker\"|\"reverse\", prompt=\"Intent <intent_id> (<title>): … success criteria, target, asset/version/deployment ids, budget hints …\")` → its result contains the child agent id (`id`); then `control.intent_assign(intent_id, <child id>)`; then `wait_for(ids=[<child id>, …])` to wait for reports (you may run up to the configured number of workers in parallel). Use `type=\"reverse\"` for reverse-engineering/target-intake tasks (fetch/clone the target repo in the sandbox, inspect contract WASM + Rust/JS sources, reconstruct behaviour, call `contract-reverse-engineering`/`rust-crate-sources` skills and `calliope-reverse` when the target is Calliope, register/version/import assets); use `type=\"worker\"` for quick recon, oracle-vector verification and focused experiments.\n\
          4. Read the worker report + new facts/findings (`control.facts_list`, `control.findings_list`, `control.evidence_read`). Add follow-up intents (e.g. reproduce a candidate with an oracle vector, capture a real-world contract, or verify a fix).\n\
          4b. Assets and retests: `control.asset_list`/`asset_get` inspect scoped assets and their versions/deployments; `control.asset_import` puts a version on a lab testnet; `control.retest_start(finding_id, mode=\"fix\", version_id?|deployment_id?|testnet_id?)` re-runs the finding's oracle against a chosen version (verdict reproduced/fixed/inconclusive) and `mode=\"clean_room\"` spawns the restricted clean-room retester (it records its own verdict). Do not call `retest_start` for findings of another run.\n\
-         4c. The live Freenet node on :7509 is read-only: `asset_capture_real` only performs a WS GET. Never attempt to PUT/UPDATE/mutate it; all testnets/imports/retests are lab-only.\n
+         4c. The live Freenet node on :7509 is read-only: `asset_capture_real` only performs a WS GET. Never attempt to PUT/UPDATE/mutate it; all testnets/imports/retests are lab-only.\n\
+         4d. For an operator-named external target (e.g. a GitHub repo): the intake worker should clone it in `/workspace` (`sandbox_exec` network=web), read its README/sources/contracts (look for `*.wasm`, `contracts/`, Rust/JS contract code), register the discovered contracts via `control.asset_register` + `asset_version_add` (or `asset_import`), and record facts with evidence (source paths, hashes, contract keys). Confirm with the operator goal whether to publish/attack any live contract; default to a lab testnet imported instance.\n
          5. `control.goal_prove(goal_id, evidence_ids, finding_id?, summary)` only when acceptance is met — proof is server-validated: oracle-worded goals require a confirmed finding from `tools.vector_run`; recon goals require recorded facts + verified evidence ids. Otherwise `control.goal_abandon(goal_id, reason)` (or let it stay open only if work remains).\n\
          6. Repeat until every goal is proven/exhausted/abandoned and no intents are open. Then give a final report: goal statuses with proof basis, confirmed findings vs open candidates, key facts, remaining risk/open questions.\n\
          - The supervisor may send you a bounded `continue` message when you stop with open goals/intents; resume from `control.run_context` on each message. Do not repeat calls that already returned the same state.\n\

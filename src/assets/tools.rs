@@ -141,7 +141,7 @@ pub fn tool_specs() -> Vec<(String, String, Value)> {
 
     specs.push((
         "asset_version_add".into(),
-        "Add a WASM version to an asset from a preset/artifact (artifact_id or preset alias), an uploaded wasm_base64, or a wasm_path, with optional params_hex/state_hex overrides. The WASM is copied into the workbench asset store and hashes are computed. Idempotent: an equivalent version (same asset + code hash + params) is reused. Returns the version (id, hashes, params, artifact_id).".into(),
+        "Add a WASM version to an asset from a preset/artifact (artifact_id or preset alias), a sandbox workspace file (workspace_path, e.g. 'target/contracts/chunk.wasm' — relative to the run workspace mounted at /workspace), an uploaded wasm_base64, or a wasm_path, with optional params_hex/state_hex overrides. The WASM is copied into the workbench asset store and hashes are computed. Idempotent: an equivalent version (same asset + code hash + params) is reused. Returns the version (id, hashes, params, artifact_id).".into(),
         obj(
             json!({
                 "asset_id": s("Asset id to add the version to."),
@@ -149,8 +149,9 @@ pub fn tool_specs() -> Vec<(String, String, Value)> {
                 "source": enum_s(SOURCE_VALUES, "Version source (default: preset for preset-* artifacts, else uploaded)."),
                 "artifact_id": s("Existing contract artifact id to take WASM/params/state from."),
                 "preset": s("Preset artifact id or kind alias (same resolution as testnet_import)."),
-                "wasm_path": s("Path to a raw WASM file to upload."),
-                "wasm_base64": s("Base64-encoded WASM to upload (overrides wasm_path/artifact)."),
+                "workspace_path": s("A file in THIS run's sandbox workspace, relative to /workspace (e.g. 'target/contracts/chunk.wasm'; a leading '/workspace/' is stripped). Preferred for files cloned/fetched/built in sandbox_exec: the workbench reads <data>/runs/<run>/workspace/<workspace_path> for you."),
+                "wasm_path": s("WASM file path. In an agent call: '/workspace/...' or a plain relative path (e.g. 'freehole/contracts/chunk.wasm') is resolved against the run workspace; an absolute host/data path is used by operator/API callers. Agents can equivalently use workspace_path."),
+                "wasm_base64": s("Base64-encoded WASM to upload (overrides wasm_path/workspace_path/artifact)."),
                 "params_hex": s("Hex parameters override (defaults to the artifact params or empty)."),
                 "state_hex": s("Hex default state override (defaults to the artifact default state)."),
                 "notes": s("Optional notes stored on the version."),
@@ -186,7 +187,7 @@ pub fn tool_specs() -> Vec<(String, String, Value)> {
 
     specs.push((
         "asset_capture_real".into(),
-        "Capture a real-world contract into an asset version + real deployment. Fetch mode: pass contract_key and no WASM source — reads the contract READ-ONLY over WS GET{return_contract_code:true} from node_url (default ws://127.0.0.1:7509/v1/contract/command); never mutates the node. Manual mode: pass artifact_id/preset/wasm_base64/wasm_path (+ params_hex/state_hex). Give asset_id, or name (+ kind; kind can be inferred from a matching preset/artifact). source defaults to real_world (fixed/uploaded/lab allowed). Stores contract.wasm + state.bin under the asset store and records contract_key, params_hex, state_hash/state_len, node_url. Repeated identical captures are idempotent. Returns {asset, version, deployment, verification, warnings, created}.".into(),
+        "Capture a real-world contract into an asset version + real deployment. Fetch mode: pass contract_key and no WASM source — reads the contract READ-ONLY over WS GET{return_contract_code:true} from node_url (default ws://127.0.0.1:7509/v1/contract/command); never mutates the node. Manual mode: pass artifact_id/preset/wasm_base64/workspace_path/wasm_path (+ params_hex/state_hex). Give asset_id, or name (+ kind; kind can be inferred from a matching preset/artifact). source defaults to real_world (fixed/uploaded/lab allowed). Stores contract.wasm + state.bin under the asset store and records contract_key, params_hex, state_hash/state_len, node_url. Repeated identical captures are idempotent. Returns {asset, version, deployment, verification, warnings, created}.".into(),
         obj(
             json!({
                 "asset_id": s("Existing asset id to attach to (optional; else name is required)."),
@@ -196,7 +197,8 @@ pub fn tool_specs() -> Vec<(String, String, Value)> {
                 "contract_key": s("Base58 contract key / instance id. With no WASM source this selects read-only fetch mode; for manual uploads it is verified against the derived instance id (mismatch is recorded as a warning)."),
                 "node_url": s("Node WS URL for read-only fetch (default ws://127.0.0.1:7509/v1/contract/command; path normalized)."),
                 "wasm_base64": s("Base64 WASM for a manual upload."),
-                "wasm_path": s("Path to a WASM file for a manual upload."),
+                "workspace_path": s("A file in THIS run's sandbox workspace, relative to /workspace (e.g. 'target/contracts/chunk.wasm'); mapped to the run workspace host path automatically."),
+                "wasm_path": s("WASM file path: '/workspace/...' or a relative path is resolved against the run workspace in an agent call; absolute host/data paths are for operator/API callers."),
                 "artifact_id": s("Existing artifact id for a manual upload (WASM/params/state defaults)."),
                 "preset": s("Preset artifact id or kind alias for a manual upload."),
                 "params_hex": s("Hex params override."),
@@ -323,6 +325,89 @@ fn sanitize_error(state: &AppState, msg: &str) -> String {
     out
 }
 
+/// Resolve a WASM upload path for an agent tool call.
+///
+/// Agents work in the per-run sandbox where their run workspace is mounted at `/workspace`
+/// (the sandbox cwd/HOME); the workbench process sees the same files at
+/// `<data>/runs/<run>/workspace`. For a run-scoped agent call all of these resolve to the run
+/// workspace: `workspace_path` (relative, or `/workspace/...`), a `wasm_path` written in sandbox
+/// form (`/workspace/...`), and a plain **relative** `wasm_path` (e.g. `freehole/contracts/x.wasm`,
+/// since the sandbox cwd is `/workspace`). An absolute host/data `wasm_path` is passed through
+/// unchanged (operator/API callers). The resolved path must stay inside the run workspace and be
+/// a regular file.
+fn resolve_upload_path(
+    state: &AppState,
+    caller_run_id: &str,
+    wasm_path: Option<String>,
+    workspace_path: Option<String>,
+) -> Result<Option<String>, String> {
+    if wasm_path.is_some() && workspace_path.is_some() {
+        return Err("pass either 'wasm_path' or 'workspace_path', not both".into());
+    }
+    let run_scoped = !caller_run_id.trim().is_empty();
+    let rel: Option<String> = if let Some(w) = workspace_path {
+        Some(w)
+    } else if let Some(p) = wasm_path {
+        let trimmed = p.trim();
+        if trimmed == "/workspace" || trimmed.starts_with("/workspace/") {
+            Some(
+                trimmed
+                    .trim_start_matches("/workspace")
+                    .trim_start_matches('/')
+                    .to_string(),
+            )
+        } else if run_scoped && !trimmed.is_empty() && !trimmed.starts_with('/') {
+            // Sandbox cwd is /workspace: a relative path in an agent call is workspace-relative.
+            Some(trimmed.to_string())
+        } else {
+            return Ok(Some(p));
+        }
+    } else {
+        return Ok(None);
+    };
+    let Some(rel) = rel else {
+        return Ok(None);
+    };
+    resolve_run_workspace_file(state, caller_run_id, &rel).map(Some)
+}
+
+fn resolve_run_workspace_file(state: &AppState, run_id: &str, rel: &str) -> Result<String, String> {
+    let rel = rel.trim();
+    let rel = rel.strip_prefix("/workspace").unwrap_or(rel);
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        return Err(
+            "provide a file inside the run workspace (e.g. workspace_path='target/contracts/chunk.wasm' or wasm_path='/workspace/target/contracts/chunk.wasm')"
+                .into(),
+        );
+    }
+    if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return Err(format!(
+            "path '{rel}' must be a clean relative path inside /workspace"
+        ));
+    }
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
+        return Err("workspace_path/wasm_path requires a run-scoped caller (no run id in the tool context)".into());
+    }
+    let root = crate::sandbox::ensure_workspace(state, run_id)
+        .map_err(|_| "the run workspace is not available".to_string())?;
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|_| "the run workspace is not available".to_string())?;
+    let canon = std::fs::canonicalize(root.join(rel)).map_err(|_| {
+        format!(
+            "file '{rel}' not found in the run workspace (write or copy it there in sandbox_exec / workspace_write first)"
+        )
+    })?;
+    if !canon.starts_with(&canon_root) {
+        return Err(format!("path '{rel}' escapes the run workspace"));
+    }
+    if !canon.is_file() {
+        return Err(format!("path '{rel}' is not a regular file"));
+    }
+    Ok(canon.display().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
@@ -412,12 +497,18 @@ async fn dispatch_inner(
         }
         "asset_version_add" => {
             let asset_id = req_string(args, "asset_id")?;
+            let wasm_path = resolve_upload_path(
+                state,
+                caller_run_id,
+                opt_string(args, "wasm_path")?,
+                opt_string(args, "workspace_path")?,
+            )?;
             let req = AddVersionRequest {
                 label: opt_string(args, "label")?,
                 source: opt_string(args, "source")?,
                 artifact_id: opt_string(args, "artifact_id")?,
                 preset: opt_string(args, "preset")?,
-                wasm_path: opt_string(args, "wasm_path")?,
+                wasm_path,
                 wasm_base64: opt_string(args, "wasm_base64")?,
                 params_hex: opt_string(args, "params_hex")?,
                 state_hex: opt_string(args, "state_hex")?,
@@ -451,6 +542,12 @@ async fn dispatch_inner(
             Ok(json!({"ok": true, "relation": rel}))
         }
         "asset_capture_real" => {
+            let wasm_path = resolve_upload_path(
+                state,
+                caller_run_id,
+                opt_string(args, "wasm_path")?,
+                opt_string(args, "workspace_path")?,
+            )?;
             let req = CaptureRealRequest {
                 asset_id: opt_string(args, "asset_id")?,
                 name: opt_string(args, "name")?,
@@ -459,7 +556,7 @@ async fn dispatch_inner(
                 contract_key: opt_string(args, "contract_key")?,
                 node_url: opt_string(args, "node_url")?,
                 wasm_base64: opt_string(args, "wasm_base64")?,
-                wasm_path: opt_string(args, "wasm_path")?,
+                wasm_path,
                 artifact_id: opt_string(args, "artifact_id")?,
                 preset: opt_string(args, "preset")?,
                 params_hex: opt_string(args, "params_hex")?,

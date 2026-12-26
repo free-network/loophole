@@ -176,26 +176,28 @@ fn clean_opt(s: Option<&String>) -> Option<String> {
     s.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
-/// Resolve a single vector id or finding code to the canonical catalog id.
-fn resolve_vector_id(raw: &str) -> Option<String> {
+/// Resolve a single vector id or finding code to the canonical id within `catalog`
+/// (the built-in attack catalog merged with agent-authored custom vectors).
+fn resolve_vector_id(raw: &str, catalog: &[VectorDef]) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    crate::vectors::catalog()
-        .into_iter()
+    catalog
+        .iter()
         .find(|v| v.id == raw || v.code.eq_ignore_ascii_case(raw))
-        .map(|v| v.id)
+        .map(|v| v.id.clone())
 }
 
-fn resolve_vector_ids(raw: &[String]) -> Result<Vec<String>> {
+fn resolve_vector_ids_in(raw: &[String], catalog: &[VectorDef]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for r in raw {
         let t = r.trim();
         if t.is_empty() {
             continue;
         }
-        let id = resolve_vector_id(t).ok_or_else(|| anyhow!("unknown vector id '{t}'"))?;
+        let id = resolve_vector_id(t, catalog)
+            .ok_or_else(|| anyhow!("unknown vector id '{t}'"))?;
         if !out.contains(&id) {
             out.push(id);
         }
@@ -285,7 +287,28 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         target_testnet_id = Some(t.id);
     }
 
-    let vector_ids = resolve_vector_ids(&req.vector_ids)?;
+    let vector_catalog = crate::custom_vectors::catalog_with_custom(state);
+    let vector_ids = resolve_vector_ids_in(&req.vector_ids, &vector_catalog)?;
+    // Guard: vector-mode runs execute the oracle vector catalog (built-in Calliope/Radica
+    // vectors + agent-authored custom vectors). When the goal names an external target
+    // (repo/URL) that the catalog does not cover and no vector_ids were pinned, the
+    // deterministic planner would silently sweep the whole catalog instead of the operator's
+    // target — reject with guidance to use autonomous mode.
+    if !autonomous && vector_ids.is_empty() {
+        let lower = goal.to_ascii_lowercase();
+        let external_target = lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("github.com")
+            || lower.contains("gitlab.com")
+            || lower.contains("git@");
+        if external_target
+            && !planner::goal_matches_any_vector(&goal, &vector_catalog)
+        {
+            return Err(anyhow!(
+                "vector-mode runs only execute the built-in Calliope/Radica oracle catalog, which does not cover the target in this goal; start the run with mode=autonomous (the planner can fetch/clone and reverse-engineer a new target with a reverse worker) or pin explicit vector_ids"
+            ));
+        }
+    }
     // Contract-asset scope: explicit asset ids must be registered assets (deduped,
     // order preserved). An unscoped run sees the whole catalog.
     let mut asset_ids: Vec<String> = Vec::new();
@@ -810,12 +833,7 @@ pub async fn run_single_vector(
     vector_id: &str,
     req: AttackRequest,
 ) -> Result<RunDetail> {
-    let vector = crate::vectors::find(vector_id)
-        .or_else(|| {
-            crate::vectors::catalog()
-                .into_iter()
-                .find(|v| v.code.eq_ignore_ascii_case(vector_id.trim()))
-        })
+    let vector = crate::custom_vectors::find_def(state, vector_id)
         .ok_or_else(|| anyhow!("unknown vector {vector_id}"))?;
     if !vector.implemented {
         return Err(anyhow!(
@@ -928,6 +946,7 @@ pub fn build_fork_run(
     ov: &Value,
     has_llm_key: bool,
     default_model: &str,
+    vector_catalog: &[VectorDef],
 ) -> Result<Run> {
     let goal = match ov.get("goal") {
         Some(Value::String(s)) => {
@@ -954,7 +973,7 @@ pub fn build_fork_run(
                     .ok_or_else(|| anyhow!("vector_ids override must be an array of vector id strings"))?;
                 raw.push(s.to_string());
             }
-            resolve_vector_ids(&raw)?
+            resolve_vector_ids_in(&raw, vector_catalog)?
         }
         Some(Value::Null) | None => source.vector_ids.clone(),
         Some(_) => return Err(anyhow!("vector_ids override must be an array of vector ids")),
@@ -1061,7 +1080,8 @@ pub async fn fork_run(state: &Arc<AppState>, run_id: &str, req: Value) -> Result
         }
         return Ok(new_run);
     }
-    let mut new_run = build_fork_run(&source, &overrides, has_key, &settings.llm_model)?;
+    let vector_catalog = crate::custom_vectors::catalog_with_custom(state);
+    let mut new_run = build_fork_run(&source, &overrides, has_key, &settings.llm_model, &vector_catalog)?;
 
     // Validate/repair targets against the DB.
     if let Some(iid) = new_run.target_instance_id.clone() {
@@ -1211,7 +1231,7 @@ mod tests {
     #[test]
     fn fork_copies_goal_config_and_vectors_and_resets_progress() {
         let src = source_run();
-        let fork = build_fork_run(&src, &json!({}), false, "test-model").unwrap();
+        let fork = build_fork_run(&src, &json!({}), false, "test-model", &crate::vectors::catalog()).unwrap();
         assert_ne!(fork.id, src.id);
         assert_eq!(fork.parent_run_id.as_deref(), Some("run_source"));
         assert_eq!(fork.goal, src.goal);
@@ -1252,7 +1272,7 @@ mod tests {
             "model": "custom-model",
             "start": false
         });
-        let fork = build_fork_run(&src, &ov, true, "default-model").unwrap();
+        let fork = build_fork_run(&src, &ov, true, "default-model", &crate::vectors::catalog()).unwrap();
         assert_eq!(fork.goal, "Retest just the thread vector");
         // code mapped to id and deduped
         assert_eq!(fork.vector_ids, vec!["calliope.board-equal-bump-order".to_string()]);
@@ -1275,24 +1295,24 @@ mod tests {
         src.model = Some("old-model".into());
 
         // no key: llm falls back to deterministic and clears the model
-        let fork = build_fork_run(&src, &json!({}), false, "default-model").unwrap();
+        let fork = build_fork_run(&src, &json!({}), false, "default-model", &crate::vectors::catalog()).unwrap();
         assert_eq!(fork.planner, "deterministic");
         assert!(fork.model.is_none());
 
         // with key: preserved
-        let fork = build_fork_run(&src, &json!({}), true, "default-model").unwrap();
+        let fork = build_fork_run(&src, &json!({}), true, "default-model", &crate::vectors::catalog()).unwrap();
         assert_eq!(fork.planner, "llm");
         assert_eq!(fork.model.as_deref(), Some("old-model"));
 
         // auto preserved with key
         src.planner = "auto".into();
         src.model = None;
-        let fork = build_fork_run(&src, &json!({}), true, "default-model").unwrap();
+        let fork = build_fork_run(&src, &json!({}), true, "default-model", &crate::vectors::catalog()).unwrap();
         assert_eq!(fork.planner, "auto");
         assert_eq!(fork.model.as_deref(), Some("default-model"));
 
         // override planner deterministic even with key
-        let fork = build_fork_run(&src, &json!({"planner": "deterministic"}), true, "default-model").unwrap();
+        let fork = build_fork_run(&src, &json!({"planner": "deterministic"}), true, "default-model", &crate::vectors::catalog()).unwrap();
         assert_eq!(fork.planner, "deterministic");
         assert!(fork.model.is_none());
     }
@@ -1300,11 +1320,11 @@ mod tests {
     #[test]
     fn fork_rejects_invalid_overrides() {
         let src = source_run();
-        assert!(build_fork_run(&src, &json!({"vector_ids": ["nope.vector"]}), false, "m").is_err());
-        assert!(build_fork_run(&src, &json!({"vector_ids": "not-an-array"}), false, "m").is_err());
-        assert!(build_fork_run(&src, &json!({"planner": "magic"}), false, "m").is_err());
-        assert!(build_fork_run(&src, &json!({"autonomy": "yolo"}), false, "m").is_err());
-        assert!(build_fork_run(&src, &json!({"goal": "   "}), false, "m").is_err());
+        assert!(build_fork_run(&src, &json!({"vector_ids": ["nope.vector"]}), false, "m", &crate::vectors::catalog()).is_err());
+        assert!(build_fork_run(&src, &json!({"vector_ids": "not-an-array"}), false, "m", &crate::vectors::catalog()).is_err());
+        assert!(build_fork_run(&src, &json!({"planner": "magic"}), false, "m", &crate::vectors::catalog()).is_err());
+        assert!(build_fork_run(&src, &json!({"autonomy": "yolo"}), false, "m", &crate::vectors::catalog()).is_err());
+        assert!(build_fork_run(&src, &json!({"goal": "   "}), false, "m", &crate::vectors::catalog()).is_err());
     }
 
     #[test]
@@ -1323,21 +1343,24 @@ mod tests {
     #[test]
     fn vector_id_resolution_accepts_ids_and_codes_and_rejects_unknown() {
         assert_eq!(
-            resolve_vector_id("calliope.board-equal-bump-order").as_deref(),
+            resolve_vector_id("calliope.board-equal-bump-order", &crate::vectors::catalog()).as_deref(),
             Some("calliope.board-equal-bump-order")
         );
         assert_eq!(
-            resolve_vector_id("FDA-C-04").as_deref(),
+            resolve_vector_id("FDA-C-04", &crate::vectors::catalog()).as_deref(),
             Some("calliope.board-equal-bump-order")
         );
-        assert_eq!(resolve_vector_id("nope"), None);
-        assert!(resolve_vector_ids(&["bogus".into()]).is_err());
-        let ids = resolve_vector_ids(&[
-            "FDA-C-04".into(),
-            "calliope.board-equal-bump-order".into(),
-            "".into(),
-            "radica.handle-backdate".into(),
-        ])
+        assert_eq!(resolve_vector_id("nope", &crate::vectors::catalog()), None);
+        assert!(resolve_vector_ids_in(&["bogus".into()], &crate::vectors::catalog()).is_err());
+        let ids = resolve_vector_ids_in(
+            &[
+                "FDA-C-04".into(),
+                "calliope.board-equal-bump-order".into(),
+                "".into(),
+                "radica.handle-backdate".into(),
+            ],
+            &crate::vectors::catalog(),
+        )
         .unwrap();
         assert_eq!(
             ids,
@@ -1996,4 +2019,64 @@ mod tests {
         assert_eq!(state.db.list_runs(20).unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn vector_run_with_external_target_goal_is_rejected_unless_vectors_pinned() {
+        let (state, dir) = temp_state("vec-external-guard");
+        // A URL/repo goal with empty vector_ids would silently sweep the whole built-in
+        // Calliope/Radica catalog — reject with guidance to use autonomous mode.
+        let err = create_run(
+            &state,
+            CreateRunRequest {
+                goal: "audit and exploit https://github.com/scobru/freehole".into(),
+                mode: Some("vector".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("vector-mode runs only execute the built-in Calliope/Radica oracle catalog"),
+            "{msg}"
+        );
+        assert!(msg.contains("mode=autonomous"), "{msg}");
+        assert!(msg.contains("vector_ids"), "{msg}");
+
+        // Explicitly pinned vectors remain the operator's choice (even with a URL in the goal).
+        let pinned = create_run(
+            &state,
+            CreateRunRequest {
+                goal: "audit https://github.com/scobru/freehole".into(),
+                mode: Some("vector".into()),
+                vector_ids: vec!["calliope.thread-cap-eviction".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned.kind, RunKind::Vector);
+
+        // Non-external goals can still sweep the catalog deterministically (existing behavior).
+        let broad = create_run(
+            &state,
+            CreateRunRequest {
+                goal: "audit all deployed contracts".into(),
+                mode: Some("vector".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(broad.kind, RunKind::Vector);
+        // A goal that does name catalog contracts is allowed even with a URL alongside it.
+        let catalog_goal = create_run(
+            &state,
+            CreateRunRequest {
+                goal: "audit calliope thread cap eviction (reference https://example.com/notes)".into(),
+                mode: Some("vector".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(catalog_goal.kind, RunKind::Vector);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

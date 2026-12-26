@@ -2338,6 +2338,52 @@ async fn real_bridge_goal_decomposition() {
 // hub.db, `resume_active_runs` reattaches and the run continues to Completed).
 // ---------------------------------------------------------------------------
 
+#[test]
+fn planner_and_goals_prompts_enforce_operator_target_first() {
+    let (cfg, dir) = temp_config("target-first", "http://127.0.0.1:1/v1");
+    let state = AppState::new(cfg).unwrap();
+    seed_testnet_and_instance(&state, "tn_tf", "inst_tf");
+    let run = Run {
+        id: "run_tf".into(),
+        goal: "audit and exploit https://github.com/scobru/freehole".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        planner: "subnet".into(),
+        subnet_planner_id: Some("planner-1".into()),
+        subnet_tenant: Some("run_tf".into()),
+        target_testnet_id: Some("tn_tf".into()),
+        goal_mode: Some("operator".into()),
+        network_default: Some("lab+web".into()),
+        created_at: now_iso(),
+        started_at: Some(now_iso()),
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    // Context: operator-target-first rules, external-target intake instructions and the
+    // "pre-existing lab fixtures are NOT the target" label on deployed instances.
+    let ctx = supervisor::build_context_text(&state, &run);
+    assert!(ctx.contains("## Operator target first (critical)"), "{ctx}");
+    assert!(ctx.contains("Do NOT substitute the built-in Calliope/Radica oracle catalog"));
+    assert!(ctx.contains("github.com"));
+    assert!(ctx.contains("PRE-EXISTING lab fixtures"));
+    assert!(ctx.contains("https://github.com/scobru/freehole"));
+    assert!(
+        ctx.contains("most bundled skills and ALL oracle vectors target the Calliope/Radica"),
+        "skills section must warn that catalog skills are not the default target"
+    );
+    // Planner prompt: target check before catalog intents + reverse worker for intake.
+    let planner_prompt = supervisor::build_planner_prompt(&state, &run, &[]).unwrap();
+    assert!(planner_prompt.contains("TARGET CHECK before adding any intent"));
+    assert!(planner_prompt.contains("target intake for THAT target"));
+    assert!(planner_prompt.contains("Operator target first"));
+    assert!(planner_prompt.contains("git clone"));
+    // Goals prompt: subgoals must serve the operator target (autonomous mode).
+    let goals_prompt = supervisor::build_goals_prompt(&state, &run).unwrap();
+    assert!(goals_prompt.contains("Operator target first"));
+    assert!(goals_prompt.contains("must serve the operator goal's named target"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn restart_recovery_reattaches_when_sidecar_has_agents() {
     if !have_subnet() || !have_python3() {

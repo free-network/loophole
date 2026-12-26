@@ -118,6 +118,18 @@ Vector metadata lives in `src/vectors.rs`; skills live under `skills/<name>/SKIL
 If only a skill is added/edited, stay inside `skills/**` + `docs/SKILLS.md`; catalog edits are a separate
 change to `src/vectors.rs`.
 
+**Custom (agent-authored) vectors.** For a target outside the built-in catalog you do not edit
+`src/vectors.rs`: create a scripted oracle at runtime with `vector_create` (Python/Node/Bash;
+verdict JSON to `$LOOPHOLE_RESULT_PATH`), inspect the exact protocol with `vector_get`, add fixtures
+with `vector_resource_write` (mounted at `/vector`), validate with `vector_validate`, update with
+`vector_update`, and remove an unreferenced one with `vector_delete`. Custom vectors get code
+`CUSTOM-NN` (or an explicit `code`), appear in `vectors_list`/`run_context`/`GET /api/vectors` and the
+Attack Lab with `custom: true`, and work with `vector_run`, `POST /api/vectors/:id/run`, retests and
+`goal_prove` like built-in vectors. Built-ins remain read-only. See `target-provisioning` for the
+full provisioning workflow. Agent-authored skills (`skill_create`/`skill_update`/
+`skill_resource_write`/`skill_delete`) follow the same seven frontmatter keys and live under
+`skills/<id>/` with a `.agent-created` marker; bundled skills stay read-only.
+
 ## Evidence checklist
 
 - [ ] Catalog snapshot used (file revision/time) and the filtered vector list for the run.
