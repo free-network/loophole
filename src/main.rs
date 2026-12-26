@@ -223,6 +223,18 @@ fn build_state(cfg: Config) -> Result<Arc<AppState>> {
         Ok(n) => tracing::warn!(runs = n, "marked interrupted runs as failed"),
         Err(e) => tracing::warn!("recover_interrupted failed: {e:#}"),
     }
+    // Child `freenet` processes do not survive the server, so any testnet still marked
+    // starting/running in the DB is stale. Reconcile it before a new one is started.
+    if let Ok(testnets) = state.db.list_testnets() {
+        for mut t in testnets {
+            if matches!(t.status, TestnetStatus::Starting | TestnetStatus::Running) {
+                t.status = TestnetStatus::Stopped;
+                t.stopped_at = Some(now_iso());
+                t.error = Some("server restarted; node processes are no longer live".into());
+                let _ = state.db.save_testnet(&t);
+            }
+        }
+    }
     state.sync_asset_graph().ok();
     Ok(state)
 }

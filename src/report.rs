@@ -171,10 +171,17 @@ fn render_markdown(d: &ReportData) -> String {
     // ---- 1. Executive summary -------------------------------------------
     let counts = severity_counts(&d.findings.iter().map(|rf| rf.finding.clone()).collect::<Vec<_>>());
     let total = d.findings.len();
+    let confirmed_count = d
+        .findings
+        .iter()
+        .filter(|rf| matches!(rf.finding.status, FindingStatus::Confirmed | FindingStatus::Fixed))
+        .count();
+    let open_count = total.saturating_sub(confirmed_count);
     let proven_vectors: Vec<String> = {
         let mut v: Vec<String> = d
             .findings
             .iter()
+            .filter(|rf| matches!(rf.finding.status, FindingStatus::Confirmed | FindingStatus::Fixed))
             .map(|rf| {
                 rf.finding
                     .code
@@ -188,11 +195,14 @@ fn render_markdown(d: &ReportData) -> String {
     };
     md.push_str("## 1. Executive summary\n\n");
     md.push_str(&format!(
-        "This report covers **{}** oracle-confirmed finding{} across **{}** proven vector{}. ",
+        "This report covers **{}** finding{}: **{}** confirmed by a vector oracle across **{}** proven vector{}, and **{}** open/code-proven research finding{}. ",
         total,
         if total == 1 { "" } else { "s" },
+        confirmed_count,
         proven_vectors.len(),
-        if proven_vectors.len() == 1 { "" } else { "s" }
+        if proven_vectors.len() == 1 { "" } else { "s" },
+        open_count,
+        if open_count == 1 { "" } else { "s" }
     ));
     if let Some(run) = &d.run {
         md.push_str(&format!(
@@ -638,7 +648,17 @@ fn render_json(d: &ReportData) -> Result<String> {
         intent_counts.insert(st.as_str().to_string(), json!(n));
     }
     let total_evidence: usize = d.findings.iter().map(|rf| rf.evidence.len()).sum();
-    let mut proven_vectors: Vec<&str> = d.findings.iter().filter_map(|rf| rf.finding.vector_id.as_deref()).collect();
+    let confirmed_count = d
+        .findings
+        .iter()
+        .filter(|rf| matches!(rf.finding.status, FindingStatus::Confirmed | FindingStatus::Fixed))
+        .count();
+    let mut proven_vectors: Vec<&str> = d
+        .findings
+        .iter()
+        .filter(|rf| matches!(rf.finding.status, FindingStatus::Confirmed | FindingStatus::Fixed))
+        .filter_map(|rf| rf.finding.vector_id.as_deref())
+        .collect();
     proven_vectors.sort_unstable();
     proven_vectors.dedup();
     let doc = json!({
@@ -653,6 +673,8 @@ fn render_json(d: &ReportData) -> Result<String> {
         "summary": {
             "text": d.short_summary,
             "findings": d.findings.len(),
+            "confirmed": confirmed_count,
+            "open": d.findings.len().saturating_sub(confirmed_count),
             "by_severity": by_sev,
             "proven_vectors": proven_vectors,
             "evidence": total_evidence,
