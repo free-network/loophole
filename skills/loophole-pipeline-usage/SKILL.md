@@ -1,6 +1,6 @@
 ---
-name: artex-pipeline-usage
-description: "Invoke this skill when planning and operating freenet-artex agentic runs: choosing deterministic or LLM planning, scoping vector_ids and a testnet, watching intents and agent events, and using pause/resume/cancel/fork and budgets safely."
+name: loophole-pipeline-usage
+description: "Invoke this skill when planning and operating freenet-loophole agentic runs: choosing deterministic or LLM planning, scoping vector_ids and a testnet, watching intents and agent events, and using pause/resume/cancel/fork and budgets safely."
 category: workflow
 tags: [pipeline, runs, agents, intents, events, planner, orchestration]
 vector_ids: []
@@ -8,9 +8,9 @@ version: "1.0.0"
 updated_at: 2026-12-26
 ---
 
-# ARTeX Pipeline Usage
+# Loophole Pipeline Usage
 
-freenet-artex borrows ARTeX's execution pipeline: a goal is planned into intents, workers execute intents
+freenet-loophole follows the ARTeX execution-pipeline idea: a goal is planned into intents, workers execute intents
 (usually one attack vector on one instance), and every step emits an event. Findings, facts and the dual
 graph are projections of those events and of the evidence store.
 
@@ -32,7 +32,22 @@ max_steps, steps_used, token_budget, tokens_used, worker_count, scope[], parent_
 `autonomy` is `full | destructive_only | ask`; destructive vectors may be gated by policy. `planner` is
 `auto | deterministic | llm`; deterministic maps the goal to intents (one per selected vector) and is the
 right choice for reproducible sweeps. LLM mode requires an OpenAI-compatible endpoint configured through
-settings (`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_API_KEY`, `ARTEX_LLM_MODEL`).
+settings (`LOOPHOLE_LLM_BASE_URL`, `LOOPHOLE_LLM_API_KEY`, `LOOPHOLE_LLM_MODEL`; DeepSeek aliases accepted) or the Settings page.
+
+
+## Autonomous runs (subagent-net runtime)
+
+`POST /api/runs` with `"mode": "autonomous"` switches the run from the deterministic/LLM vector
+pipeline to the vendored **subagent-net** runtime: a goals agent decomposes the goal, a planner
+adds intents/spawns workers, workers call sandboxed `tools.*` (see `agent-toolbox`), and
+`goal_prove`/`goal_abandon` close goals. `RunDetail` then also carries `goals`, `constraints`,
+`tool_calls`, `approvals`, `subnet_agents` and `cluster`. Extra controls: `POST .../steer`,
+`POST .../approvals/:approval_id`, `?mode=safe|quick|hard` on pause, `/workspace` views. The
+sidecar (`subnet dev`, SQLite `data/subnet/hub.db`) starts automatically; autonomous runs fail
+closed if the sidecar, bwrap or the Nix toolbox is unavailable. Build prerequisites:
+`scripts/build-subnet.sh`, `scripts/build-toolbox.sh`, `scripts/fetch-freenet-source.sh`
+(see README). Only `vector_run`/oracle execution produces `confirmed` findings; agent
+`propose_finding` creates `open` candidates.
 
 ## End-to-end run
 
@@ -50,7 +65,7 @@ curl -s -X POST $BASE/api/runs -H 'content-type: application/json' -d '{
 RUN=run_...   # from the response
 
 # CLI equivalent
-freenet-artex run start "Prove Calliope thread cap eviction" --testnet "$TN" \
+freenet-loophole run start "Prove Calliope thread cap eviction" --testnet "$TN" \
   --vectors calliope.thread-cap-eviction,calliope.board-metadata-spoof \
   --planner deterministic --workers 2 --max-steps 32
 
@@ -67,7 +82,7 @@ curl -s -X POST $BASE/api/runs/$RUN/resume
 curl -s -X POST $BASE/api/runs/$RUN/cancel
 curl -s -X POST $BASE/api/runs/$RUN/fork -H 'content-type: application/json' \
   -d '{"vector_ids":["radica.handle-backdate"],"target_testnet_id":"'$TN'"}'
-# CLI: freenet-artex run pause|resume|cancel|fork $RUN
+# CLI: freenet-loophole run pause|resume|cancel|fork $RUN
 
 # 5. results -> triage -> report
 curl -s "$BASE/api/findings?run_id=$RUN" | jq -r '.[] | [.code,.severity,.status,.confidence,.title] | @tsv'
@@ -76,8 +91,8 @@ curl -s -X POST $BASE/api/reports -H 'content-type: application/json' \
 ```
 
 Single-vector synchronous runs are simpler for one-off proofs: `POST /api/vectors/<id>/run` (or
-`freenet-artex vector run <id>`) creates a single-intent run, executes it, and returns `RunDetail` plus
-`{finding, result}`. `freenet-artex demo --gateways 1 --peers 2 [--vectors ...]` starts a testnet, runs all
+`freenet-loophole vector run <id>`) creates a single-intent run, executes it, and returns `RunDetail` plus
+`{finding, result}`. `freenet-loophole demo --gateways 1 --peers 2 [--vectors ...]` starts a testnet, runs all
 implemented non-control vectors, prints findings and writes a report; `--serve` keeps the server up.
 
 ## Expected outcomes and failure modes

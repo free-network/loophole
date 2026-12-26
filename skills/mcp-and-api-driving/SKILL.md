@@ -26,8 +26,13 @@ same address. This skill is the external-agent contract for driving it without t
   run destructive contracts.
 - Errors are non-2xx with body `{"error": "..."}`; successful responses return the object directly (no
   envelope), except SSE, raw evidence bytes and report downloads.
-- Port 7509 is the live network node and is out of scope; the workbench's mutation guard denies it unless
-  `LOOPHOLE_ALLOW_LIVE_MUTATION=1`. Leave it unset.
+- Port 7509 is the live network node and is out of scope. There is no `LOOPHOLE_ALLOW_LIVE_MUTATION`
+  guard in this codebase and no external-node registry: the workbench only talks to testnets it owns,
+  and the agent sandbox blocks host loopback. Simply never target 7509 from scripts or API calls.
+- Internal agent endpoints are bearer-token protected: `/api/agent/tools` and `/api/agent/tool`
+  (`LOOPHOLE_AGENT_MCP_TOKEN`, generated under `data/subnet/`) and `/api/agent-hooks/pre-tool`
+  (`LOOPHOLE_AGENT_HOOK_TOKEN`). Do not expose them; the rest of the API is unauthenticated on
+  loopback.
 - The API is a thin layer over the same state as the CLI: `freenet-loophole --server <url> <subcommand>`
   passes `LOOPHOLE_URL`. Note `freenet-loophole skills list|show` reads the local data dir, not the server; use
   `GET /api/skills` / `GET /api/skills/:id` for the running server's catalog.

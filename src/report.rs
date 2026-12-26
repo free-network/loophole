@@ -1386,6 +1386,106 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_sections_render_goals_tools_approvals_and_open_candidates() {
+        let mut d = sample_data();
+        d.run.as_mut().unwrap().kind = RunKind::Autonomous;
+        d.run.as_mut().unwrap().goal_mode = Some("decompose".into());
+        d.run.as_mut().unwrap().network_default = Some("lab+web".into());
+        d.goals.push(Goal {
+            id: "goal_1".into(),
+            run_id: "run_test".into(),
+            title: "Confirm Calliope order divergence".into(),
+            description: "Prove the ordering flaw".into(),
+            acceptance: "A confirmed finding from the oracle vector".into(),
+            status: GoalStatus::Proven,
+            source: "agent".into(),
+            finding_id: Some("fnd_1".into()),
+            evidence_ids: vec!["ev_1".into()],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:05Z".into(),
+            ..Default::default()
+        });
+        d.constraints.push(Constraint {
+            id: "con_1".into(),
+            run_id: "run_test".into(),
+            kind: "deny".into(),
+            text: "Do not touch the live node".into(),
+            source: "operator".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        });
+        d.subnet_agents.push(SubnetAgent {
+            agent_id: "agent_plan".into(),
+            run_id: "run_test".into(),
+            type_name: "loophole-planner".into(),
+            role: "planner".into(),
+            status: "idle".into(),
+            report: Some("Plan complete".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        });
+        d.tool_calls.push(ToolCall {
+            id: "tc_1".into(),
+            run_id: "run_test".into(),
+            subnet_agent_id: "agent_worker".into(),
+            call_id: "call_1".into(),
+            tool: "tools.sandbox_exec".into(),
+            status: ToolCallStatus::Ok,
+            exit_code: Some(0),
+            duration_ms: 123,
+            network: "lab+web".into(),
+            stdout_evidence_id: Some("ev_out".into()),
+            created_at: "2026-01-01T00:00:02Z".into(),
+            ..Default::default()
+        });
+        d.approvals.push(Approval {
+            id: "apr_1".into(),
+            run_id: "run_test".into(),
+            subnet_agent_id: Some("agent_worker".into()),
+            tool: Some("tools.sandbox_exec".into()),
+            reason: Some("direct egress".into()),
+            status: ApprovalStatus::Denied,
+            decided_by: Some("operator".into()),
+            decision_note: Some("not needed".into()),
+            created_at: "2026-01-01T00:00:03Z".into(),
+            ..Default::default()
+        });
+        d.cluster = Some(SubnetCluster {
+            version: Some(1),
+            hash: "abc123".into(),
+            hcl_path: "data/subnet/cluster.hcl".into(),
+            applied_at: "2026-01-01T00:00:00Z".into(),
+            model: "deepseek-flash".into(),
+            prompts_hash: "def456".into(),
+        });
+        d.findings[0].finding.status = FindingStatus::Open;
+        d.findings[0].finding.source = Some("agent".into());
+        let md = render_markdown(&d);
+        for needle in [
+            "## 5.1 Autonomous plan: goals and constraints",
+            "Confirm Calliope order divergence",
+            "Do not touch the live node",
+            "## 5.2 Agent tree",
+            "loophole-planner",
+            "## 5.3 Tool-call appendix",
+            "tools.sandbox_exec",
+            "## 5.4 Approvals and policy",
+            "direct egress",
+            "## 5.5 Reproducibility",
+            "prompts hash",
+            "candidates",
+        ] {
+            assert!(md.contains(needle), "missing {needle:?} in markdown:\n{md}");
+        }
+        let json = render_json(&d).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["autonomous"]["goals"][0]["title"], "Confirm Calliope order divergence");
+        assert_eq!(v["autonomous"]["tool_calls"][0]["tool"], "tools.sandbox_exec");
+        assert_eq!(v["autonomous"]["approvals"][0]["status"], "denied");
+        assert_eq!(v["autonomous"]["cluster"]["model"], "deepseek-flash");
+        assert_eq!(v["autonomous"]["subnet_agents"][0]["role"], "planner");
+    }
+
+    #[test]
     fn markdown_contains_all_required_sections_and_escaping() {
         let mut d = sample_data();
         d.findings[0].finding.title = "Title with | pipe and\nnewline".into();

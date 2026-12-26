@@ -24,8 +24,11 @@ network node. Start here before any attack skill.
 
 ## Safety and preconditions
 
-1. **Never target the live node on port 7509.** The workbench denies mutations to `127.0.0.1:7509` unless
-   `LOOPHOLE_ALLOW_LIVE_MUTATION=1` is deliberately set. Do not set it for lab work.
+1. **Never target the live node on port 7509 — and never point tools at it.** There is no
+   `LOOPHOLE_ALLOW_LIVE_MUTATION` switch in this codebase: the workbench only operates on its own
+   embedded testnets (it has no external-node registry), and the agent sandbox never mounts host
+   loopback, so `127.0.0.1:7509` is unreachable from tool runs. Do not set `FREENET_BIN` or custom
+   scripts up to mutate a node outside the lab; use a testnet created by the workbench.
 2. **Check disk first.** The previous skills pass aborted on ENOSPC. Run `df -h .` and keep at least
    ~3 GB free; testnet data dirs, evidence and reports all grow under `LOOPHOLE_DATA_DIR`.
 3. **One server per address.** The default API is `http://127.0.0.1:8787` (`LOOPHOLE_ADDR`). Do not start a
@@ -160,7 +163,7 @@ detect divergence. Manual writes use `POST /api/instances/<id>/manual-update` wi
 - [ ] smoke JSON and per-node log excerpts for the active cases.
 - [ ] imported artifact id, params hex, instance id, `imported_nodes`, per-node `state_hash` before the
       attack.
-- [ ] `df -h` snapshots before and after, and confirmation that port 7509 was untouched.
+- [ ] `df -h` snapshots before and after, and confirmation that no node outside the testnet (e.g. 7509) was contacted.
 
 ## Pitfalls
 

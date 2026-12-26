@@ -26,6 +26,16 @@ This document is deliberately opinionated. Where a decision is a recommendation 
 > `docs/FINDINGS.md`, `src/vectors.rs` and `docs/SKILLS.md` are authoritative for the delivered set.
 > The implementation is a single crate (`src/` modules); §4.7 maps the blueprint to it.
 
+> **Implementation status (2026-12-26).** Sections 1–7 below are the original design record
+> written before the vector pipeline and the autonomous-agent plan; they describe several planned
+> features that were **not** built: an external-node registry, read-only external nodes, approval
+> gating by autonomy/`LOOPHOLE_ALLOW_LIVE_MUTATION`, a 7509 mutation guard and multi-crate
+> workspace layout. The implemented system is a single crate (see §4.7), operates **only** on its
+> own embedded testnets, and uses native MCP tool calling + policy hooks for autonomous runs (see
+> Appendix C, which supersedes those parts of the design). `autonomy` is recorded per run but does
+> not gate the deterministic vector pipeline; approvals exist for autonomous-run policy `ask`
+> decisions. No live node (port 7509) or external Freenet network is touched by code.
+
 ## 0. Executive summary
 
 `freenet-loophole` is a local-first offensive-security **workbench** for Freenet contracts. It:

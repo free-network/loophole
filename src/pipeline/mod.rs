@@ -1359,6 +1359,83 @@ mod tests {
     }
 
     #[test]
+    fn autonomous_run_creation_sets_kind_goal_and_budgets() {
+        let (state, dir) = temp_state("auto");
+        let tn = seed_testnet(&state, "tn_a", TestnetStatus::Running);
+        let base = CreateRunRequest {
+            goal: "Audit the deployed contracts".into(),
+            mode: Some("autonomous".into()),
+            goal_mode: Some("decompose".into()),
+            allow_nix: Some(true),
+            network_default: Some("lab+web".into()),
+            worker_count: Some(2),
+            max_tool_calls: Some(42),
+            max_wall_secs: Some(600),
+            max_rounds: Some(4),
+            max_agents: Some(5),
+            target_testnet_id: Some(tn.id.clone()),
+            ..Default::default()
+        };
+
+        // Without an LLM key autonomous runs fail closed.
+        let saved_key = state.db.get_setting("llm_api_key").unwrap();
+        let saved_url = state.db.get_setting("llm_base_url").unwrap();
+        state.db.set_setting("llm_api_key", "").unwrap();
+        state.db.set_setting("llm_base_url", "").unwrap();
+        let err = create_run(&state, base.clone()).unwrap_err().to_string();
+        assert!(err.contains("LLM API key"), "unexpected error: {err}");
+
+        // With a key the run is created with autonomous settings + operator root goal.
+        state.db.set_setting("llm_api_key", "test-key").unwrap();
+        state.db.set_setting("llm_base_url", "http://127.0.0.1:9/v1").unwrap();
+        let run = create_run(&state, base.clone()).unwrap();
+        assert_eq!(run.kind, RunKind::Autonomous);
+        assert_eq!(run.planner, "subnet");
+        assert_eq!(run.subnet_tenant.as_deref(), Some(run.id.as_str()));
+        assert_eq!(run.goal_mode.as_deref(), Some("decompose"));
+        assert!(run.allow_nix);
+        assert_eq!(run.network_default.as_deref(), Some("lab+web"));
+        assert_eq!(run.max_tool_calls, 42);
+        assert_eq!(run.max_wall_secs, 600);
+        assert_eq!(run.max_rounds, 4);
+        assert_eq!(run.max_agents, 5);
+        assert_eq!(run.worker_count, 2);
+        assert_eq!(run.target_testnet_id.as_deref(), Some("tn_a"));
+        assert_eq!(run.status, RunStatus::Queued);
+        // Legacy pipeline planner agent is not spawned for autonomous runs.
+        assert!(state.db.list_agents(&run.id).unwrap().is_empty());
+        // Operator root goal exists and is immutable-source operator.
+        let goals = state.db.list_goals(&run.id).unwrap();
+        assert_eq!(goals.len(), 1);
+        assert_eq!(goals[0].source, "operator");
+        assert_eq!(goals[0].status, GoalStatus::Open);
+        assert!(goals[0].parent_id.is_none());
+
+        // Validation of mode/goal/network knobs.
+        for (bad_mode, needle) in [("magic", "unknown run mode"), ("vector", "")] {
+            let mut req = base.clone();
+            req.mode = Some(bad_mode.into());
+            let res = create_run(&state, req);
+            if needle.is_empty() {
+                assert!(res.is_ok(), "vector mode should still work");
+            } else {
+                assert!(res.unwrap_err().to_string().contains(needle));
+            }
+        }
+        let mut req = base.clone();
+        req.goal_mode = Some("yolo".into());
+        assert!(create_run(&state, req).unwrap_err().to_string().contains("goal_mode"));
+        let mut req = base.clone();
+        req.network_default = Some("direct".into());
+        assert!(create_run(&state, req).unwrap_err().to_string().contains("network_default"));
+
+        // Restore settings and clean up.
+        if let Some(k) = saved_key { state.db.set_setting("llm_api_key", &k).unwrap(); } else { let _ = state.db.set_setting("llm_api_key", ""); }
+        if let Some(u) = saved_url { state.db.set_setting("llm_base_url", &u).unwrap(); } else { let _ = state.db.set_setting("llm_base_url", ""); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn create_run_validates_and_bootstraps_planner_goal_and_graph() {
         let (state, dir) = temp_state("create");
         let tn = seed_testnet(&state, "tn_a", TestnetStatus::Running);
