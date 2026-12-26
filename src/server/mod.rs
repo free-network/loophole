@@ -1536,3 +1536,223 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_state(tag: &str) -> (App, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-server-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.assets_dir = dir.join("assets");
+        cfg.skills_dir = dir.join("skills");
+        let state = AppState::new(cfg).unwrap();
+        (state, dir)
+    }
+
+    fn seed_run(state: &App, id: &str, kind: RunKind) -> Run {
+        let run = Run {
+            id: id.into(),
+            goal: "Audit the deployed contracts".into(),
+            status: RunStatus::Running,
+            kind,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_run(&run).unwrap();
+        run
+    }
+
+    #[tokio::test]
+    async fn workspace_listing_reads_and_rejects_escapes() {
+        let (state, dir) = temp_state("ws");
+        let run = seed_run(&state, "run_ws", RunKind::Autonomous);
+        let ws = crate::sandbox::workspace_dir(&state.config, &run.id);
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("note.txt"), "hello workspace").unwrap();
+        std::fs::write(ws.join("sub/data.json"), "{\"a\":1}").unwrap();
+        std::fs::write(dir.join("secret.txt"), "top secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("secret.txt"), ws.join("leak")).unwrap();
+
+        let list = run_workspace_list(State(state.clone()), Path(run.id.clone())).await.unwrap();
+        assert_eq!(list["total"], json!(4));
+        let paths: Vec<String> = list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(paths.contains(&"note.txt".to_string()), "{paths:?}");
+        assert!(paths.contains(&"sub/data.json".to_string()), "{paths:?}");
+
+        let read = run_workspace_read(State(state.clone()), Path((run.id.clone(), "sub/data.json".into())))
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "{\"a\":1}");
+        assert_eq!(read["encoding"], "utf-8");
+        assert_eq!(read["truncated"], false);
+
+        // Directory read is rejected; traversal, symlink escape and missing files error.
+        assert!(run_workspace_read(State(state.clone()), Path((run.id.clone(), "sub".into()))).await.is_err());
+        assert!(run_workspace_read(State(state.clone()), Path((run.id.clone(), "../secret.txt".into()))).await.is_err());
+        assert!(run_workspace_read(State(state.clone()), Path((run.id.clone(), "a/../../secret.txt".into()))).await.is_err());
+        #[cfg(unix)]
+        assert!(run_workspace_read(State(state.clone()), Path((run.id.clone(), "leak".into()))).await.is_err());
+        assert!(run_workspace_read(State(state.clone()), Path((run.id.clone(), "nope.txt".into()))).await.is_err());
+        assert!(run_workspace_list(State(state.clone()), Path("run_missing".into())).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn operator_goals_constraints_tool_calls_and_run_detail() {
+        let (state, dir) = temp_state("goals");
+        let run = seed_run(&state, "run_goals", RunKind::Autonomous);
+
+        let goal = add_run_goal(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"title": "Map deployed contracts", "acceptance": "Facts citing WASM hashes", "priority": 80})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(goal.source, "operator");
+        assert_eq!(goal.status, GoalStatus::Open);
+        let sub = add_run_goal(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"title": "Subgoal", "parent_id": goal.id})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sub.parent_id.as_deref(), Some(goal.id.as_str()));
+
+        // Operator may waive/abandon, but cannot self-certify a goal as proven.
+        let waived = patch_run_goal(
+            State(state.clone()),
+            Path((run.id.clone(), goal.id.clone())),
+            Json(json!({"status": "abandoned", "reason": "out of time"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(waived.status, GoalStatus::Abandoned);
+        assert_eq!(waived.close_reason.as_deref(), Some("out of time"));
+        assert!(waived.closed_at.is_some());
+        let err = patch_run_goal(
+            State(state.clone()),
+            Path((run.id.clone(), goal.id.clone())),
+            Json(json!({"status": "proven"})),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Cross-run parent and foreign goal are rejected.
+        let other = seed_run(&state, "run_other", RunKind::Autonomous);
+        let foreign = add_run_goal(
+            State(state.clone()),
+            Path(other.id.clone()),
+            Json(json!({"title": "Other goal"})),
+        )
+        .await
+        .unwrap();
+        assert!(add_run_goal(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"title": "Bad parent", "parent_id": foreign.id})),
+        )
+        .await
+        .is_err());
+        assert!(patch_run_goal(
+            State(state.clone()),
+            Path((run.id.clone(), foreign.id.clone())),
+            Json(json!({"title": "x"})),
+        )
+        .await
+        .is_err());
+
+        // Constraints: valid kinds accepted, invalid rejected.
+        let c = add_run_constraint(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"kind": "deny", "text": "Do not touch the live node"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.kind, "deny");
+        assert_eq!(c.source, "operator");
+        assert!(add_run_constraint(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"kind": "maybe", "text": "x"})),
+        )
+        .await
+        .is_err());
+        assert!(add_run_constraint(
+            State(state.clone()),
+            Path(run.id.clone()),
+            Json(json!({"kind": "deny", "text": "  "})),
+        )
+        .await
+        .is_err());
+
+        // Tool calls: recorded, listed, and fetchable by call id or row id.
+        let tc = ToolCall {
+            id: new_id("tcall"),
+            run_id: run.id.clone(),
+            subnet_agent_id: "agent_w".into(),
+            call_id: "call_abc123".into(),
+            tool: "tools.sandbox_exec".into(),
+            status: ToolCallStatus::Ok,
+            exit_code: Some(0),
+            duration_ms: 12,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_tool_call(&tc).unwrap();
+        let for_run = run_tool_calls(State(state.clone()), Path(run.id.clone())).await.unwrap();
+        assert_eq!(for_run.len(), 1);
+        assert_eq!(for_run[0].call_id, "call_abc123");
+        let by_call = run_tool_call(State(state.clone()), Path((run.id.clone(), "call_abc123".into()))).await.unwrap();
+        assert_eq!(by_call.id, tc.id);
+        let by_row = run_tool_call(State(state.clone()), Path((run.id.clone(), tc.id.clone()))).await.unwrap();
+        assert_eq!(by_row.call_id, "call_abc123");
+        assert!(run_tool_call(State(state.clone()), Path((run.id.clone(), "missing".into()))).await.is_err());
+        // Cross-run lookup denied.
+        assert!(run_tool_call(State(state.clone()), Path((other.id.clone(), "call_abc123".into()))).await.is_err());
+
+        // Run detail includes the autonomous projections.
+        let detail = get_run(State(state.clone()), Path(run.id.clone())).await.unwrap().0;
+        assert_eq!(detail.run.id, "run_goals");
+        assert_eq!(detail.goals.len(), 2);
+        assert_eq!(detail.constraints.len(), 1);
+        assert_eq!(detail.tool_calls.len(), 1);
+        assert!(detail.subnet_agents.is_empty());
+
+        let goals = run_goals(State(state.clone()), Path(run.id.clone())).await.unwrap();
+        assert_eq!(goals["goals"].as_array().unwrap().len(), 2);
+        assert_eq!(goals["constraints"].as_array().unwrap().len(), 1);
+        let constraints = run_constraints(State(state.clone()), Path(run.id.clone())).await.unwrap();
+        assert_eq!(constraints["constraints"].as_array().unwrap().len(), 1);
+
+        // Tool catalog route shape (registries may be filled by the MCP layer).
+        let tools = list_agent_tools(State(state.clone())).await.0;
+        assert!(tools["roles"]["control"].is_object());
+        assert!(tools["roles"]["tools"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
