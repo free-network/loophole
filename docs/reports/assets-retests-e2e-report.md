@@ -1561,6 +1561,10 @@ Verified on the NixOS workstation (Nix 2.36, flakes enabled; `flake.lock` pins n
   `skills/web-app-pentesting`; after this commit (web-app-pentesting added, freehole playbook
   excluded) a fresh `nix build .#default` rebuilds because the source hash changes and packages
   the 32 committed skills — no flake change is needed.
+- **Post-commit rebuild (verified):** `nix build .#default` after commit `48ff75d` → **EXIT 0**,
+  `result` → `/nix/store/njms66gl0xn6zmlmgh9iagv311d5qwwi-freenet-loophole-0.1.0`;
+  `share/loophole/skills` = **32** (includes `web-app-pentesting`, excludes the untracked
+  `freehole-target-playbook`); `result/bin/freenet-loophole --version` = `freenet-loophole 0.1.0`.
 
 ### 17.5 Deployment (live workbench restarted) and notes
 
