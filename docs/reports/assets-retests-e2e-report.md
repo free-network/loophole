@@ -661,3 +661,98 @@ run page.
   sidecar PID **1454263** (port 43799, cluster v2), running primary lab testnet
   **`tn_9f1946b7dc1b`**, `:7509` untouched; 20 runs / 33 findings / 13 assets / 31 vectors /
   31 skills preserved; no live run was steered or resumed.
+
+## 12. Follow-up (same day): export a finding as Markdown + multi-select ZIP of Markdown
+
+Findings could previously leave the workbench only as part of a generated report (or as raw
+evidence). They can now be exported individually as standalone Markdown, or multi-selected on
+the Findings page and downloaded as one ZIP of `.md` files.
+
+### 12.1 What changed
+
+- **Single finding — `GET /api/findings/:id/export`** returns `text/markdown; charset=utf-8`
+  with `Content-Disposition: attachment; filename="<code-or-id>.md"` and
+  `X-Content-Type-Options: nosniff`. The document is a standalone security write-up: heading
+  `# [Severity] CODE — Title`, provenance line, and the **same finding body used by full
+  reports** (field table, summary, root cause, exploit steps, observations, evidence manifest
+  with blake3 hashes, remediation, technical details), followed by `## Source run and target`
+  (run goal/status/planner/model/budgets, target testnet + nodes, target instance),
+  `## Methodology` and `## Limitations`. The finding body, scope table, methodology and
+  limitations were factored out of `render_markdown` so reports and exports cannot drift.
+  Evidence is still listed as metadata/hashes only, never raw bytes.
+- **Selected findings — `POST /api/findings/export`** accepts `{ "ids": ["<finding id>", ...] }`
+  (`finding_ids` is accepted as an alias), trims and dedupes ids, keeps request order, and caps
+  one request at **500** findings. It returns `application/zip` as
+  `loophole-findings-<n>-<UTC-stamp>.zip`. Empty, malformed or oversized selections are `400`;
+  any unknown id is `404` (`unknown finding(s): ...`). Nothing is persisted or mutated.
+- **ZIP writer (`src/zip.rs`, no new dependency):** a small, deterministic ZIP32 writer using
+  method 0 (`STORE`), CRC-32 via the existing `flate2` CRC, UTF-8 names, Unix `0644` attributes,
+  DOS timestamps and no extra fields/data descriptors; output is readable by `unzip`, Python
+  `zipfile`, Finder and Explorer. Entry names are sanitized to `[A-Za-z0-9._-]`, derived from
+  the finding `code` plus the id (or a short id suffix when ids do not embed the code), with
+  case-insensitive `-2`, `-3`, … suffixes for repeated stems. All entries in one ZIP share one
+  generated-at timestamp.
+- **Findings page (`#/findings`):** every card and table row has a selection checkbox, and each
+  card has an **MD** link / each table row has an export icon for a single finding. A bulk bar
+  above the list always shows **Select all visible**, the selected count (including how many
+  selected findings are hidden by the current filters), **Clear**, and **Export ZIP of MD**
+  (disabled until a finding is selected; shows a “Building ZIP…” busy state, then a toast with
+  the count, filename and size). Selection lives in page state and survives search/filter
+  changes, the card/table toggle and SSE/refresh reloads; ids that disappear are pruned. The
+  table adds checkbox and Export columns; card controls are siblings of the card link (never
+  nested interactive elements).
+- **Finding detail (`#/findings/:id`):** an **Export MD** button sits in the header next to
+  triage, and the Deliver panel also offers **Export MD** alongside Generate report/Reports.
+- **Files:** `src/zip.rs` (new), `src/lib.rs`, `src/report.rs`, `src/server/mod.rs`,
+  `web/app.js`, `web/style.css`, README, `docs/API.md` and `docs/UI.md` updated.
+
+### 12.2 Verification
+
+- **Automated:** full suite `cargo test --lib` → **225 passed, 11 ignored** (236 tests; 7 new):
+  `zip::tests::{stores_entries_with_crc_names_and_structure, empty_archive_and_large_entry_are_valid, crc32_matches_reference_vectors}`;
+  `report::tests::{single_finding_markdown_is_standalone_and_reuses_detail_blocks, export_stems_are_safe_and_unique_for_shared_codes, export_finding_markdown_and_zip_are_self_contained}`;
+  `server::tests::finding_markdown_and_zip_export_endpoints` (headers, body, dedupe/order,
+  `finding_ids` alias, 400/404 paths and the 500 cap). Existing report tests still pass after
+  the shared-block refactor. `node --check web/app.js` passes.
+- **Live API** (`http://127.0.0.1:8787`, final binary 21:13:45):
+  - `GET /api/findings/FDA-R-07/export` → `200`, 12,072 bytes, `text/markdown; charset=utf-8`,
+    `attachment; filename="FDA-R-07.md"`, `nosniff`; document starts
+    `# [Critical] FDA-R-07 — Private-room takeover…` and includes the finding body, source
+    run/testnet/instance, methodology and limitations.
+  - `POST /api/findings/export` with all **33** ids returned `200`, 398,388 bytes,
+    `loophole-findings-33-20261226-201427.zip`;
+    Python `zipfile.testzip()` reported no bad entries, all 33 names were unique and matched
+    `[A-Za-z0-9._-]+\.md`, every entry was a standalone document, and `unzip -t` reported no
+    errors. A 4-id request with a duplicate (`FDA-R-07`, `finding_984cf6f515ee`,
+    `FDA-R-03-f5cc0b`, duplicate `FDA-R-07`) produced a 3-entry ZIP with names
+    `FDA-R-07.md`, `FDA-R-03-984cf6f515ee.md`, `FDA-R-03-f5cc0b.md` (shared code disambiguated).
+  - Errors: `{}` → `400` (`expected a JSON body with an "ids" array…`), `{"ids":[]}` → `400`
+    (`select at least one finding to export`), `{"ids":["nope"]}` → `404`
+    (`unknown finding(s): nope`), `GET /api/findings/nope/export` → `404`.
+- **Live UI** (Playwright/Chromium on the real workbench; no console or page errors):
+  - 33 finding cards, 33 selection checkboxes and 33 **MD** links; checkbox/MD controls are
+    top-aligned (15 px/12 px from the card top) and outside the card anchor. Selecting
+    `FDA-R-07` + `finding_984cf6f515ee` showed “2 selected”, enabled **Export ZIP of MD**
+    (title “Download 2 findings as Markdown files in one ZIP”) and highlighted both cards;
+    unchecking one showed the singular title “Download 1 finding as a Markdown file in one ZIP”.
+    The downloaded ZIP (`loophole-findings-2-20261226-201419.zip`, 23,743 bytes) passed
+    `zipfile.testzip()`, contained exactly `[FDA-R-07.md, FDA-R-03-984cf6f515ee.md]` and no
+    cross-finding content; toast: “ZIP export ready · 2 findings · … · 23 KB”.
+  - **Clear** reset to “0 selected”, zero checked inputs and a disabled ZIP button. Switching
+    to table view kept the selection; the table has the pick + Severity/Finding/Code/Class/
+    Status/Conf./Evid./Updated/Export columns, 33 row export links and non-wrapping codes.
+    In an earlier run, **Select all visible** on the confirmed filter selected all 33 rows, then
+    filtering to Negative control showed “33 selected · 28 outside current filters”; selecting
+    one row showed “1 selected”.
+  - Single exports from a card **MD** link, a table row export icon, the detail header **Export
+    MD** and the Deliver-panel **Export MD** each downloaded `FDA-R-07.md` (12,072 bytes) and
+    left the page hash untouched; detail had two export links and the updated Deliver copy.
+  - Screenshots: dark theme `/tmp/final-findings-export-dark.png`,
+    `/tmp/final-findings-table-dark.png`, `/tmp/final-finding-detail-dark.png`; light theme
+    `/tmp/final-findings-cards.png`, `/tmp/final-findings-table.png`,
+    `/tmp/final-finding-detail.png`.
+- **Live state after the final rebuild/restart**: server PID **1475982** (binary built
+  **21:13:45**), sidecar PID **1476128** (port 43883, cluster v2), running primary lab testnet
+  **`tn_69295d06ab50`**, `:7509` untouched; 20 runs / 33 findings / 13 assets / 31 vectors /
+  31 skills preserved. Export endpoints are read-only; no live run was started, steered or
+  resumed and no workbench data was mutated.

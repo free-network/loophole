@@ -1,7 +1,8 @@
 # freenet-loophole HTTP API
 
 Base URL: `http://127.0.0.1:8787` (default; `LOOPHOLE_ADDR` overrides).
-All endpoints are JSON except SSE, evidence raw bytes and report downloads.
+All endpoints are JSON except SSE, evidence raw bytes, report downloads and finding Markdown/ZIP
+exports.
 No authentication by default (bind to localhost); see `LOOPHOLE_BIND` guidance in the README.
 
 The domain types are defined in `src/model.rs`. Successful responses return the object
@@ -271,6 +272,8 @@ automatically when no autonomous run is active. `POST /api/subnet/restart` (or `
 | POST | `/api/findings` | `Finding` (manual import; id optional) | `Finding` |
 | GET | `/api/findings/:id` | — | `{ finding: Finding, evidence: Evidence[], assets: [{link: FindingAsset, asset: Asset, version: AssetVersion?}], retests: Retest[] }` |
 | PATCH | `/api/findings/:id` | `{ status?, severity?, summary?, remediation? }` | `Finding` |
+| GET | `/api/findings/:id/export` | — | Markdown attachment (`<code-or-id>.md`): standalone finding document |
+| POST | `/api/findings/export` | `{ ids: string[] }` (`finding_ids` accepted; duplicates collapsed; max 500) | ZIP attachment (`loophole-findings-<n>-<UTC-stamp>.zip`) with one `.md` per selected finding |
 | GET | `/api/evidence` | — | `Evidence[]` |
 | GET | `/api/evidence/:id` | — | `Evidence` |
 | GET | `/api/evidence/:id/raw` | — | raw bytes with stored content-type |
@@ -278,6 +281,19 @@ automatically when no autonomous run is active. `POST /api/subnet/restart` (or `
 `Finding.asset_ids` lists linked contract assets (`FindingAsset` rows: `role` `affected` |
 `fixed` | `related`, optional `version_id`/`deployment_id`). Retests are also available from the
 `/api/findings/:id/retests` and `/api/retests` routes (see **Contract assets** and **Retests**).
+
+**Finding export.** `GET /api/findings/:id/export` renders one finding as a standalone Markdown
+document: the same field table, summary, root cause, exploit steps, observations, evidence
+manifest, remediation and technical details as the full report's finding section, followed by
+the source run/target scope, methodology and limitations. `POST /api/findings/export` accepts
+the selected ids in request order (duplicates collapsed, at most 500) and returns a `STORE`
+ZIP containing one Markdown file per finding; an empty/invalid/oversized selection is `400`,
+and any unknown id is `404` (`unknown finding(s): ...`). Both routes send
+`Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`; nothing is mutated.
+ZIP entry names are derived from each finding's `code` (with the id, or a short id suffix, when
+several findings share a code), sanitized to `[A-Za-z0-9._-]`, and repeated stems get `-2`,
+`-3`, … suffixes. Exports are deterministic renderings of persisted data: evidence is listed by
+label/kind/content type/size/blake3 hash, never as raw bytes.
 
 Evidence is content-addressed (`blake3` of bytes) under `<data>/evidence/<2>/<digest>`. Each
 attack records request payloads (contract key, params, state/delta hex, node), node responses,

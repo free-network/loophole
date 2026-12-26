@@ -126,6 +126,8 @@ pub fn router(state: App) -> Router {
         .route("/api/graph", get(get_graph))
         // --- findings / evidence
         .route("/api/findings", get(list_findings).post(create_finding))
+        .route("/api/findings/export", post(export_findings_zip))
+        .route("/api/findings/{id}/export", get(export_finding_md))
         .route("/api/findings/{id}", get(get_finding).patch(patch_finding))
         .route("/api/evidence", get(list_evidence))
         .route("/api/evidence/{id}", get(get_evidence))
@@ -1052,6 +1054,95 @@ async fn patch_finding(
         .await;
     }
     Ok(Json(finding))
+}
+
+/// Upper bound on findings accepted in one ZIP export request.
+const MAX_FINDING_EXPORT: usize = 500;
+
+/// Validate a `POST /api/findings/export` body: `{ "ids": ["<finding id>", ...] }`
+/// (`finding_ids` is accepted as an alias). Ids are trimmed, blanks and
+/// non-strings rejected, duplicates collapsed while preserving request order,
+/// and the count capped at [`MAX_FINDING_EXPORT`].
+fn parse_finding_export_ids(body: &Value) -> Result<Vec<String>, ApiError> {
+    let arr = body
+        .get("ids")
+        .or_else(|| body.get("finding_ids"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad("expected a JSON body with an \"ids\" array of finding ids"))?;
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, item) in arr.iter().enumerate() {
+        let id = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad(format!("ids[{i}] must be a non-empty finding id string")))?;
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        unique.push(id.to_string());
+        if unique.len() > MAX_FINDING_EXPORT {
+            return Err(ApiError::bad(format!(
+                "at most {MAX_FINDING_EXPORT} findings can be exported in one ZIP"
+            )));
+        }
+    }
+    if unique.is_empty() {
+        return Err(ApiError::bad("select at least one finding to export"));
+    }
+    Ok(unique)
+}
+
+fn attachment_response(content_type: &'static str, filename: &str, bytes: Vec<u8>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let safe_name = filename.replace('"', "").replace('\r', "").replace('\n', "");
+    let disposition = format!("attachment; filename=\"{safe_name}\"");
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    (headers, bytes).into_response()
+}
+
+/// `GET /api/findings/{id}/export` — one finding as a standalone Markdown file.
+async fn export_finding_md(
+    State(state): State<App>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    state
+        .db
+        .get_finding(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown finding {id}")))?;
+    let out = report::export_finding_markdown(&state, &id)?;
+    Ok(attachment_response(
+        "text/markdown; charset=utf-8",
+        &out.filename,
+        out.markdown.into_bytes(),
+    ))
+}
+
+/// `POST /api/findings/export` — a ZIP with one `.md` per selected finding.
+async fn export_findings_zip(
+    State(state): State<App>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let ids = parse_finding_export_ids(&body)?;
+    let mut missing: Vec<String> = Vec::new();
+    for id in &ids {
+        if state.db.get_finding(id)?.is_none() {
+            missing.push(id.clone());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(ApiError::not_found(format!(
+            "unknown finding(s): {}",
+            missing.join(", ")
+        )));
+    }
+    let out = report::export_findings_zip(&state, &ids)?;
+    Ok(attachment_response("application/zip", &out.filename, out.bytes))
 }
 
 async fn list_evidence(State(state): State<App>) -> Result<Json<Vec<Evidence>>, ApiError> {
@@ -2264,5 +2355,146 @@ mod tests {
         add_run_tokens(State(state.clone()), Path(id.into()), Json(json!({"tokens": 5_000_000})))
             .await
             .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn finding_markdown_and_zip_export_endpoints() {
+        let (state, dir) = temp_state("finding-export");
+        let now = now_iso();
+        let base = Finding {
+            id: "FDA-C-04-79befe".into(),
+            code: "FDA-C-04".into(),
+            title: "Board equal-bump metadata merge is order-dependent".into(),
+            severity: Severity::High,
+            class: VectorClass::OrderExecution,
+            confidence: Confidence::High,
+            status: FindingStatus::Confirmed,
+            target: "calliope_board".into(),
+            summary: "Two equal-bump entries for one thread resolve first-writer-wins.".into(),
+            root_cause: "update_state replaces metadata only when bump is strictly greater.".into(),
+            exploit_steps: vec!["Apply two equal-bump entries in opposite orders.".into()],
+            remediation: "Make equal-bump merges deterministic.".into(),
+            tags: vec!["calliope".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        };
+        state.db.save_finding(&base).unwrap();
+        let mut second = base.clone();
+        second.id = "finding_second".into();
+        second.code = "FDA-R-03".into();
+        second.title = "Second finding for ZIP export".into();
+        state.db.save_finding(&second).unwrap();
+
+        // ---- single finding: attachment headers + standalone Markdown
+        let resp = export_finding_md(State(state.clone()), Path("FDA-C-04-79befe".into()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "text/markdown; charset=utf-8"
+        );
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.contains("attachment") && disp.contains("FDA-C-04-79befe.md"), "{disp}");
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+            "nosniff"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let md = String::from_utf8(body.to_vec()).unwrap();
+        assert!(md.starts_with(
+            "# [High] FDA-C-04 — Board equal-bump metadata merge is order-dependent\n\n"
+        ));
+        assert!(md.contains("**Root cause**"));
+        assert!(md.contains("Apply two equal-bump entries in opposite orders."));
+        assert!(md.contains("_No source run is available for this finding"));
+        assert!(md.contains("## Methodology") && md.contains("## Limitations"));
+        assert!(!md.contains("Second finding for ZIP export"));
+
+        // Unknown finding -> 404.
+        let err = export_finding_md(State(state.clone()), Path("nope".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert!(err.message.contains("unknown finding nope"), "{}", err.message);
+
+        // ---- batch ZIP: dedupes ids, keeps order, one .md per finding
+        let resp = export_findings_zip(
+            State(state.clone()),
+            Json(json!({"ids": ["FDA-C-04-79befe", "finding_second", "FDA-C-04-79befe"]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/zip");
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.contains("loophole-findings-2-") && disp.ends_with(".zip\""), "{disp}");
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let entries = crate::zip::parse_store_zip(&body);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["FDA-C-04-79befe.md", "FDA-R-03-second.md"]);
+        let first_md = String::from_utf8(entries[0].data.clone()).unwrap();
+        let second_md = String::from_utf8(entries[1].data.clone()).unwrap();
+        assert!(first_md.contains("Board equal-bump metadata merge"));
+        assert!(!first_md.contains("Second finding for ZIP export"));
+        assert!(second_md.contains("Second finding for ZIP export"));
+        assert!(!second_md.contains("Board equal-bump metadata merge"));
+
+        // `finding_ids` is accepted as an alias for `ids`.
+        let resp = export_findings_zip(
+            State(state.clone()),
+            Json(json!({"finding_ids": ["finding_second"]})),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let entries = crate::zip::parse_store_zip(&body);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "FDA-R-03-second.md");
+
+        // Malformed / empty / oversized selections are 400.
+        for body in [
+            json!({}),
+            json!({"ids": []}),
+            json!({"ids": ["FDA-C-04-79befe", 7]}),
+            json!({"ids": "nope"}),
+            json!({"ids": ["  "]}),
+        ] {
+            let err = export_findings_zip(State(state.clone()), Json(body.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{body}: {}", err.message);
+        }
+        let too_many: Vec<String> = (0..MAX_FINDING_EXPORT + 1).map(|i| format!("id_{i}")).collect();
+        let err = export_findings_zip(State(state.clone()), Json(json!({"ids": too_many})))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("at most 500"), "{}", err.message);
+
+        // Unknown ids are reported together with a 404.
+        let err = export_findings_zip(
+            State(state.clone()),
+            Json(json!({"ids": ["nope", "finding_second", "also_missing"]})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert!(err.message.contains("nope") && err.message.contains("also_missing"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

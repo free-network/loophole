@@ -31,3 +31,4 @@ pub mod state;
 pub mod subnet;
 pub mod ui;
 pub mod vectors;
+pub mod zip;

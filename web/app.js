@@ -562,6 +562,31 @@ async function withBusy(btn, label, fn) {
   }
 }
 
+// ---- blob downloads (client-side generated ZIP/Markdown exports) ----------
+
+function filenameFromDisposition(value) {
+  if (!value) return '';
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(value);
+  if (utf8) {
+    try { return decodeURIComponent(utf8[1].trim().replace(/^"|"$/g, '')); } catch { /* fall through */ }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(value);
+  return plain ? plain[1].trim() : '';
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 // ---- drawer ---------------------------------------------------------------
 
 let activeDrawer = null;
@@ -7232,11 +7257,16 @@ function findingMatches(f, filters) {
   return needle.split(/\s+/).every((part) => hay.includes(part));
 }
 
-function findingCardHTML(f, q) {
+function findingCardHTML(f, q, selected = false) {
   const sev = SEVERITIES.includes(f.severity) ? f.severity : 'info';
-  return `<a class="finding-card sev-${sev}" href="#/findings/${enc(f.id)}">
+  const id = String(f.id || '');
+  const label = f.code || f.title || id;
+  return `<div class="finding-card sev-${sev}${selected ? ' is-selected' : ''}">
     <span class="fc-stripe" aria-hidden="true"></span>
-    <span class="fc-body">
+    <label class="fc-pick" title="Select for ZIP export">
+      <input class="findings-pick" type="checkbox" data-finding-select="${esc(id)}"${selected ? ' checked' : ''} aria-label="Select finding ${esc(label)} for ZIP export">
+    </label>
+    <a class="fc-body" href="#/findings/${enc(id)}">
       <span class="fc-top">${sevBadge(f.severity)} ${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''} ${classChip(f.class)} ${findingStatusPill(f.status)}</span>
       ${safeArray(f.asset_ids).length ? `<span class="fc-assets">${assetChipsForIds(f.asset_ids, { link: false })}</span>` : ''}
       <span class="fc-title">${highlight(f.title || f.id, q)}</span>
@@ -7249,12 +7279,16 @@ function findingCardHTML(f, q) {
         <span class="fc-meta" title="${esc(f.updated_at || f.created_at || '')}">${esc(timeAgo(f.updated_at || f.created_at))}</span>
         <span class="fc-arrow">${icon('chevron-right')}</span>
       </span>
-    </span>
-  </a>`;
+    </a>
+    <a class="fc-md" href="/api/findings/${enc(id)}/export" title="Export this finding as Markdown" aria-label="Export finding ${esc(label)} as Markdown">${icon('download')}<span>MD</span></a>
+  </div>`;
 }
 
-function findingRowHTML(f, q) {
-  return `<tr>
+function findingRowHTML(f, q, selected = false) {
+  const id = String(f.id || '');
+  const label = f.code || f.title || id;
+  return `<tr class="${selected ? 'is-selected' : ''}">
+    <td class="td-pick"><input class="findings-pick" type="checkbox" data-finding-select="${esc(id)}"${selected ? ' checked' : ''} aria-label="Select finding ${esc(label)} for ZIP export"></td>
     <td>${sevBadge(f.severity)}</td>
     <td><a class="t-title" href="#/findings/${enc(f.id)}">${highlight(f.title || f.id, q)}</a><div class="t-target">${esc(f.target || 'unknown target')}</div>${safeArray(f.asset_ids).length ? `<div class="t-assets">${assetChipsForIds(f.asset_ids)}</div>` : ''}</td>
     <td>${f.code ? `<span class="t-code">${esc(f.code)}</span>` : '<span class="dim">—</span>'}</td>
@@ -7263,6 +7297,7 @@ function findingRowHTML(f, q) {
     <td><span class="mono" style="font-size:10px;color:var(--muted)">${esc(f.confidence || '—')}</span></td>
     <td><span class="mono" style="font-size:10px">${safeArray(f.evidence_ids).length}</span></td>
     <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(f.updated_at || '')}">${esc(timeAgo(f.updated_at || f.created_at))}</span></td>
+    <td class="td-export"><a class="icon-btn" href="/api/findings/${enc(id)}/export" title="Export this finding as Markdown" aria-label="Export finding ${esc(label)} as Markdown">${icon('download')}</a></td>
   </tr>`;
 }
 
@@ -7294,7 +7329,15 @@ async function pageFindings(view, token) {
       <button type="button" data-findings-view="table" class="${state.findingsView === 'table' ? 'is-active' : ''}" title="Table view" aria-label="Table view">${icon('list')}</button>
     </div>
   </div>
-  <div class="chips-scroll reveal" id="findings-sev-chips" style="margin-bottom:14px" role="group" aria-label="Filter by severity"></div>
+  <div class="chips-scroll reveal" id="findings-sev-chips" style="margin-bottom:10px" role="group" aria-label="Filter by severity"></div>
+  <div class="findings-bulk reveal" id="findings-bulk">
+    <label class="findings-bulk-all"><input class="findings-pick" type="checkbox" id="findings-select-all" data-findings-select-all><span>Select all visible</span></label>
+    <span class="findings-bulk-count" id="findings-sel-count" aria-live="polite">0 selected</span>
+    <span class="findings-bulk-hint">Each selected finding becomes its own Markdown file in one ZIP.</span>
+    <span class="spacer"></span>
+    <button class="btn btn-sm btn-ghost" type="button" id="findings-clear-sel" disabled>${icon('x')} Clear</button>
+    <button class="btn btn-sm btn-primary" type="button" id="findings-zip-btn" disabled title="Select one or more findings to export as Markdown in a ZIP">${icon('download')} Export ZIP of MD</button>
+  </div>
   <div id="findings-body"><div class="sk-grid" style="grid-template-columns:repeat(auto-fill,minmax(400px,1fr))">${Array.from({ length: 4 }, () => '<div class="sk" style="height:132px;border-radius:13px"></div>').join('')}</div></div>`;
 
   const searchInput = q('#findings-search');
@@ -7303,6 +7346,12 @@ async function pageFindings(view, token) {
   const chipsEl = q('#findings-sev-chips');
   const bodyEl = q('#findings-body');
   const countEl = q('#findings-count');
+  const bulkEl = q('#findings-bulk');
+  const bulkCountEl = q('#findings-sel-count');
+  const bulkClearBtn = q('#findings-clear-sel');
+  const zipBtn = q('#findings-zip-btn');
+  const selected = new Set();
+  let exporting = false;
 
   function renderClassOptions() {
     const present = new Set(all.map((f) => f.class));
@@ -7320,25 +7369,60 @@ async function pageFindings(view, token) {
     chipsEl.innerHTML = chips.map((c) => `<button class="chip${filters.severity === c.key ? ' is-active' : ''}" type="button" data-findings-sev="${c.key}" aria-pressed="${filters.severity === c.key}">${c.color ? `<span class="sev-swatch" style="background:${c.color}"></span>` : ''}<span>${esc(c.label)}</span><span class="chip-count">${c.count}</span></button>`).join('');
   }
 
+  function filteredItems() {
+    return all
+      .filter((f) => findingMatches(f, filters))
+      .sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+  }
+
+  // Keep the bulk bar, the table header "select all" and every row/card
+  // checkbox in sync with `selected` (the source of truth across re-renders).
+  function syncBulk(items) {
+    const list = items || filteredItems();
+    const visibleIds = new Set(list.map((f) => f.id));
+    const shownSelected = [...selected].filter((id) => visibleIds.has(id)).length;
+    const hiddenSelected = selected.size - shownSelected;
+    const allChecked = list.length > 0 && shownSelected === list.length;
+    view.querySelectorAll('[data-findings-select-all]').forEach((cb) => {
+      cb.checked = allChecked;
+      cb.indeterminate = shownSelected > 0 && shownSelected < list.length;
+      cb.disabled = list.length === 0;
+      cb.setAttribute('aria-label', allChecked ? 'Clear selection of visible findings' : 'Select all visible findings');
+    });
+    if (bulkCountEl) bulkCountEl.textContent = selected.size
+      ? `${selected.size} selected${hiddenSelected ? ` · ${hiddenSelected} outside current filters` : ''}`
+      : '0 selected';
+    if (bulkClearBtn) bulkClearBtn.disabled = selected.size === 0 || exporting;
+    if (zipBtn) {
+      zipBtn.disabled = selected.size === 0 || exporting;
+      zipBtn.title = selected.size
+        ? `Download ${selected.size} finding${selected.size === 1 ? '' : 's'} as ${selected.size === 1 ? 'a Markdown file' : 'Markdown files'} in one ZIP`
+        : 'Select one or more findings to export as Markdown in a ZIP';
+    }
+    bodyEl.querySelectorAll('[data-finding-select]').forEach((cb) => {
+      const on = selected.has(cb.getAttribute('data-finding-select'));
+      cb.checked = on;
+      const host = cb.closest('.finding-card, tr');
+      if (host) host.classList.toggle('is-selected', on);
+    });
+  }
+
   function renderBody() {
-    const items = all.filter((f) => findingMatches(f, filters)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+    const items = filteredItems();
     countEl.textContent = `${items.length} of ${all.length} finding${all.length === 1 ? '' : 's'}`;
     if (!all.length) {
       bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector from the Attack Lab or launch an agent run. Proven exploits become findings with root cause, exploit steps and evidence here.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-findings-newrun' }] })}</div>`;
-      return;
-    }
-    if (!items.length) {
+    } else if (!items.length) {
       bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No findings match these filters', text: 'Try a broader search, another severity or clear the filters to see every finding.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-findings-clear' }], inline: true })}</div>`;
-      return;
-    }
-    if (state.findingsView === 'table') {
+    } else if (state.findingsView === 'table') {
       bodyEl.innerHTML = `<div class="panel panel--flush reveal"><div class="table-wrap"><table class="data finding-table">
-        <thead><tr><th>Severity</th><th>Finding</th><th>Code</th><th>Class</th><th>Status</th><th>Conf.</th><th>Evid.</th><th>Updated</th></tr></thead>
-        <tbody>${items.map((f) => findingRowHTML(f, filters.q)).join('')}</tbody>
+        <thead><tr><th class="th-pick"><input class="findings-pick" type="checkbox" data-findings-select-all aria-label="Select all visible findings"></th><th>Severity</th><th>Finding</th><th>Code</th><th>Class</th><th>Status</th><th>Conf.</th><th>Evid.</th><th>Updated</th><th class="th-export">Export</th></tr></thead>
+        <tbody>${items.map((f) => findingRowHTML(f, filters.q, selected.has(f.id))).join('')}</tbody>
       </table></div></div>`;
     } else {
-      bodyEl.innerHTML = `<div class="finding-cards reveal">${items.map((f) => findingCardHTML(f, filters.q)).join('')}</div>`;
+      bodyEl.innerHTML = `<div class="finding-cards reveal">${items.map((f) => findingCardHTML(f, filters.q, selected.has(f.id))).join('')}</div>`;
     }
+    syncBulk(items);
   }
 
   async function load() {
@@ -7346,6 +7430,8 @@ async function pageFindings(view, token) {
       const [findings] = await Promise.all([api.get('/api/findings'), loadAssetIndex().catch(() => ({}))]);
       if (!isCurrent(token)) return;
       all = safeArray(findings);
+      const liveIds = new Set(all.map((f) => f.id));
+      for (const id of [...selected]) if (!liveIds.has(id)) selected.delete(id);
       renderClassOptions();
       renderChips();
       renderBody();
@@ -7355,8 +7441,68 @@ async function pageFindings(view, token) {
       bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load findings', hint: 'The API server may still be starting.' })}</div>`;
       bindRetry(bodyEl, () => load());
       countEl.textContent = '—';
+      syncBulk([]);
     }
   }
+
+  // ---- multi-select + ZIP export -------------------------------------------
+  function onSelectionChange(e) {
+    const toggleAll = e.target.closest('[data-findings-select-all]');
+    if (toggleAll) {
+      const items = filteredItems();
+      if (toggleAll.checked) items.forEach((f) => selected.add(f.id));
+      else items.forEach((f) => selected.delete(f.id));
+      renderBody();
+      return;
+    }
+    const cb = e.target.closest('[data-finding-select]');
+    if (!cb) return;
+    const id = cb.getAttribute('data-finding-select') || '';
+    if (!id) return;
+    if (cb.checked) selected.add(id); else selected.delete(id);
+    const host = cb.closest('.finding-card, tr');
+    if (host) host.classList.toggle('is-selected', cb.checked);
+    syncBulk();
+  }
+
+  bulkEl.addEventListener('change', onSelectionChange);
+  bodyEl.addEventListener('change', onSelectionChange);
+  bulkClearBtn.addEventListener('click', () => { selected.clear(); renderBody(); });
+  zipBtn.addEventListener('click', async () => {
+    if (exporting || selected.size === 0) return;
+    exporting = true;
+    syncBulk();
+    try {
+      const result = await withBusy(zipBtn, 'Building ZIP…', async () => {
+        const ids = Array.from(selected);
+        let res;
+        try {
+          res = await fetch('/api/findings/export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/zip' },
+            body: JSON.stringify({ ids }),
+          });
+        } catch {
+          throw new ApiError('Could not reach the server for the ZIP export', 0, '/api/findings/export');
+        }
+        if (!res.ok) {
+          let msg = `${res.status} ${res.statusText || 'Export failed'}`;
+          try { const j = await res.json(); if (j && j.error) msg = j.error; } catch { /* ignore */ }
+          throw new ApiError(msg, res.status, '/api/findings/export');
+        }
+        const blob = await res.blob();
+        const filename = filenameFromDisposition(res.headers.get('Content-Disposition')) || `loophole-findings-${ids.length}.zip`;
+        downloadBlob(blob, filename);
+        return { count: ids.length, filename, size: blob.size };
+      });
+      if (result) toast({ type: 'success', title: 'ZIP export ready', message: `${result.count} finding${result.count === 1 ? '' : 's'} · ${result.filename} · ${fmtBytes(result.size)}`, timeout: 5500, iconName: 'download' });
+    } catch (err) {
+      toast({ type: 'error', title: 'Could not export selected findings', message: err.message || 'Unknown error' });
+    } finally {
+      exporting = false;
+      if (isCurrent(token)) syncBulk();
+    }
+  });
 
   // bindings
   searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderBody(); }, 120));
@@ -7494,6 +7640,7 @@ async function pageFindingDetail(view, token, findingId) {
               </div>
             </div>
             <div class="fd-actions">
+              <a class="btn btn-sm btn-secondary" id="fd-export-md" data-fd-export-md href="/api/findings/${enc(f.id)}/export" title="Download this finding as a Markdown file">${icon('download')} Export MD</a>
               <div class="triage"><label class="triage-label" for="fd-status-select">Triage</label><select class="select" id="fd-status-select" aria-label="Update finding status">${statusOptions}</select></div>
             </div>
           </div>
@@ -7571,8 +7718,8 @@ async function pageFindingDetail(view, token, findingId) {
             ${(f.tags && f.tags.length) ? `<section class="panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('hash')} Tags</div><div class="panel-title">Labels</div></div></div><div class="cluster">${f.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div></section>` : ''}
             <section class="panel">
               <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('send')} Deliver</div><div class="panel-title">Report &amp; share</div></div></div>
-              <p class="hint" style="margin-bottom:10px">Generate a report from this finding's run, or export the full report set from the Reports page.</p>
-              <div class="cluster"><button class="btn btn-sm btn-secondary" type="button" id="fd-report-btn">${icon('file')} Generate report</button><a class="btn btn-sm btn-ghost" href="#/reports">${icon('arrow-right')} Reports</a></div>
+              <p class="hint" style="margin-bottom:10px">Export this finding as a Markdown file, generate a report from its run, or export the full report set from the Reports page.</p>
+              <div class="cluster"><a class="btn btn-sm btn-secondary" data-fd-export-md href="/api/findings/${enc(f.id)}/export" title="Download this finding as a Markdown file">${icon('download')} Export MD</a><button class="btn btn-sm btn-secondary" type="button" id="fd-report-btn">${icon('file')} Generate report</button><a class="btn btn-sm btn-ghost" href="#/reports">${icon('arrow-right')} Reports</a></div>
             </section>
           </div>
         </div>

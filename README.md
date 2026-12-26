@@ -187,11 +187,16 @@ data/crate-cache/      crates.io sources fetched by fetch_crate_source (mounted 
   vector oracles can certify a finding.
 - **Evidence-bound findings.** Every finding carries the exact request/response, before/after
   states, hashes, node and testnet, plus root cause, steps and remediation. Negative controls
-  and disproven leads are recorded instead of hidden.
+  and disproven leads are recorded instead of hidden. Findings export as standalone Markdown
+  (the **Export MD** / **MD** action on a finding or its list row/card); multi-select on
+  `#/findings` and **Export ZIP of MD** downloads one `.md` per selected finding in a single
+  ZIP. A single export embeds the same finding-details block as reports plus its source
+  run/target, methodology and limitations.
 - **Web UI.** Dense, monospace-first console with flat enterprise styling, light and dark
   themes (top-bar toggle, persisted), live SSE, run timeline, transcripts, attack lab, findings
-  browser, evidence viewer, SVG graph, skills browser and report export. The overview replaces
-  the old hero with a status strip, KPIs, a static coverage radar and data tables.
+  browser (with multi-select Markdown/ZIP export), evidence viewer, SVG graph, skills browser
+  and report export. The overview replaces the old hero with a status strip, KPIs, a static
+  coverage radar and data tables.
 - **Skills.** 25 `SKILL.md` playbooks (ARTeX-compatible frontmatter) loaded by the agent
   pipeline and readable in the UI. They cover each attack, the testnet harness, state
   engineering, evidence quality, reporting, MCP/API usage and the pipeline itself.
@@ -425,8 +430,8 @@ runtime instead of the deterministic planner:
 ## Interfaces
 
 - **Web UI:** `http://127.0.0.1:8787/` — pages: Dashboard, Runs, Run detail, Testnet,
-  Contracts, Attack Lab, **Assets**, Findings (with assets + retests), Evidence, Graph, Skills,
-  Reports, Settings.
+  Contracts, Attack Lab, **Assets**, Findings (with assets + retests + Markdown/ZIP export),
+  Evidence, Graph, Skills, Reports, Settings.
 - **REST/SSE:** `docs/API.md`. `GET /api/events` streams all run/testnet/finding/evidence
   events; `GET /api/runs/:id/events?after=<id>` replays agent events.
 - **MCP:** `POST /mcp` (JSON-RPC 2.0; `initialize`, `tools/list`, `tools/call`) with

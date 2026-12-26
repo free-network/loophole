@@ -3269,8 +3269,35 @@ a.cov-card:hover { border-color: var(--line-3); background: var(--panel-3); tran
 .fc-foot { padding-top: 6px; font-size: 8.5px; gap: 7px; }
 .fc-foot .ic { width: 9px; height: 9px; }
 .finding-card:hover .fc-arrow { color: var(--muted); }
-.finding-table .t-code { font-family: var(--font-mono); font-size: 9px; }
+.finding-table .t-code { font-family: var(--font-mono); font-size: 9px; white-space: nowrap; }
 .finding-table .t-title { font-size: 11px; }
+
+/* ---------- findings multi-select + Markdown export ------------------------- */
+.findings-bulk { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin: 0 0 11px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 11px; background: color-mix(in srgb, var(--surface-base) 58%, transparent); }
+.findings-bulk-all { display: inline-flex; align-items: center; gap: 7px; font-family: var(--font-mono); font-size: 10px; color: var(--text-2); cursor: pointer; user-select: none; }
+.findings-bulk-count { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.02em; color: var(--cyan-2); white-space: nowrap; }
+.findings-bulk-hint { font-size: 10.5px; color: var(--dim); line-height: 1.4; }
+.findings-bulk .spacer { flex: 1 1 auto; }
+.findings-bulk .btn { height: 30px; }
+.findings-pick { appearance: none; -webkit-appearance: none; width: 16px; height: 16px; flex: none; margin: 0; border: 1px solid var(--line-3); border-radius: 5px; background: var(--surface-float); cursor: pointer; display: grid; place-items: center; transition: background 0.15s, border-color 0.15s; }
+.findings-pick:checked { background: var(--cyan); border-color: var(--cyan); }
+.findings-pick:checked::after { content: ""; width: 8px; height: 4.5px; border-left: 2px solid var(--accent-contrast); border-bottom: 2px solid var(--accent-contrast); transform: rotate(-45deg) translate(0.5px, -1px); }
+.findings-pick:indeterminate { background: var(--cyan); border-color: var(--cyan); }
+.findings-pick:indeterminate::after { content: ""; width: 8px; height: 2px; background: var(--accent-contrast); }
+.findings-pick:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.fc-pick { flex: none; display: flex; align-items: flex-start; padding: 14px 2px 0 10px; cursor: pointer; }
+.fc-body { color: var(--text); text-decoration: none; }
+.fc-body:hover { color: var(--text); }
+.finding-card.is-selected { border-color: var(--cyan-border); box-shadow: 0 0 0 1px color-mix(in srgb, var(--cyan) 24%, transparent); }
+.fc-md { flex: none; align-self: flex-start; display: inline-flex; align-items: center; gap: 3px; margin: 11px 10px 0 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--surface-base) 60%, transparent); color: var(--muted); font-family: var(--font-mono); font-size: 8.5px; letter-spacing: 0.04em; text-decoration: none; }
+.fc-md:hover { color: var(--cyan-2); border-color: var(--cyan-border); background: var(--cyan-bg); }
+.fc-md .ic { width: 10px; height: 10px; }
+.finding-table .th-pick, .finding-table .td-pick { width: 38px; padding-right: 2px; padding-left: 14px; text-align: center; }
+.finding-table .th-export, .finding-table .td-export { width: 46px; padding-left: 2px; padding-right: 10px; text-align: center; }
+.finding-table .td-export .icon-btn { width: 28px; height: 28px; border-radius: 7px; }
+.finding-table .td-export .icon-btn .ic { width: 13px; height: 13px; }
+.finding-table tr.is-selected { background: color-mix(in srgb, var(--cyan) 6%, transparent); }
+.finding-table tr.is-selected:hover { background: color-mix(in srgb, var(--cyan) 9%, transparent); }
 
 .ev-grid { gap: 8px; }
 .ev-tile { border: 1px solid var(--line); padding: 10px 11px; gap: 6px; transition: border-color 0.12s; }
@@ -3664,6 +3691,7 @@ a.cov-card:hover { border-color: var(--line-3); background: var(--panel-3); tran
 @media (max-width: 900px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .finding-cards { grid-template-columns: 1fr; }
+  .findings-bulk-hint { display: none; }
   .artifact-grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
   .global-search { width: 200px; }
   .settings-grid { grid-template-columns: 1fr; }
