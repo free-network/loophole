@@ -74,6 +74,13 @@ struct ReportData {
     intents: Vec<Intent>,
     agents: Vec<Agent>,
     facts: Vec<Fact>,
+    /// Autonomous-run domain (empty for vector runs).
+    goals: Vec<Goal>,
+    constraints: Vec<Constraint>,
+    tool_calls: Vec<ToolCall>,
+    approvals: Vec<Approval>,
+    subnet_agents: Vec<SubnetAgent>,
+    cluster: Option<SubnetCluster>,
     short_summary: String,
 }
 
@@ -364,6 +371,9 @@ fn render_markdown(d: &ReportData) -> String {
             ));
         }
         md.push('\n');
+        if d.findings.iter().any(|rf| rf.finding.status == FindingStatus::Open) {
+            md.push_str("_Open findings (including findings proposed by agents) are **candidates**, not confirmed vulnerabilities. Only oracle-confirmed findings count as proven; candidates require operator triage._\n\n");
+        }
     }
 
     // ---- 4. Per-finding detail ------------------------------------------
@@ -550,6 +560,138 @@ fn render_markdown(d: &ReportData) -> String {
         }
     }
 
+    // ---- 5.1 Autonomous plan: goals, constraints, agent tree, tools -----
+    let autonomous = d.run.as_ref().is_some_and(|r| r.kind == RunKind::Autonomous)
+        || !d.goals.is_empty()
+        || !d.subnet_agents.is_empty()
+        || !d.tool_calls.is_empty();
+    if autonomous {
+        md.push_str("## 5.1 Autonomous plan: goals and constraints\n\n");
+        if d.goals.is_empty() {
+            md.push_str("_No goals recorded._\n\n");
+        } else {
+            md.push_str("| # | Goal | Status | Source | Acceptance | Proof basis |\n| ---: | --- | --- | --- | --- | --- |\n");
+            for (i, g) in d.goals.iter().enumerate() {
+                let mut basis: Vec<String> = Vec::new();
+                if let Some(f) = &g.finding_id {
+                    basis.push(format!("finding {}", md_code(f)));
+                }
+                if !g.evidence_ids.is_empty() {
+                    basis.push(format!("evidence {}", g.evidence_ids.iter().map(|e| md_code(e)).collect::<Vec<_>>().join(", ")));
+                }
+                if let Some(r) = &g.close_reason {
+                    basis.push(md_cell(r));
+                }
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} |\n",
+                    i + 1,
+                    md_cell(&g.title),
+                    g.status,
+                    md_cell(&g.source),
+                    md_cell(&truncate_chars(&g.acceptance, 180)),
+                    if basis.is_empty() { "—".to_string() } else { basis.join("; ") }
+                ));
+            }
+            md.push('\n');
+        }
+        if d.constraints.is_empty() {
+            md.push_str("_No explicit constraints recorded._\n\n");
+        } else {
+            md.push_str("**Constraints**\n\n| Kind | Constraint | Source |\n| --- | --- | --- |\n");
+            for c in &d.constraints {
+                md.push_str(&format!("| {} | {} | {} |\n", md_cell(&c.kind), md_cell(&c.text), md_cell(&c.source)));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("## 5.2 Agent tree\n\n");
+        if d.subnet_agents.is_empty() {
+            md.push_str("_No subnet agents recorded._\n\n");
+        } else {
+            md.push_str("| Agent | Role | Type | Parent | Status | Tokens | Last report |\n| --- | --- | --- | --- | --- | ---: | --- |\n");
+            for a in &d.subnet_agents {
+                let tokens = a
+                    .usage_json
+                    .get("tokens")
+                    .or_else(|| a.usage_json.get("total_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} |\n",
+                    md_code(&a.agent_id),
+                    md_cell(&a.role),
+                    md_cell(&a.type_name),
+                    a.parent_agent_id.as_deref().map(md_code).unwrap_or_else(|| "—".into()),
+                    md_cell(if a.status.is_empty() { "?" } else { &a.status }),
+                    tokens,
+                    md_cell(&truncate_chars(a.report.as_deref().unwrap_or("—"), 160))
+                ));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("## 5.3 Tool-call appendix\n\n");
+        if d.tool_calls.is_empty() {
+            md.push_str("_No tool calls recorded._\n\n");
+        } else {
+            md.push_str("| Time | Agent | Tool | Status | Exit | Duration (ms) | Network | Evidence |\n| --- | --- | --- | --- | ---: | ---: | --- | --- |\n");
+            for t in &d.tool_calls {
+                let mut ev: Vec<String> = Vec::new();
+                if let Some(e) = &t.stdout_evidence_id {
+                    ev.push(md_code(e));
+                }
+                if let Some(e) = &t.stderr_evidence_id {
+                    ev.push(md_code(e));
+                }
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    md_cell(&t.created_at),
+                    md_cell(&t.subnet_agent_id),
+                    md_cell(&t.tool),
+                    t.status,
+                    t.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "—".into()),
+                    t.duration_ms,
+                    md_cell(if t.network.is_empty() { "—" } else { &t.network }),
+                    if ev.is_empty() { "—".to_string() } else { ev.join(", ") }
+                ));
+            }
+            md.push('\n');
+            let denied: Vec<&ToolCall> = d.tool_calls.iter().filter(|t| t.status == ToolCallStatus::Denied).collect();
+            if !denied.is_empty() {
+                md.push_str(&format!("**Denied tool calls:** {}\n\n", denied.len()));
+            }
+        }
+
+        md.push_str("## 5.4 Approvals and policy\n\n");
+        if d.approvals.is_empty() {
+            md.push_str("_No approvals were requested._\n\n");
+        } else {
+            md.push_str("| Tool | Agent | Reason | Status | Decided by | Note |\n| --- | --- | --- | --- | --- | --- |\n");
+            for a in &d.approvals {
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} |\n",
+                    md_cell(a.tool.as_deref().unwrap_or("—")),
+                    md_cell(a.subnet_agent_id.as_deref().unwrap_or("—")),
+                    md_cell(&truncate_chars(a.reason.as_deref().unwrap_or("—"), 140)),
+                    a.status,
+                    md_cell(a.decided_by.as_deref().unwrap_or("—")),
+                    md_cell(a.decision_note.as_deref().unwrap_or("—"))
+                ));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("## 5.5 Reproducibility\n\n");
+        if let Some(r) = &d.run {
+            md.push_str(&format!("- Run kind: `{}`; goal mode: `{}`; planner model: `{}`\n", r.kind, r.goal_mode.as_deref().unwrap_or("—"), r.model.as_deref().unwrap_or("—")));
+            md.push_str(&format!("- Network profile: `{}`; nix allowed: `{}`; tool calls: {}; token budget: {}\n", r.network_default.as_deref().unwrap_or("lab+web"), r.allow_nix, d.tool_calls.len(), r.token_budget));
+        }
+        if let Some(c) = &d.cluster {
+            md.push_str(&format!("- Subnet cluster: version `{}`; hash `{}`; model `{}`; prompts hash `{}`; HCL `{}`\n", c.version.map(|v| v.to_string()).unwrap_or_else(|| "?".into()), md_code(&c.hash), md_cell(&c.model), md_code(&c.prompts_hash), md_code(&c.hcl_path)));
+        }
+        md.push_str(&format!("- Subnet agents: {}; goals: {}; constraints: {}\n\n", d.subnet_agents.len(), d.goals.len(), d.constraints.len()));
+    }
+
     // ---- 6. Vector coverage ---------------------------------------------
     md.push_str("## 6. Vector coverage\n\n");
     if d.vectors.is_empty() {
@@ -703,6 +845,14 @@ fn render_json(d: &ReportData) -> Result<String> {
         "intents": d.intents,
         "agents": d.agents,
         "facts": d.facts,
+        "autonomous": {
+            "goals": d.goals,
+            "constraints": d.constraints,
+            "tool_calls": d.tool_calls,
+            "approvals": d.approvals,
+            "subnet_agents": d.subnet_agents,
+            "cluster": d.cluster,
+        },
         "methodology": METHODOLOGY_MD,
         "limitations": LIMITATIONS,
     });
@@ -886,6 +1036,17 @@ fn gather(
         ),
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
+    let (goals, constraints, tool_calls, approvals, subnet_agents, cluster) = match &run {
+        Some(r) => (
+            state.db.list_goals(&r.id)?,
+            state.db.list_constraints(&r.id)?,
+            state.db.list_tool_calls(&r.id)?,
+            state.db.list_approvals(&r.id)?,
+            state.db.list_subnet_agents(&r.id)?,
+            state.db.get_subnet_cluster()?,
+        ),
+        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), None),
+    };
 
     let counts = severity_counts(&report_findings.iter().map(|rf| rf.finding.clone()).collect::<Vec<_>>());
     let proven_vectors = coverage.iter().filter(|v| v.proven).count();
@@ -920,6 +1081,12 @@ fn gather(
         intents,
         agents,
         facts,
+        goals,
+        constraints,
+        tool_calls,
+        approvals,
+        subnet_agents,
+        cluster,
         short_summary,
     })
 }
@@ -1208,6 +1375,12 @@ mod tests {
             intents: vec![intent],
             agents: vec![agent],
             facts: vec![fact],
+            goals: vec![],
+            constraints: vec![],
+            tool_calls: vec![],
+            approvals: vec![],
+            subnet_agents: vec![],
+            cluster: None,
             short_summary: "1 finding(s) (0 critical, 1 high); 1 vector(s) proven; 1 intent(s) recorded".into(),
         }
     }

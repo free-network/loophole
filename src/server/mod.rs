@@ -7,10 +7,11 @@ use crate::model::*;
 use crate::state::AppState;
 use crate::{attacks, freenet, pipeline, report, skills, ui};
 use axum::extract::{Path, Query, State};
+use base64::Engine as _;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::Stream;
 use serde_json::{json, Value};
@@ -105,8 +106,20 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/cancel", post(cancel_run))
         .route("/api/runs/{id}/fork", post(fork_run))
+        .route("/api/runs/{id}/steer", post(steer_run))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/transcript", get(run_transcript))
+        .route("/api/runs/{id}/goals", get(run_goals).post(add_run_goal))
+        .route("/api/runs/{id}/goals/{goal_id}", patch(patch_run_goal))
+        .route("/api/runs/{id}/constraints", get(run_constraints).post(add_run_constraint))
+        .route("/api/runs/{id}/tool-calls", get(run_tool_calls))
+        .route("/api/runs/{id}/tool-calls/{call_id}", get(run_tool_call))
+        .route("/api/runs/{id}/workspace", get(run_workspace_list))
+        .route("/api/runs/{id}/workspace/{*path}", get(run_workspace_read))
+        .route("/api/runs/{id}/agents/{agent_id}/transcript", get(run_agent_transcript))
+        .route("/api/sandbox/check", post(sandbox_check))
+        .route("/api/subnet/status", get(subnet_status))
+        .route("/api/tools", get(list_agent_tools))
         // --- graph
         .route("/api/graph", get(get_graph))
         // --- findings / evidence
@@ -660,26 +673,25 @@ async fn create_run(State(state): State<App>, Json(req): Json<CreateRunRequest>)
 }
 
 async fn get_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunDetail>, ApiError> {
-    let run = state
-        .db
-        .get_run(&id)?
-        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
-    let detail = RunDetail {
-        intents: state.db.list_intents(&id)?,
-        agents: state.db.list_agents(&id)?,
-        facts: state.db.list_facts(&id)?,
-        findings: state.db.list_findings_for_run(&id)?,
-        events: state.db.list_events(&id, 0, 2000)?,
-        run,
-        ..Default::default()
-    };
-    Ok(Json(detail))
+    pipeline::run_detail(&state, &id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))
 }
 
-async fn pause_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunActionResponse>, ApiError> {
+async fn pause_run(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<RunActionResponse>, ApiError> {
     let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
     if run.status.is_terminal() {
         return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
+    }
+    if run.kind == RunKind::Autonomous {
+        let mode = q.get("mode").map(String::as_str).unwrap_or("safe");
+        let msg = crate::subnet::pause(&state, &id, mode).await?;
+        let status = state.db.get_run(&id)?.map(|r| r.status).unwrap_or(run.status);
+        return Ok(Json(RunActionResponse { run_id: id, status, message: msg }));
     }
     state.pause_run(&id);
     let updated = state.update_run(&id, |r| {
@@ -696,6 +708,11 @@ async fn resume_run(State(state): State<App>, Path(id): Path<String>) -> Result<
     if run.status.is_terminal() {
         return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
     }
+    if run.kind == RunKind::Autonomous {
+        let msg = crate::subnet::resume(&state, &id).await?;
+        let status = state.db.get_run(&id)?.map(|r| r.status).unwrap_or(run.status);
+        return Ok(Json(RunActionResponse { run_id: id, status, message: msg }));
+    }
     state.resume_run(&id);
     let updated = state.update_run(&id, |r| {
         if r.status == RunStatus::Paused {
@@ -710,6 +727,11 @@ async fn cancel_run(State(state): State<App>, Path(id): Path<String>) -> Result<
     let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
     if run.status.is_terminal() {
         return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
+    }
+    if run.kind == RunKind::Autonomous {
+        let msg = crate::subnet::cancel(&state, &id).await?;
+        let status = state.db.get_run(&id)?.map(|r| r.status).unwrap_or(run.status);
+        return Ok(Json(RunActionResponse { run_id: id, status, message: msg }));
     }
     state.cancel_run(&id);
     let updated = state.update_run(&id, |r| {
@@ -1152,6 +1174,329 @@ async fn mcp_call(state: &App, name: &str, args: Value) -> Result<Value, String>
 // ---------------------------------------------------------------------------
 // Serve
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Autonomous run helpers: steer, goals, constraints, tool calls, workspace
+// ---------------------------------------------------------------------------
+
+async fn steer_run(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<RunActionResponse>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.kind != RunKind::Autonomous {
+        return Err(ApiError::bad("steer is only supported for autonomous runs"));
+    }
+    let message = body
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| ApiError::bad("message must not be empty"))?;
+    let agent_id = body.get("agent_id").and_then(|a| a.as_str());
+    let msg = crate::subnet::steer(&state, &id, message, agent_id).await?;
+    Ok(Json(RunActionResponse { run_id: id, status: run.status, message: msg }))
+}
+
+async fn run_goals(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    Ok(Json(json!({
+        "run_id": run.id,
+        "goals": state.db.list_goals(&id)?,
+        "constraints": state.db.list_constraints(&id)?,
+    })))
+}
+
+async fn add_run_goal(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Goal>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad("title is required"))?;
+    let now = now_iso();
+    let goal = Goal {
+        id: new_id("goal"),
+        run_id: run.id.clone(),
+        parent_id: body.get("parent_id").and_then(|v| v.as_str()).map(ToString::to_string),
+        title: title.to_string(),
+        description: body.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        acceptance: body.get("acceptance").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        status: GoalStatus::Open,
+        priority: body.get("priority").and_then(|v| v.as_i64()).unwrap_or(50) as i32,
+        source: "operator".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        ..Default::default()
+    };
+    if let Some(pid) = &goal.parent_id {
+        let parent = state
+            .db
+            .get_goal(pid)?
+            .ok_or_else(|| ApiError::bad(format!("unknown parent goal {pid}")))?;
+        if parent.run_id != run.id {
+            return Err(ApiError::bad("parent goal belongs to another run"));
+        }
+    }
+    state.db.save_goal(&goal)?;
+    state.emit("goal", Some(&run.id), None, serde_json::to_value(&goal).unwrap_or(Value::Null));
+    Ok(Json(goal))
+}
+
+async fn patch_run_goal(
+    State(state): State<App>,
+    Path((id, goal_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Json<Goal>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let mut goal = state
+        .db
+        .get_goal(&goal_id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown goal {goal_id}")))?;
+    if goal.run_id != run.id {
+        return Err(ApiError::bad("goal belongs to another run"));
+    }
+    if let Some(v) = body.get("title").and_then(|v| v.as_str()) {
+        if !v.trim().is_empty() {
+            goal.title = v.trim().to_string();
+        }
+    }
+    if let Some(v) = body.get("description").and_then(|v| v.as_str()) {
+        goal.description = v.to_string();
+    }
+    if let Some(v) = body.get("acceptance").and_then(|v| v.as_str()) {
+        goal.acceptance = v.to_string();
+    }
+    if let Some(v) = body.get("priority").and_then(|v| v.as_i64()) {
+        goal.priority = v as i32;
+    }
+    if let Some(st) = body.get("status").and_then(|v| v.as_str()) {
+        match st {
+            "open" => {
+                goal.status = GoalStatus::Open;
+                goal.closed_at = None;
+            }
+            "in_progress" => {
+                goal.status = GoalStatus::InProgress;
+                goal.closed_at = None;
+            }
+            "abandoned" | "exhausted" => {
+                goal.status = st.parse::<GoalStatus>().map_err(ApiError::bad)?;
+                goal.closed_at = Some(now_iso());
+                goal.close_reason = body.get("reason").and_then(|v| v.as_str()).map(ToString::to_string);
+            }
+            other => return Err(ApiError::bad(format!("operator may set open|in_progress|abandoned|exhausted, not '{other}'"))),
+        }
+    }
+    goal.updated_at = now_iso();
+    state.db.save_goal(&goal)?;
+    state.emit("goal", Some(&run.id), None, serde_json::to_value(&goal).unwrap_or(Value::Null));
+    Ok(Json(goal))
+}
+
+async fn run_constraints(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    Ok(Json(json!({
+        "run_id": run.id,
+        "constraints": state.db.list_constraints(&id)?,
+    })))
+}
+
+async fn add_run_constraint(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Constraint>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("deny").trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "allow" | "deny") {
+        return Err(ApiError::bad("kind must be allow or deny"));
+    }
+    let text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad("text is required"))?;
+    let c = Constraint {
+        id: new_id("con"),
+        run_id: run.id.clone(),
+        kind,
+        text: text.to_string(),
+        source: "operator".into(),
+        created_at: now_iso(),
+    };
+    state.db.save_constraint(&c)?;
+    state.emit("constraint", Some(&run.id), None, serde_json::to_value(&c).unwrap_or(Value::Null));
+    Ok(Json(c))
+}
+
+async fn run_tool_calls(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Vec<ToolCall>>, ApiError> {
+    state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    Ok(Json(state.db.list_tool_calls(&id)?))
+}
+
+async fn run_tool_call(
+    State(state): State<App>,
+    Path((id, call_id)): Path<(String, String)>,
+) -> Result<Json<ToolCall>, ApiError> {
+    state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if let Some(t) = state.db.find_tool_call(&id, &call_id)? {
+        return Ok(Json(t));
+    }
+    if let Some(t) = state.db.get_tool_call(&call_id)? {
+        if t.run_id == id {
+            return Ok(Json(t));
+        }
+    }
+    Err(ApiError::not_found(format!("unknown tool call {call_id}")))
+}
+
+async fn run_agent_transcript(
+    State(state): State<App>,
+    Path((id, agent_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let row = state
+        .db
+        .get_subnet_agent(&agent_id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown subnet agent {agent_id}")))?;
+    if row.run_id != id {
+        return Err(ApiError::not_found(format!("agent {agent_id} does not belong to run {id}")));
+    }
+    let transcript = crate::subnet::agent_transcript(&state, &agent_id)
+        .await
+        .map_err(|e| ApiError { status: StatusCode::BAD_GATEWAY, message: format!("{e:#}") })?;
+    Ok(Json(transcript))
+}
+
+async fn sandbox_check(State(state): State<App>) -> Json<Value> {
+    Json(crate::sandbox::sandbox_doctor(&state).await)
+}
+
+async fn subnet_status(State(state): State<App>) -> Json<Value> {
+    Json(crate::subnet::subnet_status(&state).await)
+}
+
+async fn list_agent_tools(State(_state): State<App>) -> Json<Value> {
+    let roles: Vec<&str> = vec!["control", "tools"];
+    let mut out = serde_json::Map::new();
+    for role in roles {
+        out.insert(
+            role.to_string(),
+            json!({
+                "role": role,
+                "tools": crate::agent_mcp::tools::tool_defs(role),
+            }),
+        );
+    }
+    Json(json!({
+        "transport": "stdio MCP bridge (freenet-loophole agent-mcp --role control|tools)",
+        "roles": out,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Run workspace (read-only view of data/runs/<run_id>/workspace)
+// ---------------------------------------------------------------------------
+
+fn workspace_root(state: &AppState, run_id: &str) -> Result<std::path::PathBuf, ApiError> {
+    let ws = crate::sandbox::workspace_dir(&state.config, run_id);
+    std::fs::create_dir_all(&ws).map_err(|e| ApiError::bad(format!("create workspace: {e}")))?;
+    Ok(ws)
+}
+
+fn safe_workspace_path(ws: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, ApiError> {
+    let rel = rel.trim_start_matches('/');
+    let rel = rel.strip_prefix("workspace/").unwrap_or(rel);
+    if rel.contains("..") || rel.starts_with('/') {
+        return Err(ApiError::bad("path must be relative to /workspace"));
+    }
+    let mut cur = ws.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        if part == "." {
+            continue;
+        }
+        cur.push(part);
+        let canon = std::fs::canonicalize(&cur).map_err(|e| ApiError::not_found(format!("{rel}: {e}")))?;
+        let ws_canon = std::fs::canonicalize(ws).map_err(|e| ApiError::bad(format!("workspace: {e}")))?;
+        if !canon.starts_with(&ws_canon) {
+            return Err(ApiError::bad("path escapes /workspace"));
+        }
+        cur = canon;
+    }
+    Ok(cur)
+}
+
+async fn run_workspace_list(
+    State(state): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let ws = workspace_root(&state, &id)?;
+    let mut entries: Vec<Value> = Vec::new();
+    fn walk(root: &std::path::Path, dir: &std::path::Path, entries: &mut Vec<Value>, depth: usize) {
+        if depth > 6 || entries.len() > 1000 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+            if meta.is_dir() {
+                entries.push(json!({"path": rel, "dir": true}));
+                walk(root, &p, entries, depth + 1);
+            } else {
+                entries.push(json!({"path": rel, "dir": false, "size": meta.len()}));
+            }
+        }
+    }
+    walk(&ws, &ws, &mut entries, 0);
+    entries.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+    Ok(Json(json!({
+        "run_id": id,
+        "workspace": "/workspace",
+        "entries": entries,
+        "total": entries.len(),
+    })))
+}
+
+async fn run_workspace_read(
+    State(state): State<App>,
+    Path((id, path)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let ws = workspace_root(&state, &id)?;
+    let target = safe_workspace_path(&ws, &path)?;
+    let meta = std::fs::metadata(&target).map_err(|e| ApiError::not_found(format!("{path}: {e}")))?;
+    if meta.is_dir() {
+        return Err(ApiError::bad("path is a directory; use the workspace listing"));
+    }
+    const CAP: usize = 512 * 1024;
+    let bytes = std::fs::read(&target).map_err(|e| ApiError::bad(format!("read {path}: {e}")))?;
+    let size = bytes.len();
+    let truncated = size > CAP;
+    let slice = &bytes[..size.min(CAP)];
+    let rel = target.strip_prefix(&ws).unwrap_or(&target).display().to_string();
+    match std::str::from_utf8(slice) {
+        Ok(text) => Ok(Json(json!({
+            "run_id": id, "path": rel, "size": size, "truncated": truncated,
+            "encoding": "utf-8", "content": text,
+        }))),
+        Err(_) => Ok(Json(json!({
+            "run_id": id, "path": rel, "size": size, "truncated": truncated,
+            "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(slice),
+        }))),
+    }
+}
 
 pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
     // Start the managed subagent-net sidecar (hub+node) if the binary is present.

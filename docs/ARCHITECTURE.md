@@ -1326,3 +1326,48 @@ Estimates are agent-hours; parallelize across disjoint modules (model/db | freen
   "verification": "oracle_passed", "title": "…", "evidence_ids": ["ev_…_28_0", "ev_…_28_1", "ev_…_28_2", "ev_…_28_3"],
   "repro": { "vector": "CB-PIN-REPLAY-OLDER", "seed": 42, "sandbox": true, "steps": ["…"] } }
 ```
+
+
+---
+
+## Appendix C — Autonomous agent runs (implemented, subagent-net runtime)
+
+The original architecture above describes the deterministic/LLM **vector** pipeline. Autonomous
+runs (`POST /api/runs` with `mode="autonomous"`) use the vendored **subagent-net** runtime and the
+workbench as the trusted tool/domain boundary; both modes coexist and share the DB/SSE/UI/report
+surfaces. Full design: `docs/plans/autonomous-agent-runs.md`.
+
+- **Process model:** workbench (`freenet-loophole serve`, loopback) + managed `subnet dev`
+  sidecar (`data/subnet/hub.db`, generated `data/subnet/cluster.hcl`, admin token, loopback).
+  The sidecar runs node agents on the local node; the workbench supervisor (`src/subnet/`) spawns
+  top-level agents with `tenant = run_id`, polls/mirrors hub state, enforces run budgets, handles
+  re-prompts, approvals and controls, and mirrors events into `agent_events`/SSE.
+- **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`, budget-capped),
+  `loophole-worker` (spawns none). Agent types are `isolated = true`; the planner spawns workers
+  via subagent-net builtins; workbench MCP `_meta` (`subnet/agent|parent|tenant`) resolves the
+  run/intent and validates role/binding.
+- **Tool boundary:** `freenet-loophole agent-mcp --role control|tools` is a stdio MCP bridge
+  spawned by the node (`src/agent_mcp/bridge.rs`), forwarding `tools/list`/`tools/call` to the
+  workbench `/api/agent/tools` + `/api/agent/tool` endpoints (bearer `LOOPHOLE_AGENT_MCP_TOKEN`).
+  Tools are role-scoped; handlers run in the workbench with `AppState` and record `tool_calls` +
+  evidence + SSE. `tools.get_freenet_source_path` (both roles) reports the read-only Freenet
+  source reference.
+- **Sandbox.** `src/sandbox/` runs every sandbox/vector tool call in a fresh bwrap namespace:
+  read-only Nix FHS rootfs (`nix/toolbox`, pinned `freenet`/`fdev`/nix/tool tools), rw per-run
+  `/workspace`, ro `/skills` + `/freenet-src`, tmpfs `/tmp`, fresh `/proc`, minimal `/dev`, env
+  scrub, timeout/output caps/process-group kill. Network: always `--unshare-net`; testnet via a
+  per-run Unix-socket relay (same ports on sandbox loopback via `sandbox-entry`), web via an
+  allowlisted CONNECT/HTTP proxy over a Unix socket (github.com/nix/PyPI/npm/crates listed by
+  default, free; private/loopback/metadata IPs never allowed; DNS resolved once and pinned), nix
+  via the host daemon + pinned nixpkgs registry. Host loopback (`:8787`, `:7509`) is unreachable.
+- **Policy hook.** `hook "loophole-policy"` POSTs `pre_tool` calls to
+  `/api/agent-hooks/pre-tool` (bearer `LOOPHOLE_AGENT_HOOK_TOKEN`); the workbench returns
+  `allow|deny|ask` (role checks, network/nix policy, vector scope). `ask` becomes a hub
+  `ApprovalRequested` mirrored to `approvals` and decided via `/api/runs/:id/approvals/:id`.
+- **Proofs/findings:** `propose_finding` creates open candidates only; `vector_run` (existing
+  oracle engine) is the only source of confirmed findings; `goal_prove` validates oracle goals
+  against confirmed findings and recon goals against verified evidence/facts.
+- **Domain additions:** `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents`,
+  `subnet_events`, `subnet_cluster`; `Run.kind` + autonomous config/budgets; `Intent`/`Fact`
+  autonomous fields; reports gain autonomous sections (goals/constraints/proof basis, agent tree,
+  tool-call appendix, approvals, reproducibility).

@@ -109,6 +109,19 @@ enum Cmd {
     },
     /// Contract artifacts known to the server.
     Contracts,
+    /// Agent sandbox diagnostics (bwrap, Nix toolbox, relay/egress policy, Freenet source).
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
+    },
+    /// List agent tool definitions per role (control/tools) and the MCP transport.
+    Tools,
+}
+
+#[derive(Subcommand, Debug)]
+enum SandboxCmd {
+    /// Run the full sandbox doctor (prints JSON; exits non-zero when a check fails).
+    Check,
 }
 
 #[derive(Subcommand, Debug)]
@@ -198,6 +211,18 @@ enum RunCmd {
         workers: Option<u32>,
         #[arg(long)]
         max_steps: Option<u32>,
+        /// Run mode: vector (default) or autonomous (subagent-net agents).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Autonomous goal handling: decompose (default) | operator | autonomous.
+        #[arg(long)]
+        goal_mode: Option<String>,
+        /// Allow nix inside agent sandboxes (pinned nixpkgs via host daemon).
+        #[arg(long)]
+        allow_nix: bool,
+        /// Default agent sandbox network profile: lab+web (default) | lab | web | none.
+        #[arg(long)]
+        network: Option<String>,
     },
     List,
     Get {
@@ -205,6 +230,9 @@ enum RunCmd {
     },
     Pause {
         id: String,
+        /// Autonomous pause mode: safe (default) | quick | hard.
+        #[arg(long)]
+        mode: Option<String>,
     },
     Resume {
         id: String,
@@ -214,6 +242,30 @@ enum RunCmd {
     },
     Fork {
         id: String,
+    },
+    /// Send an operator steering message to an autonomous run's planner (or a worker).
+    Steer {
+        id: String,
+        message: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// List goals and constraints of a run.
+    Goals {
+        id: String,
+    },
+    /// List approval requests of an autonomous run.
+    Approvals {
+        id: String,
+    },
+    /// Approve or deny a pending approval request of an autonomous run.
+    Approve {
+        id: String,
+        approval: String,
+        #[arg(long)]
+        deny: bool,
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -531,21 +583,82 @@ async fn main() -> Result<()> {
             let client = http_client()?;
             let base = cli.server.trim_end_matches('/').to_string();
             match cmd {
-                RunCmd::Start { goal, testnet, instance, vectors, planner, workers, max_steps } => {
-                    let v = post_json(&client, &format!("{base}/api/runs"), &json!({
+                RunCmd::Start {
+                    goal,
+                    testnet,
+                    instance,
+                    vectors,
+                    planner,
+                    workers,
+                    max_steps,
+                    mode,
+                    goal_mode,
+                    allow_nix,
+                    network,
+                } => {
+                    let mut body = json!({
                         "goal": goal, "target_testnet_id": testnet, "target_instance_id": instance,
                         "vector_ids": parse_csv(&vectors).unwrap_or_default(), "planner": planner,
                         "worker_count": workers, "max_steps": max_steps
-                    })).await?;
+                    });
+                    if let Some(m) = mode { body["mode"] = json!(m); }
+                    if let Some(g) = goal_mode { body["goal_mode"] = json!(g); }
+                    if allow_nix { body["allow_nix"] = json!(true); }
+                    if let Some(n) = network { body["network_default"] = json!(n); }
+                    let v = post_json(&client, &format!("{base}/api/runs"), &body).await?;
                     print_json(&v);
                 }
                 RunCmd::List => print_json(&get_json(&client, &format!("{base}/api/runs")).await?),
                 RunCmd::Get { id } => print_json(&get_json(&client, &format!("{base}/api/runs/{id}")).await?),
-                RunCmd::Pause { id } => print_json(&post_json(&client, &format!("{base}/api/runs/{id}/pause"), &json!({})).await?),
+                RunCmd::Pause { id, mode } => {
+                    let path = match mode {
+                        Some(m) => format!("{base}/api/runs/{id}/pause?mode={m}"),
+                        None => format!("{base}/api/runs/{id}/pause"),
+                    };
+                    print_json(&post_json(&client, &path, &json!({})).await?);
+                }
                 RunCmd::Resume { id } => print_json(&post_json(&client, &format!("{base}/api/runs/{id}/resume"), &json!({})).await?),
                 RunCmd::Cancel { id } => print_json(&post_json(&client, &format!("{base}/api/runs/{id}/cancel"), &json!({})).await?),
                 RunCmd::Fork { id } => print_json(&post_json(&client, &format!("{base}/api/runs/{id}/fork"), &json!({})).await?),
+                RunCmd::Steer { id, message, agent } => {
+                    print_json(&post_json(&client, &format!("{base}/api/runs/{id}/steer"), &json!({"message": message, "agent_id": agent})).await?);
+                }
+                RunCmd::Goals { id } => print_json(&get_json(&client, &format!("{base}/api/runs/{id}/goals")).await?),
+                RunCmd::Approvals { id } => print_json(&get_json(&client, &format!("{base}/api/runs/{id}/approvals")).await?),
+                RunCmd::Approve { id, approval, deny, note } => {
+                    print_json(&post_json(&client, &format!("{base}/api/runs/{id}/approvals/{approval}"), &json!({"approved": !deny, "note": note})).await?);
+                }
             }
+            Ok(())
+        }
+        Cmd::Sandbox { cmd } => {
+            let state = build_state(cfg)?;
+            match cmd {
+                SandboxCmd::Check => {
+                    let report = freenet_loophole::sandbox::sandbox_doctor(&state).await;
+                    print_json(&report);
+                    if report.get("ok") != Some(&json!(true)) {
+                        return Err(anyhow!("sandbox doctor reported failing checks"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Tools => {
+            let mut roles = serde_json::Map::new();
+            for role in ["control", "tools"] {
+                roles.insert(
+                    role.to_string(),
+                    json!({
+                        "role": role,
+                        "tools": freenet_loophole::agent_mcp::tools::tool_defs(role),
+                    }),
+                );
+            }
+            print_json(&json!({
+                "transport": "stdio MCP bridge (freenet-loophole agent-mcp --role control|tools)",
+                "roles": roles,
+            }));
             Ok(())
         }
         Cmd::Findings { severity } => {

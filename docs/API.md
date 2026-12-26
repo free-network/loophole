@@ -115,20 +115,55 @@ records evidence. `params` is a vector-specific options object.
 | GET | `/api/runs?limit=50` | — | `Run[]` |
 | POST | `/api/runs` | `CreateRunRequest` | `Run` (starts asynchronously) |
 | GET | `/api/runs/:id` | — | `RunDetail` (run, intents, agents, facts, findings, events) |
-| POST | `/api/runs/:id/pause` | — | `RunActionResponse` |
+| POST | `/api/runs/:id/pause` | `?mode=safe\|quick\|hard` (autonomous) | `RunActionResponse` |
 | POST | `/api/runs/:id/resume` | — | `RunActionResponse` |
 | POST | `/api/runs/:id/cancel` | — | `RunActionResponse` |
-| POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id? }` | new `Run` |
+| POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
+| POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
-| GET | `/api/graph?run_id=` | — | `GraphView` |
+| GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
+| POST | `/api/runs/:id/goals` | `{ title, description?, acceptance?, parent_id?, priority? }` | `Goal` |
+| PATCH | `/api/runs/:id/goals/:goal_id` | `{ title?, description?, acceptance?, priority?, status?, reason? }` | `Goal` |
+| GET | `/api/runs/:id/constraints` | — | `{ run_id, constraints }` |
+| POST | `/api/runs/:id/constraints` | `{ kind: "allow"\|"deny", text }` | `Constraint` |
+| GET | `/api/runs/:id/tool-calls` | — | `ToolCall[]` |
+| GET | `/api/runs/:id/tool-calls/:call_id` | — | `ToolCall` |
+| GET | `/api/runs/:id/agents/:agent_id/transcript` | — | hub transcript (subnet agent) |
+| GET | `/api/runs/:id/approvals` | — | `Approval[]` (router provided by `src/subnet/http.rs`) |
+| POST | `/api/runs/:id/approvals/:approval_id` | `{ approved, note? }` | `Approval` |
+| GET | `/api/runs/:id/workspace` | — | `{ run_id, workspace, entries[], total }` |
+| GET | `/api/runs/:id/workspace/:path` | — | `{ path, size, truncated, encoding, content }` |
+| POST | `/api/sandbox/check` | — | sandbox doctor JSON (`ok`, `checks`, `network`) |
+| GET | `/api/subnet/status` | — | sidecar status (running, port, cluster hash/version, agents) |
+| GET | `/api/tools` | — | agent tool catalog per role (`control`, `tools`) |
+| POST | `/api/agent-hooks/pre-tool` | subagent-net hook body (bearer `LOOPHOLE_AGENT_HOOK_TOKEN`) | policy `Outcome` |
+| GET | `/api/agent/tools?role=control\|tools` | bearer `LOOPHOLE_AGENT_MCP_TOKEN` | `{ role, tools }` |
+| POST | `/api/agent/tool` | `{ role, name, arguments, meta }` (bearer MCP token) | MCP tool result |
 
-Runs execute asynchronously. The planner (deterministic or OpenAI-compatible LLM) maps the goal
-to intents (one per vector, or custom LLM-proposed intents); workers execute intents in
-parallel (`worker_count`), emitting agent events (`spawned`, `plan`, `inbox`, `tool_call`,
-`tool_result`, `fact`, `finding`, `pause_requested`, `resumed`, `completed`, ...). A run and
-its agents can be paused/resumed/cancelled. The planner and workers are event-sourced; replaying
-the event log reconstructs their state.
+Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
+`autonomous`), `goal_mode` (`decompose` default | `operator` | `autonomous`), `allow_nix`,
+`network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, and budgets
+(`max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
+
+- **Vector runs** use the deterministic/LLM planner: intents (one per vector, or custom
+  LLM-proposed intents) are executed by workers in parallel (`worker_count`), emitting agent
+  events (`spawned`, `plan`, `inbox`, `tool_call`, `tool_result`, `fact`, `finding`,
+  `pause_requested`, `resumed`, `completed`, ...).
+- **Autonomous runs** (`run.kind = "autonomous"`) run on the vendored subagent-net sidecar: a
+  goals agent decomposes the operator goal into a goal tree/constraints; a planner adds intents,
+  spawns workers (`spawn_agent`), binds them (`intent_assign`), waits and calls `goal_prove` /
+  `goal_abandon`; workers call `tools.*` handled by the workbench (sandbox_exec, workspace,
+  record_fact, propose_finding, vector_run, intent_complete, get_freenet_source_path, ...).
+  `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents` and
+  `cluster`. Only oracle `vector_run` results produce `confirmed` findings; agent
+  `propose_finding` creates `open` candidates (`source: "agent"`). `goal_prove` is
+  server-validated (oracle-worded goals need a confirmed finding; recon goals need verified
+  evidence + facts). Approvals are only requested for allowlist expansion, `direct` egress and
+  scope/budget changes (allowlisted `web` + `lab` are free). Pause (`?mode=safe|quick|hard`),
+  resume, cancel, steer and fork map to hub ops. The managed sidecar (`subnet dev`, SQLite
+  `data/subnet/hub.db`, loopback) is started at boot; autonomous runs fail closed if it, bwrap or
+  the toolbox is unavailable. See `docs/plans/autonomous-agent-runs.md`.
 
 ## Findings / evidence
 

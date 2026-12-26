@@ -3828,6 +3828,21 @@ function openCreateRunModal(opts = {}) {
       size: 'xl',
       body: `<form id="run-form" class="run-form" novalidate>
         <div class="field">
+          <label class="field-label">Run engine</label>
+          <div class="segmented" role="radiogroup" aria-label="Run engine">
+            <label class="seg-opt"><input type="radio" name="run-mode" value="vector" checked><span>${icon('list')} Vector pipeline</span></label>
+            <label class="seg-opt"><input type="radio" name="run-mode" value="autonomous"><span>${icon('cpu')} Autonomous agents ${llmReady ? '' : '(LLM key needed)'}</span></label>
+          </div>
+          <p class="hint" style="margin-top:5px">Autonomous runs use subagent-net agents: a goals agent decomposes the objective, a planner spawns sandboxed workers and proves goals with oracle/evidence validation.</p>
+        </div>
+        <div id="run-auto-fields" hidden style="margin-top:11px">
+          <div class="form-grid cols-3">
+            <div class="field"><label class="field-label" for="run-goal-mode">Goal handling</label><select class="select" id="run-goal-mode"><option value="decompose">Decompose — goals agent proposes goal tree</option><option value="operator">Operator goals only</option><option value="autonomous">Autonomous — planner creates goals</option></select></div>
+            <div class="field"><label class="field-label" for="run-network">Default network</label><select class="select" id="run-network"><option value="lab+web">lab+web — testnet relay + free web (GitHub/nix/PyPI/npm)</option><option value="lab">lab — testnet relay only</option><option value="web">web — free allowlisted web only</option><option value="none">none — fully offline</option></select></div>
+            <div class="field"><label class="field-label" for="run-allow-nix">Nix in sandbox</label><select class="select" id="run-allow-nix"><option value="false">Off</option><option value="true">On — pinned nixpkgs via host daemon</option></select><p class="hint">Web egress and testnet relay are free; no approval needed.</p></div>
+          </div>
+        </div>
+        <div class="field">
           <label class="field-label" for="run-goal">Goal <span class="req">*</span></label>
           <textarea class="textarea" id="run-goal" rows="2" placeholder="e.g. Prove the Calliope board equal-bump ordering flaw and capture evidence across replicas" required>${esc(defaultGoal)}</textarea>
           <p class="hint">Deterministic planning matches the goal text and selected vectors to catalog entries; LLM planning can propose custom intents. Selected vectors are always planned.</p>
@@ -3875,6 +3890,13 @@ function openCreateRunModal(opts = {}) {
         const countEl = m.el.querySelector('#run-vec-count');
         const filterEl = m.el.querySelector('#run-vec-filter');
         const cancelBtn = m.el.querySelector('[data-run-cancel]');
+        const autoFields = m.el.querySelector('#run-auto-fields');
+        const syncMode = () => {
+          const mode = (m.el.querySelector('input[name="run-mode"]:checked') || {}).value || 'vector';
+          if (autoFields) autoFields.hidden = mode !== 'autonomous';
+        };
+        m.el.querySelectorAll('input[name="run-mode"]').forEach((r) => r.addEventListener('change', syncMode));
+        syncMode();
 
         const refreshInstances = () => {
           const tnId = tnSel.value;
@@ -3921,7 +3943,21 @@ function openCreateRunModal(opts = {}) {
           const autonomy = m.el.querySelector('#run-autonomy').value;
           if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Worker agents must be a whole number between 1 and 16.'); return; }
           if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 512) { showErr('Max steps must be a whole number between 1 and 512.'); return; }
-          const body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
+          const mode = (m.el.querySelector('input[name="run-mode"]:checked') || {}).value || 'vector';
+          let body;
+          if (mode === 'autonomous') {
+            if (!llmReady) { showErr('Autonomous runs need an LLM API key — configure one in Settings first.'); return; }
+            if (!Number.isInteger(workers) || workers < 1 || workers > 8) { showErr('Autonomous runs support 1–8 worker agents.'); return; }
+            body = {
+              goal, mode: 'autonomous', worker_count: workers,
+              goal_mode: (m.el.querySelector('#run-goal-mode') || {}).value || 'decompose',
+              network_default: (m.el.querySelector('#run-network') || {}).value || 'lab+web',
+              allow_nix: (m.el.querySelector('#run-allow-nix') || {}).value === 'true',
+            };
+            if (vector_ids.length) body.vector_ids = vector_ids;
+          } else {
+            body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
+          }
           if (tnSel.value) body.target_testnet_id = tnSel.value;
           if (instSel.value) body.target_instance_id = instSel.value;
           const submitBtn = m.el.querySelector('#run-submit');
@@ -4089,7 +4125,17 @@ async function pageRunDetail(view, token, runId) {
   let syncTimer = null;
   let cleanupFns = [];
 
-  function findAgent(id) { return safeArray(local.detail && local.detail.agents).find((a) => a.id === id) || null; }
+  function allAgentRows() {
+    const legacy = safeArray(local.detail && local.detail.agents);
+    const subnet = safeArray(local.detail && local.detail.subnet_agents).map((a) => ({
+      id: a.agent_id, name: a.role || a.type || a.agent_id, role: a.role || 'agent',
+      status: a.status || 'idle', event_count: safeArray(local.detail && local.detail.events).filter((e) => e.agent_id === a.agent_id).length,
+      parent_agent_id: a.parent_agent_id,
+    }));
+    const seen = new Set(legacy.map((a) => a.id));
+    return legacy.concat(subnet.filter((a) => !seen.has(a.id)));
+  }
+  function findAgent(id) { return allAgentRows().find((a) => a.id === id) || null; }
   function agentName(id) { const a = findAgent(id); return a ? (a.name || a.id) : (id || 'system'); }
 
   async function fetchAll() {
@@ -4109,6 +4155,12 @@ async function pageRunDetail(view, token, runId) {
         facts: safeArray(detail.facts),
         findings: safeArray(detail.findings),
         events: safeArray(detail.events),
+        goals: safeArray(detail.goals),
+        constraints: safeArray(detail.constraints),
+        tool_calls: safeArray(detail.tool_calls),
+        approvals: safeArray(detail.approvals),
+        subnet_agents: safeArray(detail.subnet_agents),
+        cluster: detail.cluster || null,
       },
       evidence: ev,
       graph: graph && typeof graph === 'object' ? { nodes: safeArray(graph.nodes), edges: safeArray(graph.edges) } : null,
@@ -4131,6 +4183,7 @@ async function pageRunDetail(view, token, runId) {
     pct = Math.max(3, Math.min(100, pct));
     const statusText = run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
     const btns = [];
+    if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer">${icon('spark')} Steer</button>`);
     if (['queued', 'planning', 'running'].includes(run.status)) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
     if (run.status === 'paused') btns.push(`<button class="btn btn-sm btn-green-ghost" type="button" data-run-action="resume">${icon('play')} Resume</button>`);
     if (!local.terminal) btns.push(`<button class="btn btn-sm btn-danger-ghost" type="button" data-run-action="cancel">${icon('stop')} Cancel</button>`);
@@ -4139,7 +4192,7 @@ async function pageRunDetail(view, token, runId) {
     const vCount = safeArray(run.vector_ids).length;
     el.innerHTML = `<div class="run-head-top">
       <div class="run-head-main">
-        <div class="run-eyebrow"><span class="kicker" style="margin:0">Agent run</span> ${runStatusPill(run.status)} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
+        <div class="run-eyebrow"><span class="kicker" style="margin:0">${run.kind === 'autonomous' ? 'Autonomous run' : 'Agent run'}</span> ${runStatusPill(run.status)} ${run.kind === 'autonomous' ? pill('subagent-net', 'cyan', { iconName: 'cpu' }) : ''} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
         <h1 class="run-goal">${esc(run.goal || 'Untitled run')}</h1>
         <div class="run-tags">${pill('planner: ' + plannerLabel(run.planner), 'violet', { iconName: 'cpu' })} ${run.model ? pill(run.model, 'gray', { iconName: 'spark' }) : ''} ${pill('autonomy: ' + autonomyLabel(run.autonomy), 'amber', { iconName: 'lock' })} ${pill('workers: ' + (Number(run.worker_count) || 1), 'cyan', { iconName: 'activity' })} ${vCount ? pill(`${vCount} selected vector${vCount === 1 ? '' : 's'}`, 'gray', { iconName: 'crosshair' }) : ''}</div>
       </div>
@@ -4251,7 +4304,7 @@ async function pageRunDetail(view, token, runId) {
   function renderAgentTabs() {
     const el = q('#run-agent-tabs');
     if (!el || !local.detail) return;
-    const agents = safeArray(local.detail.agents);
+    const agents = allAgentRows();
     const events = safeArray(local.detail.events);
     if (local.activeAgent !== 'all' && !agents.some((a) => a.id === local.activeAgent)) local.activeAgent = 'all';
     const tabs = [`<button class="agent-tab${local.activeAgent === 'all' ? ' is-active' : ''}" type="button" data-agent-tab="all" role="tab" aria-selected="${local.activeAgent === 'all'}"><span class="agent-role">ALL</span><span class="agent-name">Events</span><span class="agent-count">${events.length}</span></button>`];
@@ -4317,10 +4370,51 @@ async function pageRunDetail(view, token, runId) {
     if (label) label.textContent = active ? (state.sse.connected ? 'SSE live' : 'polling') : 'archived';
   }
 
+  function renderRunAutonomous() {
+    const panel = q('#run-autonomous-panel');
+    const el = q('#run-autonomous');
+    const countEl = q('#run-auto-count');
+    if (!panel || !el || !local.detail) return;
+    const d = local.detail;
+    const isAuto = (d.run && d.run.kind === 'autonomous') || safeArray(d.goals).length || safeArray(d.subnet_agents).length;
+    panel.hidden = !isAuto;
+    if (!isAuto) return;
+    const goals = safeArray(d.goals);
+    const constraints = safeArray(d.constraints);
+    const agents = safeArray(d.subnet_agents);
+    const calls = safeArray(d.tool_calls);
+    const approvals = safeArray(d.approvals);
+    if (countEl) countEl.textContent = `${goals.length} goals · ${agents.length} agents · ${calls.length} tool calls`;
+    const statusTone = (st) => st === 'proven' ? 'green' : st === 'abandoned' || st === 'exhausted' ? 'gray' : st === 'in_progress' ? 'amber' : 'cyan';
+    const basis = (g) => {
+      const bits = [];
+      if (g.finding_id) bits.push(`finding ${esc(shortId(g.finding_id, 12))}`);
+      if (safeArray(g.evidence_ids).length) bits.push(`${g.evidence_ids.length} evidence`);
+      if (g.close_reason) bits.push(esc(truncate(g.close_reason, 90)));
+      return bits.join(' · ') || '—';
+    };
+    const apprHtml = approvals.length ? `<div style="margin-top:12px"><div class="run-form-section-title">${icon('shield')} Approvals</div>${approvals.map((a) => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.status, a.status === 'pending' ? 'amber' : a.status === 'approved' ? 'green' : 'gray', { iconName: 'shield' })} <b>${esc(a.tool || '—')}</b> <span class="dim">${esc(truncate(a.reason || '', 140))}</span>${a.status === 'pending' ? `<span style="flex:1"></span><button class="btn btn-xs btn-green-ghost" type="button" data-approval="${esc(a.id)}" data-approve="true">${icon('check')} Approve</button><button class="btn btn-xs btn-danger-ghost" type="button" data-approval="${esc(a.id)}" data-approve="false">${icon('x')} Deny</button>` : `<span class="dim">${esc(a.decided_by || '')} ${esc(a.decision_note || '')}</span>`}</div>`).join('')}</div>` : '';
+    el.innerHTML = `
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px">
+        <div>
+          <div class="run-form-section-title">${icon('crosshair')} Goal tree</div>
+          ${goals.length ? goals.map((g) => `<div style="border:1px solid var(--line);border-radius:12px;padding:9px 11px;margin-top:7px;background:var(--panel-2)"><div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap"><b style="font-size:12px">${esc(g.title || g.id)}</b>${pill(g.status || 'open', statusTone(g.status), { iconName: 'crosshair' })}${pill(g.source || 'agent', 'gray')}${g.parent_id ? `<span class="dim" style="font-size:10px">↳ ${esc(shortId(g.parent_id, 10))}</span>` : ''}</div>${g.acceptance ? `<div class="dim" style="font-size:11px;margin-top:4px">Acceptance: ${esc(truncate(g.acceptance, 220))}</div>` : ''}<div class="dim" style="font-size:10.5px;margin-top:3px">Proof basis: ${basis(g)}</div></div>`).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No goals recorded yet.</div>'}
+          ${constraints.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('lock')} Constraints</div>${constraints.map((c) => `<div style="font-size:11.5px;margin-top:5px">${pill(c.kind || 'deny', c.kind === 'allow' ? 'green' : 'amber', { iconName: 'lock' })} ${esc(c.text)}</div>`).join('')}` : ''}
+        </div>
+        <div>
+          <div class="run-form-section-title">${icon('cpu')} Agent tree</div>
+          ${agents.length ? agents.map((a) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.role || a.type || 'agent', a.role === 'planner' ? 'violet' : a.role === 'worker' ? 'cyan' : 'gray', { iconName: 'cpu' })} <span class="mono" style="font-size:10px">${esc(shortId(a.agent_id, 14))}</span> <span class="dim">${esc(a.status || '?')}</span>${a.parent_agent_id ? `<span class="dim">parent ${esc(shortId(a.parent_agent_id, 10))}</span>` : ''}${a.report ? `<div class="dim" style="flex-basis:100%;font-size:10.5px">${esc(truncate(a.report, 220))}</div>` : ''}</div>`).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No agents recorded yet.</div>'}
+          ${calls.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('terminal')} Recent tool calls</div>${calls.slice(-8).reverse().map((t) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:5px;font-size:11px">${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', t.status === 'ok' ? 'green' : t.status === 'denied' ? 'amber' : 'gray')} <span class="dim">${esc(shortId(t.subnet_agent_id || '', 10))}</span>${t.exit_code != null ? `<span class="dim">exit ${esc(String(t.exit_code))}</span>` : ''}<span class="dim">${esc(String(t.duration_ms || 0))}ms</span></div>`).join('')}${calls.length > 8 ? `<div class="dim" style="font-size:10.5px;margin-top:4px">… ${calls.length - 8} earlier tool call(s) — see the report appendix.</div>` : ''}` : ''}
+          ${apprHtml}
+        </div>
+      </div>`;
+  }
+
   function renderAll() {
     if (!local.detail) return;
     renderRunHead();
     renderRunStats();
+    renderRunAutonomous();
     renderRunIntents();
     renderRunFindings();
     renderRunEvidence();
@@ -4336,6 +4430,7 @@ async function pageRunDetail(view, token, runId) {
       <div class="run-stats" id="run-stats"></div>
       <div class="run-grid">
         <div class="run-col-main">
+          <section class="panel run-section reveal" id="run-autonomous-panel" hidden><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Autonomous plan</div><div class="panel-title">Goals, constraints, agents &amp; approvals</div><div class="panel-sub">Goals are proven only by oracle-confirmed findings or verified evidence; agent-proposed findings stay open candidates.</div></div><div class="panel-actions"><span class="result-count" id="run-auto-count"></span></div></div><div id="run-autonomous"></div></section>
           <section class="panel run-section reveal" id="run-intents-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('list')} Execution plan</div><div class="panel-title">Intent timeline</div><div class="panel-sub">Each intent is dispatched to a worker; outcomes are projected from the event log.</div></div></div><div id="run-intents"></div></section>
           <section class="panel run-section reveal" id="run-findings-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Proven results</div><div class="panel-title">Findings</div></div><div class="panel-actions"><span class="result-count" id="run-findings-count"></span><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div><div id="run-findings"></div></section>
           <section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>
@@ -4469,7 +4564,7 @@ async function pageRunDetail(view, token, runId) {
       }
       return;
     }
-    if (['run', 'intent', 'finding', 'evidence', 'graph'].includes(ev.kind)) {
+    if (['run', 'intent', 'finding', 'evidence', 'graph', 'goal', 'constraint', 'approval', 'tool_call', 'tool_result', 'agent'].includes(ev.kind)) {
       scheduleRefresh(450);
     }
   }
@@ -4506,11 +4601,35 @@ async function pageRunDetail(view, token, runId) {
         const jump = q('#run-jump-latest'); if (jump) jump.hidden = true;
         return;
       }
+      const apprBtn = e.target.closest('[data-approval]');
+      if (apprBtn) {
+        const approvalId = apprBtn.getAttribute('data-approval');
+        const approved = apprBtn.getAttribute('data-approve') === 'true';
+        await withBusy(apprBtn, approved ? 'Approving…' : 'Denying…', async () => {
+          try {
+            await api.post(`/api/runs/${enc(runId)}/approvals/${enc(approvalId)}`, { approved, note: approved ? 'approved via UI' : 'denied via UI' });
+            toast({ type: approved ? 'success' : 'info', title: approved ? 'Approval granted' : 'Approval denied' });
+            await refresh();
+          } catch (err) { toast({ type: 'error', title: 'Could not decide approval', message: err.message }); }
+        });
+        return;
+      }
       const btn = e.target.closest('[data-run-action]');
       if (!btn) return;
       const action = btn.getAttribute('data-run-action');
       const run = local.detail && local.detail.run;
       if (!run) return;
+      if (action === 'steer') {
+        const message = window.prompt('Steering message for the planner (or a worker):', '');
+        if (!message || !message.trim()) return;
+        await withBusy(btn, 'Sending…', async () => {
+          try {
+            const res = await api.post(`/api/runs/${enc(runId)}/steer`, { message: message.trim() });
+            toast({ type: 'success', title: 'Steering message sent', message: (res && res.message) || '' });
+          } catch (err) { toast({ type: 'error', title: 'Could not steer run', message: err.message }); }
+        });
+        return;
+      }
       if (action === 'pause') { await doAction(btn, 'pause', 'Pausing…'); return; }
       if (action === 'resume') { await doAction(btn, 'resume', 'Resuming…'); return; }
       if (action === 'cancel') {

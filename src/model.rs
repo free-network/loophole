@@ -450,6 +450,9 @@ pub struct Goal {
     pub finding_id: Option<String>,
     #[serde(default)]
     pub evidence_ids: Vec<String>,
+    /// Why a goal was abandoned/exhausted (set on close).
+    #[serde(default)]
+    pub close_reason: Option<String>,
 }
 
 /// An explicit allow/deny constraint on an autonomous run (injected into prompts + enforced).

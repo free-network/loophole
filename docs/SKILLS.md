@@ -8,7 +8,7 @@ Status at 2026-12-26: **25 skills** — 18 vector/host/recon/control skills cove
 referenced by `src/vectors.rs` (30 catalog vectors: 6 Calliope findings, 9 Radica findings, 9 host
 advisories, 6 negative controls; **21 executable** — all contract findings, the three Radica client-fold
 findings and the negative controls). The 9 host entries are catalog-only advisories (no executable
-host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 7 workflow skills.
+host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 8 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents).
 
 ## Index
 
@@ -39,6 +39,7 @@ host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 7 workflow skills.
 | `evidence-and-findings` | workflow | — | Evidence roles/capture, finding model, confirmation gate, false-positive handling, review. |
 | `exploit-report-authoring` | workflow | — | Generate/review md/json/csv reports: scope, per-finding detail, evidence manifest, disproven leads, remediation. |
 | `mcp-and-api-driving` | workflow | — | REST/SSE/CLI and MCP JSON-RPC driving for external agents; tools, polling, safety, reload. |
+| `agent-toolbox` | workflow | — | Autonomous-run agents inside the bwrap sandbox: tool catalog, testnet relay, free allowlisted web egress, nix, read-only Freenet source at `/freenet-src` (`get_freenet_source_path`), evidence/fact/finding recording, budget and untrusted-data rules. |
 
 ### Vector-to-skill mapping (all 30 catalog entries; host rows are catalog-only advisories)
 

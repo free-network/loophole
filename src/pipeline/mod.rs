@@ -231,7 +231,31 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         return Err(anyhow!("goal must not be empty"));
     }
     let has_key = !settings.llm_api_key.trim().is_empty() && !settings.llm_base_url.trim().is_empty();
-    let planner = resolve_planner(req.planner.as_deref(), has_key)?;
+    let mode = req
+        .mode
+        .as_deref()
+        .unwrap_or("vector")
+        .trim()
+        .to_ascii_lowercase();
+    let autonomous = match mode.as_str() {
+        "" | "vector" => false,
+        "autonomous" | "agent" | "agents" => true,
+        other => {
+            return Err(anyhow!(
+                "unknown run mode '{other}' (expected vector or autonomous)"
+            ))
+        }
+    };
+    if autonomous && !has_key {
+        return Err(anyhow!(
+            "autonomous runs require an LLM API key and base URL (set LOOPHOLE_LLM_API_KEY / settings)"
+        ));
+    }
+    let planner = if autonomous {
+        "subnet".to_string()
+    } else {
+        resolve_planner(req.planner.as_deref(), has_key)?.to_string()
+    };
 
     // Targets: instance -> its testnet; explicit testnet must exist; if none
     // was given, auto-select a running testnet when one is up.
@@ -281,8 +305,30 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
     };
     let scope = build_scope(target_testnet_id.as_deref(), target_instance_id.as_deref());
 
+    // Autonomous run defaults/validation.
+    let goal_mode = match req.goal_mode.as_deref().unwrap_or("decompose").trim() {
+        "decompose" | "operator" | "autonomous" => req.goal_mode.clone().unwrap_or_else(|| "decompose".into()),
+        other => return Err(anyhow!("unknown goal_mode '{other}' (expected decompose|operator|autonomous)")),
+    };
+    let network_default = req
+        .network_default
+        .as_deref()
+        .unwrap_or("lab+web")
+        .trim()
+        .to_ascii_lowercase();
+    if autonomous && !matches!(network_default.as_str(), "none" | "lab" | "web" | "lab+web") {
+        return Err(anyhow!(
+            "unsupported network_default '{network_default}' (expected none|lab|web|lab+web)"
+        ));
+    }
+    let max_tool_calls = req.max_tool_calls.unwrap_or(60).clamp(1, 1000);
+    let max_wall_secs = req.max_wall_secs.unwrap_or(1800).clamp(30, 14400);
+    let max_rounds = req.max_rounds.unwrap_or(6).clamp(1, 50);
+    let max_agents = req.max_agents.unwrap_or(worker_count + 2).clamp(1, 16);
+    let run_id = new_id("run");
+
     let run = Run {
-        id: new_id("run"),
+        id: run_id.clone(),
         goal,
         status: RunStatus::Queued,
         planner: planner.to_string(),
@@ -303,11 +349,95 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         summary: None,
         parent_run_id: None,
         model,
+        kind: if autonomous { RunKind::Autonomous } else { RunKind::Vector },
+        subnet_planner_id: None,
+        subnet_tenant: if autonomous { Some(run_id.clone()) } else { None },
+        subnet_db: if autonomous {
+            Some(state.config.subnet_dir.join("hub.db").display().to_string())
+        } else {
+            None
+        },
+        goal_mode: if autonomous { Some(goal_mode.clone()) } else { None },
+        allow_nix: autonomous && req.allow_nix.unwrap_or(false),
+        network_default: if autonomous { Some(network_default.clone()) } else { None },
+        tool_profile: if autonomous {
+            Some(req.tool_profile.clone().unwrap_or_else(|| "default".into()))
+        } else {
+            None
+        },
+        max_tool_calls: if autonomous { max_tool_calls } else { 0 },
+        max_wall_secs: if autonomous { max_wall_secs } else { 0 },
+        max_rounds: if autonomous { max_rounds } else { 0 },
+        max_agents: if autonomous { max_agents } else { 0 },
         ..Default::default()
     };
     state.db.save_run(&run)?;
-    init_run_records(state, &run, None)?;
+    if autonomous {
+        init_autonomous_records(state, &run)?;
+    } else {
+        init_run_records(state, &run, None)?;
+    }
     Ok(run)
+}
+
+/// Emit the run-creation event and graph node for an autonomous run (no legacy
+/// planner agent session; the subagent-net supervisor owns the agents).
+fn init_autonomous_records(state: &Arc<AppState>, run: &Run) -> Result<()> {
+    state.emit(
+        "run",
+        Some(&run.id),
+        None,
+        serde_json::to_value(run).unwrap_or(Value::Null),
+    );
+    let _ = state.sync_asset_graph();
+    let gid = format!("goal:{}", run.id);
+    state.ensure_graph_node(
+        &gid,
+        Some(&run.id),
+        "goal",
+        &truncate_chars(run.goal.trim(), 100),
+        json!({
+            "goal": run.goal,
+            "run_id": run.id,
+            "status": run.status,
+            "planner": run.planner,
+            "kind": run.kind,
+        }),
+    )?;
+    if let Some(tid) = run.target_testnet_id.as_deref() {
+        if state.db.get_testnet(tid)?.is_some() {
+            let _ = state.add_graph_edge(Some(&run.id), &gid, &format!("testnet:{tid}"), "targets");
+        }
+    }
+    if let Some(iid) = run.target_instance_id.as_deref() {
+        if state.db.get_instance(iid)?.is_some() {
+            let _ = state.add_graph_edge(Some(&run.id), &gid, &format!("instance:{iid}"), "targets");
+        }
+    }
+    // Operator root goal (immutable source=operator); the goals agent adds subgoals.
+    let now = now_iso();
+    let root = Goal {
+        id: new_id("goal"),
+        run_id: run.id.clone(),
+        parent_id: None,
+        title: truncate_chars(run.goal.trim(), 140),
+        description: run.goal.clone(),
+        acceptance: "Operator goal (root). Prove it via the goal tree: oracle goals need a confirmed finding; recon goals need verified evidence.".into(),
+        status: GoalStatus::Open,
+        priority: 100,
+        source: "operator".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        ..Default::default()
+    };
+    state.db.save_goal(&root)?;
+    state.emit(
+        "goal",
+        Some(&run.id),
+        None,
+        serde_json::to_value(&root).unwrap_or(Value::Null),
+    );
+    Ok(())
 }
 
 /// Emit the run creation event, spawn the planner agent, sync the asset graph
@@ -409,6 +539,9 @@ pub async fn start_run(state: Arc<AppState>, run_id: String) -> Result<()> {
     if run.status == RunStatus::Paused {
         // A paused run only continues on resume.
         return Ok(());
+    }
+    if run.kind == RunKind::Autonomous {
+        return crate::subnet::start_autonomous_run(&state, &run_id).await;
     }
     let _ = claim_and_spawn(&state, &run_id);
     Ok(())
@@ -586,7 +719,12 @@ pub fn run_detail(state: &AppState, run_id: &str) -> Result<Option<RunDetail>> {
         facts: state.db.list_facts(run_id)?,
         findings: state.db.list_findings_for_run(run_id)?,
         events: state.db.list_events(run_id, 0, 2000)?,
-        ..Default::default()
+        goals: state.db.list_goals(run_id)?,
+        constraints: state.db.list_constraints(run_id)?,
+        tool_calls: state.db.list_tool_calls(run_id)?,
+        approvals: state.db.list_approvals(run_id)?,
+        subnet_agents: state.db.list_subnet_agents(run_id)?,
+        cluster: state.db.get_subnet_cluster()?,
     }))
 }
 
@@ -848,6 +986,15 @@ pub async fn fork_run(state: &Arc<AppState>, run_id: &str, req: Value) -> Result
     let settings = state.settings();
     let has_key = !settings.llm_api_key.trim().is_empty() && !settings.llm_base_url.trim().is_empty();
     let overrides = if req.is_object() { req.clone() } else { json!({}) };
+    if source.kind == RunKind::Autonomous {
+        let new_run = crate::subnet::fork(state, run_id).await?;
+        let start = overrides.get("start").and_then(Value::as_bool).unwrap_or(true);
+        if start {
+            start_run(state.clone(), new_run.id.clone()).await?;
+            return Ok(state.db.get_run(&new_run.id)?.unwrap_or(new_run));
+        }
+        return Ok(new_run);
+    }
     let mut new_run = build_fork_run(&source, &overrides, has_key, &settings.llm_model)?;
 
     // Validate/repair targets against the DB.
@@ -907,6 +1054,11 @@ pub fn recover_interrupted(state: &Arc<AppState>) -> Result<usize> {
     for run in runs {
         // Do not clobber a run that is genuinely executing in this process.
         if is_run_active(&run.id) {
+            continue;
+        }
+        // Autonomous runs are recovered by the subnet supervisor (it reattaches to
+        // the sidecar or marks them failed if the sidecar/DB is gone).
+        if run.kind == RunKind::Autonomous {
             continue;
         }
         let now = now_iso();

@@ -49,6 +49,28 @@ cargo build --release
 ./target/release/freenet-loophole archive import
 ```
 
+**Autonomous agent runs** additionally need the subagent-net runtime, the Nix toolbox (bwrap +
+pinned tool rootfs), and the latest Freenet source reference:
+
+```bash
+./scripts/fetch-freenet-source.sh          # latest freenet-core source -> data/freenet-source (ro at /freenet-src)
+./scripts/build-toolbox.sh                 # Nix FHS toolbox -> nix/toolbox/result (needs nix + bwrap)
+./scripts/build-subnet.sh                  # vendored subagent-net `subnet` binary -> target/subnet
+./target/release/freenet-loophole sandbox check   # doctor: bwrap, toolbox, network policy, Freenet source, relay/egress
+./target/release/freenet-loophole run start "audit the deployed contracts" --mode autonomous --testnet demo
+./target/release/freenet-loophole run get <run_id>  # goals, agents, tool calls, approvals
+./target/release/freenet-loophole tools             # agent tool catalog per role
+```
+
+A DeepSeek/OpenAI-compatible LLM key is required for autonomous runs. Autonomous runs default to
+network profile **`lab+web`**: the testnet relay plus a **free allowlisted web egress** (GitHub,
+nix cache/channels, PyPI, npm, crates.io) — no approval needed for allowlisted access; host
+loopback (`:8787`, `:7509`) and direct internet are blocked. Approvals are reserved for allowlist
+expansion, `direct` egress and scope/budget changes. The **latest Freenet source** is mounted
+read-only at `/freenet-src` and discoverable through the `get_freenet_source_path` tool (both
+`control` and `tools` roles). See [`docs/plans/autonomous-agent-runs.md`](docs/plans/autonomous-agent-runs.md)
+and the [`agent-toolbox`](skills/agent-toolbox/SKILL.md) skill.
+
 One-command demo + live UI:
 
 ```bash
@@ -237,6 +259,40 @@ an oracle and an evidence checklist. See `docs/SKILLS.md` for the playbooks.
   linked to content-addressed evidence, with root cause, steps, observations, remediation,
   severity and confidence. Host advisories use `FDA-H-*` and live in `docs/ADVISORIES.md`.
 
+### Autonomous agent runs (subagent-net runtime)
+
+`POST /api/runs` (or `run start --mode autonomous`) starts a run on the vendored **subagent-net**
+runtime instead of the deterministic planner:
+
+- **Sidecar.** A managed `subnet dev` (hub + node + SQLite `data/subnet/hub.db`, loopback, admin
+  token) is started at server boot (`src/subnet/`); the workbench generates `data/subnet/cluster.hcl`
+  from settings, `prompts/agent/*.md` and two stdio MCP bridges (`freenet-loophole agent-mcp
+  --role control|tools`) that forward to the workbench `/api/agent/tools*` endpoints.
+- **Agents.** `loophole-goals` (mixture `goals`) decomposes the operator goal into a verifiable
+  goal tree + explicit constraints; `loophole-planner` (mixture `planner`, spawns `worker`,
+  budget-capped) plans intents, spawns workers, binds them with `intent_assign`, waits for
+  reports, and calls `goal_prove`/`goal_abandon`; `loophole-worker` (mixture `worker`, spawns none)
+  runs the tool loop. MCP `_meta` (`subnet/agent|parent|tenant`) resolves run/intent; writes are
+  role- and binding-checked. The supervisor (`src/subnet/supervisor.rs`) mirrors hub state into
+  the workbench DB/SSE and enforces run budgets, re-prompts, approvals and controls.
+- **Sandbox.** Every tool call runs in a fresh **bubblewrap** sandbox from the pinned **Nix FHS
+  toolbox** (`nix/toolbox`, `src/sandbox/`): read-only rootfs/toolbox, rw per-run `/workspace`,
+  ro `/skills` and `/freenet-src`, tmpfs `/tmp`, fresh `/proc`, minimal `/dev`, env scrub (no LLM
+  keys/tokens), timeout/kill, output caps, no host home/etc/loopback. Testnet access goes through
+  a per-run Unix-socket relay; web access through an allowlisted CONNECT proxy; nix via the host
+  daemon with a pinned nixpkgs registry.
+- **Proof gates.** `propose_finding` only creates `open` candidates (`source=agent`); `goal_prove`
+  is server-validated; `vector_run` is the only path to `confirmed` findings. Reports add goals/
+  constraints/proof basis, agent tree, tool-call appendix, approvals and reproducibility metadata.
+- **Freenet source.** `scripts/fetch-freenet-source.sh` keeps a shallow checkout of
+  `freenet/freenet-core@main` in `data/freenet-source`; it is mounted read-only at `/freenet-src`
+  and reported by `get_freenet_source_path` (sandbox path, commit/date/branch, source version,
+  installed binary version/commit, dirty flag).
+- **Controls.** Pause (safe/quick/hard), resume, cancel, steer (send a message to the planner or
+  a worker), fork (v1: new run copying goals/constraints/open facts/workspace with a fresh
+  planner), approval decisions. The run detail UI shows the goal tree, agent tree, recent tool
+  calls, pending approvals and the live transcript.
+
 ## Interfaces
 
 - **Web UI:** `http://127.0.0.1:8787/` — pages: Dashboard, Runs, Run detail, Testnet,
@@ -301,12 +357,19 @@ src/
   model.rs db.rs state.rs config.rs keys.rs presets.rs vectors.rs   core domain + SQLite
   freenet/   testnet lifecycle, WS node clients, contract codecs, state/signature builders
   attacks/   vector implementations, oracles, findings/evidence creation
-  agents/ pipeline/ llm.rs skills.rs report.rs demo.rs              event-sourced agent pipeline
+  agents/ pipeline/ llm.rs skills.rs report.rs demo.rs              vector pipeline (deterministic/LLM)
+  agent_mcp/ stdio MCP bridge + agent tools API/handlers            autonomous-run tool boundary
+  subnet/    subagent-net sidecar, generated HCL, hub client, supervisor, policy hook
+  sandbox/   bwrap runner, Nix toolbox, testnet relay, web egress, Freenet source reference
   server/    Axum REST + SSE + MCP + embedded UI
   main.rs    CLI
 web/         dependency-free SPA (embedded into the binary)
 .env.example template for the optional gitignored `.env` (LLM key/model/base URL, runtime settings)
-skills/      25 SKILL.md playbooks
+skills/      26 SKILL.md playbooks
+prompts/agent/ goals, planner and worker system prompts embedded in the generated cluster HCL
+nix/toolbox/ Nix FHS toolbox definition (built by scripts/build-toolbox.sh; output gitignored)
+scripts/     fetch-freenet-source.sh, build-toolbox.sh, build-subnet.sh
+vendor/subagent-net/ vendored agent runtime snapshot (MIT; see NOTICE.md)
 assets/      real Calliope/Radica WASM + captured states, pinned Radica client snapshot,
              optional audit-archive JSON (research fixtures; see assets/README.md)
 research/    per-target audit reports, scripts and raw evidence
@@ -320,8 +383,10 @@ docs/        API.md, ADVISORIES.md, ARCHITECTURE.md, FINDINGS.md, SKILLS.md, UI.
 
 ## Credits and provenance
 
-- **subagent-net** (MIT): event-sourced agent state machine, pause/resume/fork shape and
-  agent-event concepts.
+- **subagent-net** (MIT): vendored snapshot (`vendor/subagent-net`) is the autonomous-run agent
+  runtime — agent loop, LLM client, MCP tool calling, subagents, hooks, approvals, pause/fork,
+  budgets, transcripts, hub/node — and inspired the event-sourced agent state machine and
+  agent-event concepts used by the vector pipeline.
 - **ARTeX** ([BaaRai/ARTEX](https://github.com/BaaRai/ARTEX), AGPL-3.0): planner → intent → worker
   → evidence-bound finding pipeline and skill/playbook workflow concepts; no Go code or AGPL
   prose was copied.
