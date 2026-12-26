@@ -6,9 +6,9 @@ fonts/images/CDNs and no runtime dependencies.
 
 | File | Role | Size |
 | --- | --- | --- |
-| `web/index.html` | Document shell, sidebar, topbar, inline SVG icon sprite (60 symbols), inline SVG logo/favicon data URI | ~225 lines / 18 KB |
-| `web/style.css` | Design tokens, shell + component styles, responsive rules, print styles, reduced-motion support | ~2,220 lines / 161 KB |
-| `web/app.js` | Entire SPA: utilities, API client, safe markdown renderer, chart/force-graph engines, router, SSE, 14 pages, modals, search | ~6,300 lines / 374 KB |
+| `web/index.html` | Document shell, sidebar, topbar, theme bootstrap script, inline SVG icon sprite (61 symbols), inline SVG logo/favicon data URI | ~233 lines / 19 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, responsive rules, print styles, reduced-motion support | ~3,690 lines / 245 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, 14 pages, modals, search | ~6,300 lines / 373 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -22,10 +22,9 @@ no hashed assets, no service worker and no image files. Everything is embedded w
 `cargo run -- serve` picks up the new files.
 
 Browser target: any current evergreen browser (Chrome/Chromium, Firefox, Safari,
-Edge). `EventSource`, `fetch`, CSS custom properties, `:focus-visible` and
-`backdrop-filter` are required; `:has()` is used only as a progressive enhancement
-for the vector-picker highlight. JavaScript is required; the REST API remains
-usable without it (see `docs/API.md`).
+Edge). `EventSource`, `fetch`, CSS custom properties, `color-mix()`, `:focus-visible`
+and `:has()` (progressive enhancement for the vector-picker highlight) are used.
+JavaScript is required; the REST API remains usable without it (see `docs/API.md`).
 
 ---
 
@@ -37,7 +36,7 @@ strings are parsed into `state.route.query`; all ids in links are
 
 | Route | Page | Primary data dependencies | Highlights |
 | --- | --- | --- | --- |
-| `#/` | **Mission control** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Hero with radar art + command hints, 6 stat cards, severity donut + bars, vector-class coverage grid, "How it works" pipeline, recent runs, system status, top findings, live event feed, "New run" CTA |
+| `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
 | `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target, vector codes, steps, started), create-run modal |
 | `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, SSE, actions | Header (goal/status/tags/progress/targets), 6 counters, intent timeline, findings, evidence, live agents + transcript (SSE + polling fallback), facts, mini exploration graph, pause/resume/cancel/fork/report actions |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
@@ -45,15 +44,15 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/vectors` | **Attack Lab** | `GET /api/vectors`, `POST /api/vectors/:id/run`, `POST /api/runs`, `GET /api/testnets`, `GET /api/instances` | Class chips, search, status filter (all/implemented/proven/unproven), vector cards with severity, class, targets, implemented/proven/state-write chips, expandable description/preconditions/steps/tags/references, per-vector run modal (testnet, instance, node, params JSON), resulting proven/finding/observations inline + persistent banner, "Run all compatible" sweep modal, playbook links |
 | `#/findings` | **Findings** | `GET /api/findings` | Search, severity chips, class + triage-status selects, card/table toggle (persisted), severity stripes, evidence/confidence metadata |
 | `#/findings/:id` | **Finding detail** | `GET /api/findings/:id` (wrapper or flat), `GET /api/vectors` (playbook link), `PATCH /api/findings/:id`, `GET /api/evidence` fallback | Header + triage status select, root cause (markdown), exploit steps, observations & facts, evidence gallery with inspect/download, provenance timeline + source links, remediation, report generation shortcut |
-| `#/evidence` | **Evidence vault** | `GET /api/evidence`, `GET /api/evidence/:id/raw` (viewer) | Search, kind chips, list/grid toggle (persisted), raw viewer (pretty JSON/text, image, hex dump, download, copy, run/finding links), deep link opens viewer |
-| `#/evidence/:id` | Evidence vault + auto-open viewer | same + `GET /api/evidence/:id` | Opens the raw viewer for that blob after the list loads |
+| `#/evidence` | **Evidence** | `GET /api/evidence`, `GET /api/evidence/:id/raw` (viewer) | Search, kind chips, list/grid toggle (persisted), raw viewer (pretty JSON/text, image, hex dump, download, copy, run/finding links), deep link opens viewer |
+| `#/evidence/:id` | Evidence + auto-open viewer | same + `GET /api/evidence/:id` | Opens the raw viewer for that blob after the list loads |
 | `#/graph` | **Graph explorer** | `GET /api/graph?run_id=`, `GET /api/runs?limit=100` | Deterministic client-side force layout, SVG canvas with pan/zoom, kind legend with counts/toggles, run filter, hover tooltip, click-to-inspect rail (kind, data JSON, links, incident edges), empty states, live refresh on relevant SSE events |
 | `#/skills` | **Skills library** | `GET /api/skills`, `POST /api/skills/reload` | Search, category chips, card grid (category icon, tags, vector ids, version, updated), reload button |
 | `#/skills/:id` | **Skill detail** | `GET /api/skills/:id`, `GET /api/vectors` (related labels) | Safe markdown render, generated TOC with smooth scroll, metadata/path/version, related vector links, category styling, reload |
 | `#/reports` | **Reports** | `GET /api/reports`, `GET /api/reports/:id/download`, `POST /api/reports`, `GET /api/runs?limit=100` | Master/detail: report list, inline preview (markdown rendered / JSON pretty / CSV table) with Raw toggle, download, copy raw, generate modal (title, scope, md/json/csv) |
 | `#/reports/:id` | Reports with a selected report | same | Deep link into a report preview |
 | `#/settings` | **Settings** | `GET/PUT /api/settings`, `GET /api/health` | LLM base URL/model/API key (masked, show/hide, only sent when retyped), autonomy radio cards, testnet/worker defaults, freenet binary + resolved path, sticky save bar with dirty state/discard, health card (live check), API/MCP endpoints, data paths, persisted overrides (secret-masked) |
-| anything else | **404** | — | Link back to Mission control / Attack Lab / Findings |
+| anything else | **404** | — | Link back to Overview / Attack Lab / Findings |
 
 ### Query parameters supported inside hashes
 
@@ -68,14 +67,16 @@ strings are parsed into `state.route.query`; all ids in links are
 
 ### Global chrome
 
-- **Sidebar**: brand logo/wordmark, grouped navigation (Operations / Intelligence /
-  System), live badges for running testnets, vector catalog size, active runs,
-  findings (hot when critical > 0), evidence; system-status pill + version + MCP
-  hint. Collapses to an icon rail at ≤1120 px; becomes an off-canvas drawer with
-  scrim + hamburger at ≤760 px.
-- **Topbar**: breadcrumbs (`LOOPHOLE › …`), global search with `/` shortcut, live
-  testnet indicator chip (links to `#/testnet`), SSE live dot/label, refresh
-  button (`R`), "New run" button.
+- **Sidebar**: `Loophole` wordmark + `Freenet Security Workbench` subtitle, grouped
+  navigation (Overview, Test network, Contracts, Attack lab, Agent runs / Findings,
+  Evidence, Graph explorer, Skills library, Reports / Settings), live badges for
+  running testnets, vector catalog size, active runs, findings (hot when critical >
+  0), evidence; system-status pill + version + MCP hint. Collapses to an icon rail
+  at ≤1120 px; becomes an off-canvas drawer with scrim + hamburger at ≤760 px.
+- **Topbar**: breadcrumbs (`Loophole › …`), global search with `/` shortcut, live
+  testnet indicator chip (links to `#/testnet`), SSE live dot/label, **theme toggle**
+  (sun/moon; light/dark, persisted `loophole.theme`, follows OS until chosen),
+  refresh button (`R`), "New run" button.
 - **Global search**: quick-jump list on empty focus; searches findings (code/title/
   id/target), vectors (id/code/name/summary/tags/targets) and runs (id/goal/status/
   vectors) from cached `GET /api/findings`, `/api/vectors`, `/api/runs?limit=100`
@@ -91,42 +92,60 @@ strings are parsed into `state.route.query`; all ids in links are
 
 ## 2. Design system
 
-**Aesthetic:** dark offensive-security mission control — near-black navy canvas,
-subtle blueprint grid + cyan/violet aurora glows, monospace technical labels and
-IDs, cyan/violet signal accents, amber/orange/red severity. No stock Bootstrap
-look; intentional product chrome (radar hero, status telemetry, evidence-first
-language).
+**Aesthetic:** flat enterprise security console — matte neutral surfaces, one desaturated teal
+accent (replacing the earlier neon cyan/violet pairing), muted semantic severity tones, thin
+1 px borders, 4–8 px radii, no gradients/glows/blur/pulse animations. Monospace-first typography
+(system UI sans for prose). The overview keeps a compact, static coverage radar as the only
+decorative data graphic; everything else is status strips, KPIs and tables.
 
-### Tokens (`web/style.css` `:root`)
+### Themes
 
-| Token | Value | Use |
-| --- | --- | --- |
-| `--bg`, `--bg-2` | `#05070d`, `#070b13` | Canvas / layered dark |
-| `--panel`, `--panel-2`, `--panel-3` | `#0b1220`, `#0e1729`, `#131f37` | Cards, inputs, raised surfaces |
-| `--line`, `--line-2`, `--line-3` | `rgba(126,160,230,.13 / .22 / .34)` | Hairlines and borders |
-| `--text`, `--text-2`, `--muted`, `--dim` | `#eaf0fb`, `#b9c5dc`, `#7e8dab`, `#5c6985` | Type hierarchy |
-| `--cyan`, `--cyan-2` | `#22d3ee`, `#67e8f9` | Primary signal, links, active nav |
-| `--violet`, `--violet-2` | `#8b5cf6`, `#a78bfa` | Secondary signal, planner/agents |
-| `--pink` | `#e879f9` | Signature-spoofing class, gradient tips |
-| `--red`, `--red-2` | `#fb5570`, `#ff8ba0` | Critical severity, errors, destructive |
-| `--orange`, `--orange-2` | `#fb923c`, `#fdba74` | High severity |
-| `--amber`, `--amber-2` | `#fbbf24`, `#fde68a` | Medium severity, warnings, paused |
-| `--green`, `--green-2` | `#34d399`, `#6ee7b7` | Live/connected/completed/confirmed |
-| `--blue`, `--blue-2` | `#60a5fa`, `#93c5fd` | Low severity, evidence |
-| `--gray` | `#94a3b8` | Info, neutral chips |
-| `--font-sans` | `"Inter", "Segoe UI", system-ui, …` | Body/UI (system stack only — no downloads) |
-| `--font-mono` | `"JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, …` | Kickers, IDs, hashes, labels |
-| `--radius-sm/--radius/--radius-lg` | `8 / 13 / 18 px` | Inputs, cards, panels/modals |
-| `--sidebar-w` | `246 px` (`74 px` rail at 761–1120 px, `0` margin on mobile) | Shell |
-| `--topbar-h` | `64 px` (`58 px` mobile) | Sticky topbar |
-| `--ease` | `cubic-bezier(.22,.61,.36,1)` | Transitions |
-| `--shadow-panel`, `--shadow-pop` | layered dark shadows + inset highlight | Depth |
+- `data-theme="light" | "dark"` on `<html>`. The default follows `prefers-color-scheme` (an
+  inline script in `web/index.html` sets it before first paint to avoid a flash); the top-bar
+  sun/moon button toggles and persists the explicit choice in `localStorage` under
+  `loophole.theme`.
+- `applyTheme()` / `toggleTheme()` / `syncThemeUi()` in `app.js` update `data-theme`,
+  `color-scheme`, `<meta name="theme-color">` and the toggle's icon/aria-label. While the user
+  has not chosen a theme, OS changes are followed live.
+- Both themes are defined with CSS custom properties only: dark values on `:root`, light
+  overrides on `[data-theme="light"]`. Legacy token names (`--cyan*`, `--violet*`, `--pink*`)
+  remain as aliases to teal/slate tokens so existing component rules keep working; JS colors
+  (`SEV_META`, `GRAPH_KINDS`, donut segments) use `var(--sev-*)` / `var(--graph-*)`.
+
+### Tokens (`web/style.css` `:root` + `[data-theme="light"]`)
+
+| Token | Dark | Light | Use |
+| --- | --- | --- | --- |
+| `--bg`, `--bg-2` | `#0a0d11`, `#0d1116` | `#f4f5f6`, `#eceef0` | Canvas / layered background |
+| `--panel`, `--panel-2`, `--panel-3` | `#11151b`, `#151a21`, `#1b222b` | `#ffffff`, `#f7f8f9`, `#eef0f2` | Panels, cards, insets, raised |
+| `--surface-base`, `--surface-float`, `--surface-inset` | `#0c1016`, `#12171e`, `#0b0f14` | `#f0f2f4`, `#ffffff`, `#f7f8f9` | Flat fills for legacy rules/popovers/code |
+| `--line`, `--line-2`, `--line-3` | `#222a33`, `#2d3742`, `#3c4855` | `#d9dee3`, `#c4cbd2`, `#a9b2bb` | Hairlines, control borders, hover borders |
+| `--text`, `--text-2`, `--text-strong` | `#e4e8ed`, `#bfc7d0`, `#f4f6f8` | `#1a1f25`, `#333b44`, `#0c1116` | Body, secondary, headings/hover |
+| `--muted`, `--dim` | `#8a95a1`, `#78838f` | `#5b6570`, `#6b7480` | Labels/meta (~4.5:1+ on panels) |
+| `--accent`, `--accent-strong`, `--accent-text` | `#2a7f76`, `#24756d`, `#7cc4ba` | `#0f6b62`, `#0b5a53`, `#0f6b62` | Primary buttons/fills, hover, links/active text |
+| `--accent-bg`, `--accent-border` | teal `10% / 32%` | teal `8% / 28%` | Active nav, soft tints |
+| `--accent-2`, `--accent-2-text` | `#6f8794`, `#9db4c0` | `#4a6270`, `#3f5a66` | Secondary slate accent (replaces violet) |
+| `--red`, `--orange`, `--amber`, `--green`, `--blue`, `--gray` | muted semantic tones; `*-2` text variants | darker AA-safe variants; `*-2` text variants | Severity/status; `--sev-*` aliases |
+| `--graph-*` | 13 muted node colors + `--graph-edge`, `--graph-halo` | darker equivalents | Graph nodes/edges/labels in both themes |
+| `--font-mono` | `"JetBrains Mono", "IBM Plex Mono", "DejaVu Sans Mono", ui-monospace, …` | same | Default UI font (body, nav, tables, controls, labels, titles) |
+| `--font-sans` | `ui-sans-serif, system-ui, -apple-system, …` | same | Prose only (`.md`, page/panel subs, summaries) |
+| `--radius-sm/--radius/--radius-lg` | `3 / 5 / 7 px` | same | Controls, cards/lists, panels |
+| `--sidebar-w`, `--topbar-h` | `232 px`, `52 px` | same | Shell |
+| `--shadow-panel`, `--shadow-pop` | none; flat popover shadow + border | same | Enterprise flat depth |
+| `--ease` | `cubic-bezier(.2,.6,.35,1)` | same | Short hover/state transitions |
 
 Severity tones (`sev-critical/high/medium/low/info`), pill tones
-(`red/orange/amber/green/cyan/violet/pink/blue/gray`), class-code tones
-(`cc-*`), evidence-kind tones (`ek-*`), graph-kind colors (`GRAPH_KINDS` in JS)
-and run/testnet/agent/intent/finding status tones are centralized in the first
-~150 lines of `app.js` and matching CSS classes.
+(`red/orange/amber/green/cyan/violet/pink/blue/gray`), class-code tones (`cc-*`),
+evidence-kind tones (`ek-*`), graph-kind colors (`--graph-*`, `GRAPH_KINDS` in JS) and
+run/testnet/agent/intent/finding status tones are centralized in the token blocks and the first
+~150 lines of `app.js`. `--cyan*`, `--violet*` and `--pink*` are aliases only (teal/slate), so the
+old neon palette is gone while legacy component selectors remain compatible.
+
+**Legacy vs enterprise layer.** `web/style.css` keeps the original component layout rules
+(useful for the dense page-specific grids), with hard-coded colors rewritten to tokens, and ends
+with an `ENTERPRISE THEME` section that overrides the glossy layer (flat panels/buttons, no
+aurora/grid/glass, static radar, compact type/spacing, theme-aware graph/table states). When
+adding components, prefer the tokens and append to that section.
 
 ### Component inventory
 
@@ -140,24 +159,26 @@ and run/testnet/agent/intent/finding status tones are centralized in the first
   warn/bad/idle), `.spinner`, `.sk` skeletons, `.empty`, `.alert`, `.kv`,
   `.table-wrap table.data`, `.form-*` fields/inputs/selects/textarea/checkbox/
   segmented/radio-cards, `.tabs`-style toggles, `.toast`.
-- **Feature components**: hero/radar, stat cards, donut, coverage cards,
-  how-it-works steps, event feed, system rows, finding cards/table, evidence
+- **Feature components**: `.overview` (status strip `.overview-status`/`.ov-item`,
+  command hints, static `.radar`, readout `.ov-readout`), KPI stat cards, donut,
+  coverage cards, event feed, system rows, finding cards/table, evidence
   tiles/cards/gallery/viewer, vector cards/picker, intent timeline, agent tabs,
   transcript event rows, mini graph, full graph SVG (`.gnode`, `.gedge`), markdown
   (`md`), skill cards, report list/preview/CSV table, settings sections/health/
-  API list, logs drawer, state modal, smoke results.
+  API list, logs drawer, state modal, smoke results. `.hero`/`.how-*` rules remain
+  only as the overridden legacy layer.
 
 ### Layout & breakpoints
 
 | Breakpoint | Behavior |
 | --- | --- |
-| ≥1321 px | 6 stat cards, 2-col dashboard grids, 3-col coverage, 5-col how-it-works |
-| ≤1320 px | stat cards 3-up, run stats 3-up, coverage 2-up, how-it-works 3-up |
-| ≤1180 px | dashboard rows stack, finding detail side stacks, settings side moves below, reports 280 px list, skills 250 px TOC |
+| ≥1321 px | 6 KPI cards, 2-col dashboard grids, 3-col coverage, 2-col overview (main + radar side) |
+| ≤1320 px | stat cards 3-up, run stats 3-up, coverage 2-up |
+| ≤1180 px | overview stacks (radar side below the copy), dashboard rows stack, finding detail side stacks, settings side moves below, reports 280 px list, skills 250 px TOC |
 | 761–1120 px | **icon-rail sidebar** (74 px) with title tooltips |
 | ≤1020 px | run detail single column, graph stage moves first (canvas → inspector → filters), testnet form wraps, report list scrolls horizontally, skill TOC below article |
-| ≤900 px | hero visual hidden, stat cards 2-up, findings cards single column, breadcrumbs collapse to current |
-| ≤760 px | **off-canvas sidebar** + hamburger + scrim; shell margin 0; mobile topbar; bottom-sheet modals; 1-col forms; 2-col testnet form; mobile graph canvas 60vh; toasts become bottom banners |
+| ≤900 px | stat cards 2-up, findings cards single column, breadcrumbs collapse to current |
+| ≤760 px | **off-canvas sidebar** + hamburger + scrim; shell margin 0; mobile topbar; bottom-sheet modals; 1-col forms; 2-col testnet form; mobile graph canvas 58vh; toasts become bottom banners |
 | ≤560 px | 2-col stats, coverage grid compact (wrapping labels), compact save bar (discard hidden), hidden testnet chip, modal-style search popover, run evidence wraps |
 | print | chrome/overlays hidden; panels/findings/vectors flattened to light print styling |
 
@@ -167,8 +188,12 @@ tables scroll inside `.rep-csv-wrap`.
 
 ### Motion & accessibility
 
-- Small reveal animations, radar sweep/blips, shimmer skeletons, live-dot pulses;
-  all disabled under `prefers-reduced-motion: reduce`.
+- The enterprise theme is **static**: no reveal/shimmer/pulse/radar-sweep animations, no glow,
+  no blur, no gradient chrome. Only short (0.12–0.2 s) hover/border/opacity transitions, the
+  functional refresh spinner and modal/drawer opacity/transform remain; all are disabled under
+  `prefers-reduced-motion: reduce`. The overview radar is a fixed, muted graphic.
+- Theme colours are AA-checked for the primary pairs (dark accent buttons 4.8:1, body text
+  14.9:1; light accent buttons 6.4:1, muted text 5.9:1); `--dim` is kept ≥4.4:1 on panels.
 - Route changes scroll instantly to top; markdown TOC uses explicit smooth
   `scrollIntoView`. (Do **not** set `html { scroll-behavior: smooth }` — it makes
   programmatic route scrolls animate and breaks pointer targeting mid-scroll.)
@@ -341,7 +366,7 @@ Unknown kinds fall back to a generic terminal row.
 
 | Page | On SSE | Fallback / polling |
 | --- | --- | --- |
-| Dashboard | New event prepended to the live feed; sections (hero, stats, donut, coverage, runs, findings, status) re-fetched after 900 ms debounce; feed DOM not re-ordered | 20 s fetch; refresh on tab visible |
+| Dashboard | New event prepended to the live feed; sections (overview, stats, donut, coverage, runs, findings, status) re-fetched after 900 ms debounce; feed DOM not re-ordered | 20 s fetch; refresh on tab visible |
 | Testnet | `testnet`/`log`/`instance`/`contract` → reload list after 500 ms | Auto-reload every **1.3 s while any testnet is `starting`**, else 8 s; plus explicit refresh |
 | Contracts | none | Manual refresh; contract/instance events update shell counts |
 | Attack Lab | `finding`/`run`/`agent_event` → reload vectors after 1.2 s (proven/finding counts) | Explicit refresh |
@@ -378,6 +403,7 @@ preferences, last vector result. Nothing sensitive is stored.
 
 `localStorage` keys (best-effort, wrapped in try/catch):
 
+- `loophole.theme` — `light` | `dark` (unset → follow `prefers-color-scheme`)
 - `loophole.findingsView` — `cards` | `table`
 - `loophole.evidenceView` — `list` | `grid`
 
@@ -449,30 +475,26 @@ Things worth keeping in mind (or tightening server-side):
 
 ## 7. Verification
 
-The UI was exercised in headless Chromium via Playwright at 1440×1000, 1024×900
-(icon rail), 820×900 and 390×844 (mobile):
+Exercised in headless Chromium (Playwright) against the real release server:
 
-- **Mock API suite** (fixture server implementing `docs/API.md` + real skill
-  markdown): **79/79** and **97/97** checks across every page, modal, form,
-  viewer, SSE toast/auto-refresh, triage, graph pan/zoom/select/filter, search,
-  keyboard shortcuts, defensive 404s and mobile overflow — zero console/page
-  errors.
-- **Real server** (built `target/debug/freenet-loophole`, 30 vectors / 25 skills / 12
-  seed findings / 11 artifacts): **38/38** UI checks with the current static files
-  proxied over the real API — dashboard, vectors, findings, evidence viewer,
-  graph → finding navigation, skills, report generation + 29 KB markdown preview,
-  settings PUT, testnet empty state, mobile.
-- **Real end-to-end** with a live 3-node testnet: **21/21** checks — real smoke
-  test, real contract import via the UI (verified 3-node hosting), live state
-  read, real vector execution from the Attack Lab (Exploit proven, finding
-  recorded, observations/root cause shown, run link, inline banner), real run
-  page (13 events, 1 finding, 7 evidence, graph mini-map) and dashboard update —
-  zero console/page errors.
-- **Real-time toasts** verified against real SSE: "Testnet online", "High ·
-  FDA-C-04" finding, and "Run completed" all rendered from live events.
-- Mobile checks: no horizontal overflow at 390 px on any page; off-canvas
-  navigation, bottom-sheet run modal, hamburger menu, graph canvas-first ordering
-  and readable scrollable tables verified.
+- **Both themes across all pages** — overview, findings, evidence, attack lab, testnet, graph,
+  skills, reports, settings and contracts at 1600×1100 in dark and light: **zero console/page
+  errors**, no old-brand strings, charts/graph/severity colours resolved from theme tokens.
+- **Theme toggle** — click switches `data-theme`, icon/aria-label and `<meta name="theme-color">`
+  and persists `loophole.theme` across reload; an unset preference follows
+  `prefers-color-scheme` (verified with dark and light emulation).
+- **Interactions** — overview command copy + toast, global search (`/` + query, grouped
+  results), new-run modal (vector picker, forms), finding detail (severity tint, timeline,
+  evidence gallery), evidence viewer modal (preview/raw/hex), testnet logs drawer, skills grid
+  and skill detail.
+- **Mobile** — 390×844: no horizontal overflow (`scrollWidth == innerWidth`), off-canvas
+  navigation with scrim, stacked overview, 2-col KPI rail, mobile topbar with theme toggle,
+  bottom-sheet modals.
+- **Server tests** — `cargo test --lib`: 59 passed, 0 failed, 3 ignored; `node --check web/app.js`;
+  release build embeds the UI (`include_str!`).
+- Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
+  pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
+  tokens, overview markup and copy only.
 
 ---
 
@@ -492,10 +514,12 @@ The UI was exercised in headless Chromium via Playwright at 1440×1000, 1024×90
    through `api.get/post/put/patch/del`); wrap failing optional calls with
    `.catch(() => [])` so partial data still renders; escape everything with
    `esc()`.
-4. **New component styles**: add tokens/classes near related sections in
-   `style.css`; reuse `.panel`, `.pill`, `.chip`, `.btn`, `.empty`, `.kv`, `.md`.
-   Add responsive rules in the existing breakpoint blocks and verify at 390 px
-   with `document.documentElement.scrollWidth <= innerWidth`.
+4. **New component styles**: use the tokens (never raw colours) so both themes work;
+   add classes in the `ENTERPRISE THEME` section at the end of `style.css` (or extend the
+   token blocks), reuse `.panel`, `.pill`, `.chip`, `.btn`, `.empty`, `.kv`, `.md`. If the
+   component is injected from JS, use `var(--token)` (works in SVG attributes and inline
+   styles). Add responsive rules in the enterprise breakpoint block and verify at 390 px with
+   `document.documentElement.scrollWidth <= innerWidth` in dark and light.
 5. **No build step**: edit files, `node --check web/app.js`, rebuild the Rust
    binary, and reload. For fast iteration you can serve `web/` statically and
    proxy `/api` + `/mcp` to a running server (SSE must be streamed through, not

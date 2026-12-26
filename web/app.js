@@ -1,6 +1,8 @@
 /* ==========================================================================
    freenet-loophole — embedded web console (dependency-free SPA)
    --------------------------------------------------------------------------
+   Enterprise theme: flat surfaces, dense monospace-first UI, light + dark
+   themes with a persisted toggle (localStorage `loophole.theme`).
    Sections:
      1. constants + utilities
      2. API client, state, toast / modal / drawer / confirm
@@ -28,11 +30,11 @@ const FINDING_STATUSES = ['open', 'confirmed', 'fixed', 'false_positive'];
 const RUN_STATUSES = ['queued', 'planning', 'running', 'paused', 'completed', 'failed', 'cancelled'];
 
 const SEV_META = {
-  critical: { label: 'Critical', color: '#fb5570', tone: 'red' },
-  high: { label: 'High', color: '#fb923c', tone: 'orange' },
-  medium: { label: 'Medium', color: '#fbbf24', tone: 'amber' },
-  low: { label: 'Low', color: '#60a5fa', tone: 'blue' },
-  info: { label: 'Info', color: '#94a3b8', tone: 'gray' },
+  critical: { label: 'Critical', color: 'var(--sev-critical)', tone: 'red' },
+  high: { label: 'High', color: 'var(--sev-high)', tone: 'orange' },
+  medium: { label: 'Medium', color: 'var(--sev-medium)', tone: 'amber' },
+  low: { label: 'Low', color: 'var(--sev-low)', tone: 'blue' },
+  info: { label: 'Info', color: 'var(--sev-info)', tone: 'gray' },
 };
 
 // Mirrors VectorClass::label()/code() in src/model.rs.
@@ -102,21 +104,21 @@ const EVIDENCE_KIND_META = {
 };
 
 const GRAPH_KINDS = {
-  run: { label: 'Run', color: '#a78bfa', r: 10 },
-  goal: { label: 'Goal', color: '#e879f9', r: 11 },
-  intent: { label: 'Intent', color: '#22d3ee', r: 8 },
-  agent: { label: 'Agent', color: '#38bdf8', r: 7 },
-  fact: { label: 'Fact', color: '#fbbf24', r: 6 },
-  finding: { label: 'Finding', color: '#fb5570', r: 11 },
-  evidence: { label: 'Evidence', color: '#60a5fa', r: 6 },
-  vector: { label: 'Vector', color: '#f472b6', r: 8 },
-  testnet: { label: 'Testnet', color: '#34d399', r: 9 },
-  node: { label: 'Node', color: '#2dd4bf', r: 6 },
-  contract: { label: 'Contract', color: '#f59e0b', r: 8 },
-  instance: { label: 'Instance', color: '#fb923c', r: 8 },
-  skill: { label: 'Skill', color: '#c4b5fd', r: 7 },
+  run: { label: 'Run', color: 'var(--graph-run)', r: 10 },
+  goal: { label: 'Goal', color: 'var(--graph-goal)', r: 11 },
+  intent: { label: 'Intent', color: 'var(--graph-intent)', r: 8 },
+  agent: { label: 'Agent', color: 'var(--graph-agent)', r: 7 },
+  fact: { label: 'Fact', color: 'var(--graph-fact)', r: 6 },
+  finding: { label: 'Finding', color: 'var(--graph-finding)', r: 11 },
+  evidence: { label: 'Evidence', color: 'var(--graph-evidence)', r: 6 },
+  vector: { label: 'Vector', color: 'var(--graph-vector)', r: 8 },
+  testnet: { label: 'Testnet', color: 'var(--graph-testnet)', r: 9 },
+  node: { label: 'Node', color: 'var(--graph-node)', r: 6 },
+  contract: { label: 'Contract', color: 'var(--graph-contract)', r: 8 },
+  instance: { label: 'Instance', color: 'var(--graph-instance)', r: 8 },
+  skill: { label: 'Skill', color: 'var(--graph-skill)', r: 7 },
 };
-const GRAPH_DEFAULT_STYLE = { label: 'Node', color: '#94a3b8', r: 6 };
+const GRAPH_DEFAULT_STYLE = { label: 'Node', color: 'var(--gray)', r: 6 };
 const GRAPH_KIND_ORDER = ['goal', 'run', 'intent', 'agent', 'finding', 'fact', 'evidence', 'vector', 'contract', 'instance', 'testnet', 'node', 'skill'];
 
 const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report'];
@@ -144,6 +146,42 @@ function storeGet(key, fallback) {
 }
 function storeSet(key, value) {
   try { window.localStorage.setItem(key, String(value)); } catch { /* private mode */ }
+}
+
+// ---- theme (light / dark, persisted; follows the OS until the user chooses) --
+
+const THEME_KEY = 'loophole.theme';
+const THEME_COLORS = { dark: '#0a0d11', light: '#f4f5f6' };
+
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+}
+
+function syncThemeUi() {
+  const theme = currentTheme();
+  const btn = $('#theme-toggle');
+  if (btn) {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    btn.innerHTML = `<svg class="ic"><use href="#i-${theme === 'dark' ? 'sun' : 'moon'}"></use></svg>`;
+    btn.setAttribute('aria-label', `Switch to ${next} theme`);
+    btn.title = `Switch to ${next} theme`;
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', THEME_COLORS[theme] || THEME_COLORS.dark);
+}
+
+function applyTheme(theme, persist = true) {
+  const t = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', t);
+  document.documentElement.style.colorScheme = t;
+  if (persist) {
+    try { window.localStorage.setItem(THEME_KEY, t); } catch { /* private mode */ }
+  }
+  syncThemeUi();
+}
+
+function toggleTheme() {
+  applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
 }
 
 function fmtNum(n) {
@@ -956,7 +994,7 @@ async function openEvidenceViewer(ev) {
       ${sha ? `<span class="copyable"><span class="mono dim" title="${esc(sha)}">blake3 ${esc(shortId(sha, 16))}</span>${copyBtn(sha, 'Copy blake3 hash')}</span>` : ''}
       ${ev.run_id ? `<a class="evv-finding-link" href="#/runs/${enc(ev.run_id)}">${icon('activity')} run ${esc(shortId(ev.run_id, 10))}</a>` : ''}
       ${ev.finding_id ? `<a class="evv-finding-link" href="#/findings/${enc(ev.finding_id)}">${icon('shield')} finding ${esc(shortId(ev.finding_id, 10))}</a>` : ''}
-      <a class="evv-finding-link" href="#/evidence">${icon('archive')} vault</a>
+      <a class="evv-finding-link" href="#/evidence">${icon('archive')} evidence</a>
     </div>`;
   const tabsHtml = `<div class="evv-bar">
       <div class="evv-tabs" role="tablist" aria-label="Evidence views">${tabs.map((t, i) => `<button class="evv-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" data-evv-tab="${t.id}" aria-selected="${i === 0}">${icon(t.icon)}${esc(t.label)}</button>`).join('')}</div>
@@ -1283,7 +1321,7 @@ function miniGraphSVG(nodes, edges, opts = {}) {
     const a = pos.get(e.from);
     const b = pos.get(e.to);
     if (!a || !b) continue;
-    svg += `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(140,175,235,.22)" stroke-width="1"/>`;
+    svg += `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="var(--graph-edge)" stroke-width="1"/>`;
   }
   const order = list.slice().sort((a, b) => graphKindMeta(a.kind).r - graphKindMeta(b.kind).r);
   for (const nd of order) {
@@ -1297,7 +1335,7 @@ function miniGraphSVG(nodes, edges, opts = {}) {
     svg += `<g><title>${esc(m.label)}: ${esc(nd.label || nd.id || '')}</title>`;
     svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${m.color}" fill-opacity="0.24" stroke="${m.color}" stroke-width="1.5"/>`;
     if (showLabel) {
-      svg += `<text x="${p.x.toFixed(1)}" y="${(p.y + r + 9.5).toFixed(1)}" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="7.8" fill="#aebbd3" paint-order="stroke" stroke="rgba(4,7,13,.92)" stroke-width="2.6">${esc(label)}</text>`;
+      svg += `<text x="${p.x.toFixed(1)}" y="${(p.y + r + 9.5).toFixed(1)}" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="7.8" fill="var(--text-2)" paint-order="stroke" stroke="var(--graph-halo)" stroke-width="2.6">${esc(label)}</text>`;
     }
     svg += '</g>';
   }
@@ -1375,7 +1413,7 @@ function triggerRefresh() {
 function crumbsFor(route) {
   const id = route.id;
   switch (route.name) {
-    case 'dashboard': return [{ label: 'Mission control' }];
+    case 'dashboard': return [{ label: 'Overview' }];
     case 'runs': return [{ label: 'Agent runs' }];
     case 'run': return [{ label: 'Agent runs', href: '#/runs' }, { label: id || 'run' }];
     case 'testnet': return [{ label: 'Test network' }];
@@ -1383,7 +1421,7 @@ function crumbsFor(route) {
     case 'vectors': return [{ label: 'Attack lab' }];
     case 'findings': return [{ label: 'Findings' }];
     case 'finding': return [{ label: 'Findings', href: '#/findings' }, { label: id || 'finding' }];
-    case 'evidence': case 'evidenceView': return [{ label: 'Evidence vault' }];
+    case 'evidence': case 'evidenceView': return [{ label: 'Evidence' }];
     case 'graph': return [{ label: 'Graph explorer' }];
     case 'skills': return [{ label: 'Skills library' }];
     case 'skill': return [{ label: 'Skills library', href: '#/skills' }, { label: id || 'skill' }];
@@ -1394,7 +1432,7 @@ function crumbsFor(route) {
 }
 function titleFor(route) {
   switch (route.name) {
-    case 'dashboard': return 'Mission control';
+    case 'dashboard': return 'Overview';
     case 'runs': return 'Agent runs';
     case 'run': return `Run ${shortId(route.id, 14)}`;
     case 'testnet': return 'Test network';
@@ -1402,7 +1440,7 @@ function titleFor(route) {
     case 'vectors': return 'Attack lab';
     case 'findings': return 'Findings';
     case 'finding': return 'Finding';
-    case 'evidence': case 'evidenceView': return 'Evidence vault';
+    case 'evidence': case 'evidenceView': return 'Evidence';
     case 'graph': return 'Graph explorer';
     case 'skills': return 'Skills library';
     case 'skill': return 'Skill';
@@ -1424,22 +1462,22 @@ function updateChrome(route) {
   const crumbs = $('#crumbs');
   if (crumbs) {
     const items = crumbsFor(route);
-    crumbs.innerHTML = `<a class="crumb crumb-root" href="#/" title="Mission control">LOOPHOLE</a>` + items.map((it, i) => {
+    crumbs.innerHTML = `<a class="crumb crumb-root" href="#/" title="Overview">Loophole</a>` + items.map((it, i) => {
       const last = i === items.length - 1;
       const label = it.label === route.id ? shortId(it.label, 16) : it.label;
       return `<span class="crumb-sep" aria-hidden="true">${icon('chevron-right')}</span>${it.href && !last ? `<a class="crumb" href="${esc(it.href)}">${esc(label)}</a>` : `<span class="crumb${last ? ' is-current' : ''}" aria-current="${last ? 'page' : 'false'}">${esc(label)}</span>`}`;
     }).join('');
   }
-  document.title = route.name === 'dashboard' ? 'freenet-loophole // Mission control' : `${titleFor(route)} · freenet-loophole`;
+  document.title = route.name === 'dashboard' ? 'Overview · Loophole' : `${titleFor(route)} · Loophole`;
 }
 
 function renderNotFound(view, route) {
   view.innerHTML = `<div class="notfound reveal">
     <div class="notfound-code">404</div>
-    <div class="notfound-title">Off the map</div>
-    <p class="notfound-text">No console route matches <span class="mono">${esc(route.raw || '#/')}</span>. The target may have moved — pick a destination below.</p>
+    <div class="notfound-title">Page not found</div>
+    <p class="notfound-text">No route matches <span class="mono">${esc(route.raw || '#/')}</span>. Pick a destination below.</p>
     <div class="empty-actions">
-      <a class="btn btn-primary btn-sm" href="#/">${icon('grid')} Mission control</a>
+      <a class="btn btn-primary btn-sm" href="#/">${icon('grid')} Overview</a>
       <a class="btn btn-secondary btn-sm" href="#/vectors">${icon('crosshair')} Attack lab</a>
       <a class="btn btn-secondary btn-sm" href="#/findings">${icon('shield')} Findings</a>
     </div>
@@ -1482,7 +1520,7 @@ async function renderRoute() {
   } catch (err) {
     if (!isCurrent(token)) return;
     console.error('page render failed', err);
-    view.innerHTML = `<div class="panel">${errorState(err, { title: 'This view failed to render', hint: 'The console stays defensive: retry, or navigate to another section.' })}</div>`;
+    view.innerHTML = `<div class="panel">${errorState(err, { title: 'This view failed to render', hint: 'Retry, or navigate to another section.' })}</div>`;
     bindRetry(view, () => renderRoute());
   }
   if (isCurrent(token)) {
@@ -1500,12 +1538,12 @@ function navigate(path) {
 // ---- global search ---------------------------------------------------------
 
 const QUICK_LINKS = [
-  { label: 'Mission control', sub: 'Dashboard, live feed and system status', href: '#/', icon: 'grid' },
+  { label: 'Overview', sub: 'Status, coverage, findings and recent activity', href: '#/', icon: 'grid' },
   { label: 'Attack lab', sub: 'Exploit vector catalog — run real WASM attacks', href: '#/vectors', icon: 'crosshair' },
   { label: 'Agent runs', sub: 'Event-sourced planner / worker runs', href: '#/runs', icon: 'activity' },
   { label: 'Test network', sub: 'Spawn local nodes, import contracts, read logs', href: '#/testnet', icon: 'network' },
   { label: 'Findings', sub: 'Evidence-backed vulnerabilities', href: '#/findings', icon: 'shield' },
-  { label: 'Evidence vault', sub: 'Content-addressed request / response / state blobs', href: '#/evidence', icon: 'archive' },
+  { label: 'Evidence', sub: 'Content-addressed request / response / state blobs', href: '#/evidence', icon: 'archive' },
   { label: 'Graph explorer', sub: 'Asset + exploration graph', href: '#/graph', icon: 'graph' },
   { label: 'Skills library', sub: 'Playbooks and tradecraft', href: '#/skills', icon: 'book' },
   { label: 'Reports', sub: 'Generate and preview deliverables', href: '#/reports', icon: 'file' },
@@ -2121,6 +2159,15 @@ function bindChrome() {
   $('#sidebar-scrim')?.addEventListener('click', closeSidebar);
   $$('.nav-item').forEach((a) => a.addEventListener('click', () => closeSidebar()));
   $('#refresh-btn')?.addEventListener('click', triggerRefresh);
+  $('#theme-toggle')?.addEventListener('click', toggleTheme);
+  try {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    mq.addEventListener?.('change', (e) => {
+      let stored = null;
+      try { stored = window.localStorage.getItem(THEME_KEY); } catch { /* private mode */ }
+      if (!stored) applyTheme(e.matches ? 'light' : 'dark', false);
+    });
+  } catch { /* matchMedia unavailable */ }
   $('#new-run-btn')?.addEventListener('click', () => openCreateRunModal());
 
   const input = $('#search-input');
@@ -2264,7 +2311,7 @@ function donutSVG(items, total, { size = 150, stroke = 16 } = {}) {
   const c = 2 * Math.PI * r;
   const cx = size / 2;
   const nonzero = items.filter((i) => i.count > 0);
-  let segs = `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="rgba(120,160,230,.1)" stroke-width="${stroke}"/>`;
+  let segs = `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="var(--panel-3)" stroke-width="${stroke}"/>`;
   if (total > 0 && nonzero.length) {
     let offset = 0;
     for (const it of nonzero) {
@@ -2278,40 +2325,46 @@ function donutSVG(items, total, { size = 150, stroke = 16 } = {}) {
   return `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="Findings by severity">${segs}</svg>`;
 }
 
-function heroHTML(data) {
+function overviewHTML(data) {
   const c = data.counts;
+  const h = data.health || {};
   const running = c.running_testnets || 0;
-  return `<section class="hero reveal">
-    <div class="hero-copy">
-      <div class="hero-eyebrow">
-        <span class="live-pill"><span class="dot ${running ? 'is-live' : 'is-idle'}"></span>${running} testnet${running === 1 ? '' : 's'} live</span>
-        <span>Freenet offensive console</span><span class="dim">·</span><span>evidence-first</span>
+  const sse = state.sse.connected ? 'live' : (state.sse.status === 'reconnecting' ? 'reconnecting' : 'connecting');
+  return `<section class="overview">
+    <div class="overview-main">
+      <div class="kicker">${icon('grid')} System overview</div>
+      <h1 class="page-title">Overview</h1>
+      <p class="page-sub">Test network, vector coverage, findings and evidence for this workspace — read from the local evidence store.</p>
+      <div class="overview-status">
+        <span class="ov-item"><span class="dot ${h.ok ? 'is-live' : 'is-bad'}"></span>API <b>${h.ok ? `online · v${esc(h.version || APP_VERSION_FALLBACK)}` : 'unreachable'}</b></span>
+        <span class="ov-item">Testnets <b>${fmtNum(running)} running</b></span>
+        <span class="ov-item">Events <b>${esc(sse)}</b></span>
+        <span class="ov-item">Planner <b>${h.llm_configured ? `LLM · ${esc(h.llm_model || 'configured')}` : 'deterministic'}</b></span>
+        <span class="ov-item">Autonomy <b>${esc(autonomyLabel(h.autonomy || 'full'))}</b></span>
+        <span class="ov-item">Uptime <b>${esc(formatUptime(h.uptime_secs))}</b></span>
       </div>
-      <h1 class="hero-title">Prove what breaks.<br><span class="grad">Keep the evidence.</span></h1>
-      <p class="hero-sub">Spin up a multi-node Freenet testnet, run real WASM exploit vectors, and let event-sourced agents turn a goal into evidence-backed findings, a live graph and a report — all from one console.</p>
-      <div class="hero-actions">
-        <a class="btn btn-primary btn-lg" href="#/vectors">${icon('crosshair')} Open Attack Lab</a>
-        <button class="btn btn-secondary btn-lg" type="button" data-hero-action="new-run">${icon('plus')} New agent run</button>
-        <a class="btn btn-ghost btn-lg" href="#/testnet">${icon('network')} Testnet console</a>
+      <div class="overview-actions">
+        <a class="btn btn-primary" href="#/vectors">${icon('crosshair')} Open attack lab</a>
+        <button class="btn btn-secondary" type="button" data-hero-action="new-run">${icon('plus')} New agent run</button>
+        <a class="btn btn-secondary" href="#/testnet">${icon('network')} Test network</a>
       </div>
-      <div class="hero-cmds">
+      <div class="overview-cmds">
         <button class="cmd" type="button" data-copy="freenet-loophole serve --testnet" title="Copy command"><span class="cmd-prompt">$</span> freenet-loophole serve --testnet ${icon('copy')}</button>
         <button class="cmd" type="button" data-copy="freenet-loophole demo" title="Copy command"><span class="cmd-prompt">$</span> freenet-loophole demo ${icon('copy')}</button>
         <a class="cmd" href="/mcp" target="_blank" rel="noopener" title="MCP JSON-RPC endpoint"><span class="cmd-prompt">MCP</span> /mcp ${icon('external')}</a>
       </div>
     </div>
-    <div class="hero-visual" aria-hidden="true">
-      <div class="radar">
+    <div class="overview-side">
+      <div class="radar" aria-hidden="true">
         <span class="radar-ring"></span><span class="radar-ring r2"></span><span class="radar-ring r3"></span>
-        <span class="radar-sweep"></span>
         <span class="radar-blip b1"></span><span class="radar-blip b2"></span><span class="radar-blip b3"></span>
         <span class="radar-core"></span>
       </div>
-      <div class="hero-readout">
-        <span>implemented vectors</span><b>${fmtNum(c.implemented_vectors)}</b>
-        <span>proven exploits</span><b>${fmtNum(c.proven_vectors)}</b>
-        <span>critical findings</span><b class="${c.critical_findings ? 'red' : ''}">${fmtNum(c.critical_findings)}</b>
-        <span>evidence blobs</span><b>${fmtNum(c.evidence)}</b>
+      <div class="ov-readout">
+        <div><span>Implemented vectors</span><b>${fmtNum(c.implemented_vectors)}</b></div>
+        <div><span>Proven exploits</span><b>${fmtNum(c.proven_vectors)}</b></div>
+        <div><span>Critical findings</span><b class="${c.critical_findings ? 'red' : ''}">${fmtNum(c.critical_findings)}</b></div>
+        <div><span>Evidence blobs</span><b>${fmtNum(c.evidence)}</b></div>
       </div>
     </div>
   </section>`;
@@ -2319,11 +2372,11 @@ function heroHTML(data) {
 
 function statsHTML(data) {
   const c = data.counts;
-  const pct = (a, b) => (b > 0 ? Math.max(3, Math.min(100, Math.round((a / b) * 100))) : 0);
+  const pct = (a, b) => (b > 0 && a > 0 ? Math.max(3, Math.min(100, Math.round((a / b) * 100))) : 0);
   const cards = [
-    { href: '#/vectors', icon: 'crosshair', label: 'Attack vectors', value: c.vectors, sub: `<b>${fmtNum(c.implemented_vectors)}</b> implemented · <b>${fmtNum(c.proven_vectors)}</b> proven`, accent: 'cyan', bar: pct(c.proven_vectors, c.vectors || 1) },
+    { href: '#/vectors', icon: 'crosshair', label: 'Vectors', value: c.vectors, sub: `<b>${fmtNum(c.implemented_vectors)}</b> implemented · <b>${fmtNum(c.proven_vectors)}</b> proven`, accent: 'cyan', bar: pct(c.proven_vectors, c.vectors || 1) },
     { href: '#/findings', icon: 'shield', label: 'Findings', value: c.findings, sub: `<b>${fmtNum(c.critical_findings)}</b> critical · <b>${fmtNum(c.confirmed_findings)}</b> confirmed`, accent: 'red', bar: pct(c.confirmed_findings, c.findings || 1), barClass: 'meter-red' },
-    { href: '#/runs', icon: 'activity', label: 'Agent runs', value: c.runs, sub: c.runs ? `<b>${fmtNum(c.active_runs)}</b> active now · event-sourced` : 'none yet — launch your first run', accent: 'violet', bar: pct(c.active_runs, c.runs || 1) },
+    { href: '#/runs', icon: 'activity', label: 'Agent runs', value: c.runs, sub: c.runs ? `<b>${fmtNum(c.active_runs)}</b> active now · event-sourced` : 'none yet — start a run', accent: 'violet', bar: pct(c.active_runs, c.runs || 1) },
     { href: '#/evidence', icon: 'archive', label: 'Evidence', value: c.evidence, sub: 'blake3 content-addressed blobs', accent: 'blue' },
     { href: '#/contracts', icon: 'box', label: 'Contracts', value: c.contracts, sub: `<b>${fmtNum(c.instances)}</b> instance${c.instances === 1 ? '' : 's'} materialized`, accent: 'amber' },
     { href: '#/skills', icon: 'book', label: 'Skills', value: c.skills, sub: `<b>${fmtNum(c.reports)}</b> report${c.reports === 1 ? '' : 's'} generated`, accent: 'green' },
@@ -2332,7 +2385,7 @@ function statsHTML(data) {
       <div class="stat-top"><span class="stat-icon">${icon(s.icon)}</span><span class="stat-label">${esc(s.label)}</span><span class="stat-arrow">${icon('arrow-up-right')}</span></div>
       <div class="stat-value">${fmtNum(s.value)}</div>
       <div class="stat-sub">${s.sub}</div>
-      ${s.bar != null ? `<div class="stat-bar"><div class="meter ${s.barClass || ''}"><span style="width:${s.bar}%"></span></div></div>` : ''}
+      ${s.bar != null && s.bar > 0 ? `<div class="stat-bar"><div class="meter ${s.barClass || ''}"><span style="width:${s.bar}%"></span></div></div>` : ''}
     </a>`).join('')}</div>`;
 }
 
@@ -2341,11 +2394,11 @@ function severityPanelHTML(data) {
   const sevList = SEVERITIES.map((s) => ({ severity: s, count: (data.severity.find((x) => x.severity === s) || {}).count || 0, color: SEV_META[s].color })).filter((x) => x.count > 0 || x.severity !== 'info');
   const hasAny = sevList.some((s) => s.count > 0);
   const max = Math.max(1, ...sevList.map((s) => s.count));
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Exposure profile</div><div class="panel-title">Findings by severity</div><div class="panel-sub">Confirmed and open findings across every run and testnet.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Findings</div><div class="panel-title">Findings by severity</div><div class="panel-sub">Confirmed and open findings across all runs and testnets.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>
     ${hasAny ? `<div class="sev-donut">
       <div class="donut-wrap">${donutSVG(sevList, total)}<div class="donut-center"><div class="donut-total">${fmtNum(total)}</div><div class="donut-label">findings</div></div></div>
       <div class="sev-legend">${sevList.map((s) => `<div class="sev-row"><span class="sev-swatch" style="background:${s.color}"></span><span class="sev-name">${esc(SEV_META[s.severity].label)}</span><span class="sev-bar-track"><span style="width:${Math.round((s.count / max) * 100)}%;background:${s.color}"></span></span><span class="sev-num">${fmtNum(s.count)}</span></div>`).join('')}</div>
-    </div>` : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Proven exploits become findings with root cause, exploit steps and evidence. Launch a vector or an agent run to populate the exposure profile.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true })}`;
+    </div>` : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector or an agent run to populate findings.', actions: [{ label: 'Open attack lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true })}`;
 }
 
 function coveragePanelHTML(data) {
@@ -2354,9 +2407,9 @@ function coveragePanelHTML(data) {
     cov = data.classes.map((c) => ({ class: c.class, label: c.label || classLabel(c.class), total: c.vectors || 0, proven: c.proven || 0, implemented: c.vectors || 0 }));
   }
   if (!cov.length) {
-    return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage matrix</div><div class="panel-title">Vector classes</div></div></div>${emptyState({ iconName: 'crosshair', title: 'No vectors catalogued', text: 'The exploit vector catalog is empty. Check that the server seeded its built-in vectors.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true })}`;
+    return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage</div><div class="panel-title">Vector classes</div></div></div>${emptyState({ iconName: 'crosshair', title: 'No vectors catalogued', text: 'The vector catalog is empty. Check that the server seeded its built-in vectors.', actions: [{ label: 'Open attack lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true })}`;
   }
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage matrix</div><div class="panel-title">Vector classes</div><div class="panel-sub">Exploit coverage per vulnerability class — proven vectors are highlighted; click a class to filter the Attack Lab.</div></div><div class="panel-actions"><a class="view-all" href="#/vectors">Vector catalog ${icon('arrow-right')}</a></div></div>
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage</div><div class="panel-title">Vector classes</div><div class="panel-sub">Proven vectors by vulnerability class — click a class to filter the attack lab.</div></div><div class="panel-actions"><a class="view-all" href="#/vectors">Vector catalog ${icon('arrow-right')}</a></div></div>
     <div class="coverage-grid">${cov.map((c) => {
       const meta = CLASS_META[c.class] || { code: '?', tone: 'gray', label: c.label || c.class };
       const total = Number(c.total || c.vectors || 0);
@@ -2369,24 +2422,6 @@ function coveragePanelHTML(data) {
         <div class="meter ${proven > 0 ? '' : 'meter-slim'}"><span style="width:${pct}%"></span></div>
       </a>`;
     }).join('')}</div>`;
-}
-
-function howItWorksHTML() {
-  const steps = [
-    { n: '01', icon: 'cpu', title: 'Plan', text: 'A goal is mapped to intents by the deterministic planner or an OpenAI-compatible LLM. No key? Deterministic still works.', link: 'Agent runs', href: '#/runs' },
-    { n: '02', icon: 'branch', title: 'Dispatch', text: 'Worker agents execute intents in parallel. Every step is appended to an event log you can pause, resume, fork and replay.', link: 'Create a run', href: '#/runs' },
-    { n: '03', icon: 'crosshair', title: 'Attack', text: 'Real contract WASM is imported onto live testnet nodes and put under exploit vectors with explicit oracles.', link: 'Attack Lab', href: '#/vectors' },
-    { n: '04', icon: 'archive', title: 'Evidence', text: 'Requests, responses, before/after state and notes are captured as blake3 content-addressed blobs.', link: 'Evidence vault', href: '#/evidence' },
-    { n: '05', icon: 'shield', title: 'Findings', text: 'Proven results become findings with root cause, steps and remediation. Graph, reports and skills keep the story straight.', link: 'View findings', href: '#/findings' },
-  ];
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('book')} How it works</div><div class="panel-title">From goal to evidence-backed finding</div><div class="panel-sub">freenet-loophole is an event-sourced pipeline: nothing is claimed without a proof trail.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/skills">${icon('book')} Playbooks</a></div></div>
-    <div class="how-grid">${steps.map((s) => `<div class="how-step">
-      <div class="how-top"><span class="how-icon">${icon(s.icon)}</span><span class="how-num">${s.n}</span></div>
-      <div class="how-title">${esc(s.title)}</div>
-      <div class="how-text">${esc(s.text)}</div>
-      <a class="how-link" href="${esc(s.href)}">${esc(s.link)} ${icon('arrow-right')}</a>
-    </div>`).join('')}</div>
-    <div class="how-foot"><span><b>Every run is event-sourced; every finding is evidence-backed.</b> Drive the same pipeline from the CLI, the REST API or <span class="mono">/mcp</span>.</span><span class="how-foot-links"><a href="#/skills">${icon('book')} Skills library</a><a href="#/graph">${icon('graph')} Graph explorer</a><a href="/mcp" target="_blank" rel="noopener">${icon('code')} MCP tools</a></span></div>`;
 }
 
 function recentRunsPanelHTML(data) {
@@ -2409,8 +2444,8 @@ function recentRunsPanelHTML(data) {
           </tr>`;
         }).join('')}</tbody>
       </table></div>`
-    : emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'A run maps a goal to intents, dispatches parallel workers and records every step. The planner can be deterministic or LLM-backed.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-dash-action="new-run"' }, { label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true });
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('activity')} Agent operations</div><div class="panel-title">Recent runs</div><div class="panel-sub">Event-sourced executions — open one for intent timeline, live transcript and evidence.</div></div><div class="panel-actions"><button class="btn btn-sm btn-secondary" type="button" data-dash-action="new-run">${icon('plus')} New run</button><a class="view-all" href="#/runs">All runs ${icon('arrow-right')}</a></div></div>${body}`;
+    : emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'A run maps a goal to intents, dispatches parallel workers and records every step. The planner can be deterministic or LLM-backed.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-dash-action="new-run"' }, { label: 'Open attack lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true });
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('activity')} Runs</div><div class="panel-title">Recent runs</div><div class="panel-sub">Event-sourced executions — open one for the intent timeline, transcript and evidence.</div></div><div class="panel-actions"><button class="btn btn-sm btn-secondary" type="button" data-dash-action="new-run">${icon('plus')} New run</button><a class="view-all" href="#/runs">All runs ${icon('arrow-right')}</a></div></div>${body}`;
 }
 
 function systemStatusPanelHTML(data) {
@@ -2419,14 +2454,14 @@ function systemStatusPanelHTML(data) {
     ? `<div class="system-list">
         <div class="sys-row"><span class="sys-label">${icon('server')} API server</span><span class="sys-value is-ok"><span class="dot is-live"></span> online · v${esc(h.version || '—')}</span></div>
         <div class="sys-row"><span class="sys-label">${icon('clock')} Uptime</span><span class="sys-value">${esc(formatUptime(h.uptime_secs))}</span></div>
-        <div class="sys-row"><span class="sys-label">${icon('spark')} LLM planner</span><span class="sys-value ${h.llm_configured ? 'is-ok' : 'is-warn'}">${h.llm_configured ? `ready · ${esc(h.llm_model || 'configured')}` : 'not configured — deterministic'}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('cpu')} LLM planner</span><span class="sys-value ${h.llm_configured ? 'is-ok' : 'is-warn'}">${h.llm_configured ? `ready · ${esc(h.llm_model || 'configured')}` : 'not configured — deterministic'}</span></div>
         <div class="sys-row"><span class="sys-label">${icon('lock')} Autonomy policy</span><span class="sys-value">${esc(autonomyLabel(h.autonomy))}</span></div>
         <div class="sys-row"><span class="sys-label">${icon('network')} Active testnets</span><span class="sys-value">${fmtNum(h.active_testnets || 0)} running</span></div>
         <div class="sys-row"><span class="sys-label">${icon('terminal')} Freenet binary</span><span class="sys-value mono" title="${esc(h.freenet_binary || '')}">${esc(truncate(h.freenet_binary || '—', 34))}</span></div>
         <div class="sys-row"><span class="sys-label">${icon('database')} Data dir</span><span class="sys-value mono" title="${esc(h.data_dir || '')}">${esc(truncate(h.data_dir || '—', 34))}</span></div>
       </div>`
     : emptyState({ iconName: 'server', title: 'Health unavailable', text: 'The /api/health endpoint did not respond. The server may still be starting.', inline: true });
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} Control plane</div><div class="panel-title">System status</div></div><div class="panel-actions"><a class="btn btn-sm btn-ghost" href="#/settings">${icon('sliders')} Settings</a></div></div>${body}`;
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} System</div><div class="panel-title">System status</div></div><div class="panel-actions"><a class="btn btn-sm btn-ghost" href="#/settings">${icon('sliders')} Settings</a></div></div>${body}`;
 }
 
 function topFindingsPanelHTML(data) {
@@ -2444,23 +2479,22 @@ function topFindingsPanelHTML(data) {
         <span class="tf-arrow">${icon('chevron-right')}</span>
       </a>`;
     }).join('')}</div>`
-    : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector from the Attack Lab or kick off an agent run — proven exploits land here as evidence-backed findings.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'Start a run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true });
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Latest intelligence</div><div class="panel-title">Top findings</div><div class="panel-sub">Ranked by severity, then recency. Each one links to its evidence.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>${body}`;
+    : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector from the attack lab or start an agent run — proven exploits land here as evidence-backed findings.', actions: [{ label: 'Open attack lab', href: '#/vectors', icon: 'crosshair' }, { label: 'Start a run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true });
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Findings</div><div class="panel-title">Top findings</div><div class="panel-sub">Ranked by severity, then recency.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>${body}`;
 }
 
 function feedPanelHTML() {
-  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} Live telemetry</div><div class="panel-title">Event feed</div><div class="panel-sub">Streaming from <span class="mono">/api/events</span> — agent events, findings, run state and testnet lifecycle.</div></div><div class="panel-actions"><span class="feed-live-tag"><span class="dot ${state.sse.connected ? 'is-live' : 'is-idle'}"></span> SSE</span></div></div><div class="feed" id="dash-feed" aria-live="polite">${feedListHTML()}</div>`;
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} Events</div><div class="panel-title">Event feed</div><div class="panel-sub">Streaming from <span class="mono">/api/events</span> — agent events, findings, run state and testnet lifecycle.</div></div><div class="panel-actions"><span class="feed-live-tag"><span class="dot ${state.sse.connected ? 'is-live' : 'is-idle'}"></span> SSE</span></div></div><div class="feed" id="dash-feed" aria-live="polite">${feedListHTML()}</div>`;
 }
 
 function renderDashboard(view, data) {
   view.innerHTML = `<div class="dash-page">
-    <div id="dash-hero">${heroHTML(data)}</div>
+    <div id="dash-overview">${overviewHTML(data)}</div>
     <div id="dash-stats">${statsHTML(data)}</div>
     <div class="dash-grid">
       <section class="panel reveal" id="dash-sev">${severityPanelHTML(data)}</section>
       <section class="panel reveal" id="dash-cov">${coveragePanelHTML(data)}</section>
     </div>
-    <section class="panel reveal" id="dash-how" style="margin-bottom:16px">${howItWorksHTML()}</section>
     <div class="dash-row">
       <section class="panel reveal" id="dash-runs">${recentRunsPanelHTML(data)}</section>
       <section class="panel reveal" id="dash-sys">${systemStatusPanelHTML(data)}</section>
@@ -2474,7 +2508,7 @@ function renderDashboard(view, data) {
 
 function updateDashboardSections(view, data) {
   const set = (sel, html) => { const el = view.querySelector(sel); if (el) el.innerHTML = html; };
-  set('#dash-hero', heroHTML(data));
+  set('#dash-overview', overviewHTML(data));
   set('#dash-stats', statsHTML(data));
   set('#dash-sev', severityPanelHTML(data));
   set('#dash-cov', coveragePanelHTML(data));
@@ -2490,7 +2524,7 @@ async function pageDashboard(view, token) {
     data = await fetchDashboard();
   } catch (err) {
     if (!isCurrent(token)) return;
-    view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load mission control', hint: 'The server may still be starting. Check that freenet-loophole serve is running, then retry.' })}</div>`;
+    view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load overview', hint: 'The server may still be starting. Check that freenet-loophole serve is running, then retry.' })}</div>`;
     bindRetry(view, () => renderRoute());
     return;
   }
@@ -2537,7 +2571,7 @@ async function pageDashboard(view, token) {
 async function pageTestnet(view, token) {
   const q = (sel) => view.querySelector(sel);
   view.innerHTML = `${pageHead({
-    kicker: 'LAB ENVIRONMENT',
+    kicker: 'NETWORK',
     title: 'Test network',
     sub: 'Spawn an isolated local Freenet network, import real contract WASM, read live state and tail node logs. Attack vectors run against these nodes and every import is verified over WebSocket.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="tn-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/contracts">${icon('box')} Contract library</a>`,
@@ -2586,7 +2620,8 @@ async function pageTestnet(view, token) {
       listEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'network', title: 'No test networks yet', text: 'Spawn a local Freenet network above — one gateway plus N peers on loopback. Then import a contract artifact, read its state and start running attack vectors against it.', inline: false })}</div>`;
       return;
     }
-    const sorted = data.testnets.slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    const rank = (t) => (t.status === 'running' ? 0 : (t.status === 'starting' ? 1 : 2));
+    const sorted = data.testnets.slice().sort((a, b) => rank(a) - rank(b) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
     listEl.innerHTML = sorted.map(testnetCardHTML).join('');
   }
 
@@ -2938,7 +2973,7 @@ async function pageTestnet(view, token) {
 async function pageContracts(view, token) {
   const q = (sel) => view.querySelector(sel);
   view.innerHTML = `${pageHead({
-    kicker: 'CONTRACT LIBRARY',
+    kicker: 'ARTIFACTS',
     title: 'Contracts & artifacts',
     sub: 'Real Calliope and Radica WASM presets plus anything you register. Every artifact exposes its contract key (code hash + params) so it can be materialized on a testnet and attacked by matching vectors.',
     actions: `<button class="btn btn-sm btn-primary" type="button" id="ct-register-btn">${icon('plus')} Register contract</button><button class="btn btn-sm btn-secondary" type="button" id="ct-refresh-btn">${icon('refresh')} Refresh</button>`,
@@ -3063,7 +3098,7 @@ async function pageContracts(view, token) {
   function openRegisterModal() {
     const presets = data.artifacts;
     openModal({
-      kicker: 'CONTRACT LIBRARY',
+      kicker: 'ARTIFACTS',
       title: 'Register contract artifact',
       subtitle: 'Add a real WASM artifact from a built-in preset, a filesystem path or raw base64. It becomes importable on any testnet and attackable by matching vectors.',
       size: 'lg',
@@ -3179,9 +3214,9 @@ async function pageVectors(view, token) {
   let classChips = [];
 
   view.innerHTML = `${pageHead({
-    kicker: 'ATTACK LAB',
+    kicker: 'VECTORS',
     title: 'Exploit vector catalog',
-    sub: 'Each vector is a concrete, oracle-checked attack against real Freenet contracts — not a fuzzer. Run one synchronously or sweep every compatible vector through the agent pipeline.',
+    sub: 'Each vector is a concrete, oracle-checked attack against real Freenet contracts. Run one synchronously or sweep every compatible vector through the agent pipeline.',
     actions: `<button class="btn btn-sm btn-primary" type="button" id="vec-run-all">${icon('play')} <span id="vec-run-all-label">Run all compatible</span></button><button class="btn btn-sm btn-secondary" type="button" id="vec-refresh-btn">${icon('refresh')} Refresh</button>`,
   })}
   <div class="vec-toolbar reveal" id="vec-toolbar">
@@ -3409,7 +3444,7 @@ function openVectorRunModal(vector, opts = {}) {
     const running = testnets.filter((t) => t.status === 'running');
     const defaultTn = running[0] || null;
     const modal = openModal({
-      kicker: 'ATTACK LAB // VECTOR RUN',
+      kicker: 'VECTOR RUN',
       title: vector.name || vector.id,
       subtitle: `${vector.code || vector.id} · ${classLabel(vector.class)} · ${(SEV_META[vector.severity] || SEV_META.info).label}${vector.destructive ? ' · state-mutating' : ''}`,
       size: 'lg',
@@ -3513,7 +3548,7 @@ function renderVectorRunResult(m, vector, res, opts) {
     ${observations.length ? `<div class="run-result-section"><div class="run-result-section-title">Observations</div><ul class="obs-list">${observations.map((o) => `<li>${esc(o)}</li>`).join('')}</ul></div>` : ''}
     ${rootCause ? `<div class="run-result-section"><div class="run-result-section-title">Root cause</div><p>${esc(rootCause)}</p></div>` : ''}
     ${facts.length ? `<div class="run-result-section"><div class="run-result-section-title">Facts recorded</div><ul class="obs-list is-facts">${facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
-    ${evidenceCount ? `<div class="run-result-section"><div class="run-result-section-title">Evidence captured</div><p>${fmtNum(evidenceCount)} content-addressed blob${evidenceCount === 1 ? '' : 's'} recorded for this vector. <a href="#/evidence">Open the evidence vault</a>.</p></div>` : ''}
+    ${evidenceCount ? `<div class="run-result-section"><div class="run-result-section-title">Evidence captured</div><p>${fmtNum(evidenceCount)} content-addressed blob${evidenceCount === 1 ? '' : 's'} recorded for this vector. <a href="#/evidence">Open evidence</a>.</p></div>` : ''}
     ${!proven && !observations.length ? `<div class="run-result-section"><div class="run-result-section-title">No exploit condition observed</div><p>The oracle did not confirm the target condition on this run. Check that the testnet is running, the target contract kind matches, and any required params are set. ${runId ? `<a href="#/runs/${enc(runId)}">Open the run</a> for events.` : ''}</p></div>` : ''}
     <div class="hint">Returned synchronously by <span class="mono">POST /api/vectors/${esc(vector.id)}/run</span>. A single-intent run was created and executed.</div>
   </div>`;
@@ -3548,7 +3583,7 @@ async function pageRuns(view, token) {
   let loaded = false;
 
   view.innerHTML = `${pageHead({
-    kicker: 'AGENT OPERATIONS',
+    kicker: 'RUNS',
     title: 'Agent runs',
     sub: 'Every run is an event-sourced execution: a planner maps the goal to intents, workers execute them in parallel, and findings + evidence are projected from the event log. Pause, resume, cancel or fork at any time.',
     actions: `<button class="btn btn-sm btn-primary" type="button" id="runs-new-btn">${icon('plus')} New run</button><button class="btn btn-sm btn-secondary" type="button" id="runs-refresh-btn">${icon('refresh')} Refresh</button>`,
@@ -3689,7 +3724,7 @@ function openCreateRunModal(opts = {}) {
     const defaultGoal = opts.goal || '';
     const llmReady = !!(health && health.llm_configured);
     const modal = openModal({
-      kicker: opts.bulk ? 'ATTACK LAB // COMPATIBLE SWEEP' : 'AGENT OPERATIONS',
+      kicker: opts.bulk ? 'VECTOR SWEEP' : 'RUN',
       title: opts.bulk ? 'Run compatible vectors' : 'New agent run',
       subtitle: 'Goal → planner → intents → parallel workers → evidence → findings. Every step lands in an event log you can pause, resume, fork and replay.',
       size: 'xl',
@@ -4205,7 +4240,7 @@ async function pageRunDetail(view, token, runId) {
         <div class="run-col-main">
           <section class="panel run-section reveal" id="run-intents-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('list')} Execution plan</div><div class="panel-title">Intent timeline</div><div class="panel-sub">Each intent is dispatched to a worker; outcomes are projected from the event log.</div></div></div><div id="run-intents"></div></section>
           <section class="panel run-section reveal" id="run-findings-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Proven results</div><div class="panel-title">Findings</div></div><div class="panel-actions"><span class="result-count" id="run-findings-count"></span><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div><div id="run-findings"></div></section>
-          <section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Proof trail</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">Vault ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>
+          <section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>
         </div>
         <div class="run-col-side">
           <section class="panel run-section run-agents reveal" id="run-agents-panel">
@@ -4497,7 +4532,7 @@ async function pageFindings(view, token) {
   let classKeys = Object.keys(CLASS_META);
 
   view.innerHTML = `${pageHead({
-    kicker: 'INTELLIGENCE',
+    kicker: 'FINDINGS',
     title: 'Findings',
     sub: 'Evidence-backed vulnerabilities proven against real Freenet contracts. Every finding carries root cause, exploit steps, target, remediation and links to content-addressed evidence.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="findings-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/vectors">${icon('crosshair')} Attack Lab</a>`,
@@ -4627,7 +4662,7 @@ function findingExtras(f) {
 
 function evidenceGalleryHTML(evidence) {
   if (!evidence.length) {
-    return emptyState({ iconName: 'archive', title: 'No evidence linked', text: 'This finding was recorded without evidence rows attached. Check the evidence vault for blobs from the same run.', actions: [{ label: 'Open evidence vault', href: '#/evidence', variant: 'btn-secondary', icon: 'archive' }], inline: true });
+    return emptyState({ iconName: 'archive', title: 'No evidence linked', text: 'This finding was recorded without evidence rows attached. Check the evidence table for blobs from the same run.', actions: [{ label: 'Open evidence', href: '#/evidence', variant: 'btn-secondary', icon: 'archive' }], inline: true });
   }
   return `<div class="ev-gallery">${evidence.map((e) => {
     const km = evidenceKind(e.kind);
@@ -4694,7 +4729,7 @@ async function pageFindingDetail(view, token, findingId) {
         <section class="panel fd-head">
           <div class="fd-title-row">
             <div class="fd-title-main">
-              <div class="kicker kicker--red">${icon('shield')} Finding ${f.code ? esc(f.code) : ''} ${runLink ? `<span class="dim">·</span> <a href="${runLink}" style="color:inherit;text-decoration:underline;text-decoration-color:rgba(251,85,112,.4);text-underline-offset:2px">${esc(shortId(f.run_id, 14))}</a>` : ''}</div>
+              <div class="kicker kicker--red">${icon('shield')} Finding ${f.code ? esc(f.code) : ''} ${runLink ? `<span class="dim">·</span> <a href="${runLink}" style="color:inherit;text-decoration:underline;text-decoration-color:var(--red-border);text-underline-offset:2px">${esc(shortId(f.run_id, 14))}</a>` : ''}</div>
               <h1 class="fd-title">${esc(f.title || f.id)}</h1>
               <div class="fd-meta">
                 ${sevBadge(f.severity)} ${classChip(f.class)} ${findingStatusPill(f.status)} ${pill('confidence: ' + (f.confidence || '—'), 'gray', { iconName: 'spark' })}
@@ -4726,7 +4761,7 @@ async function pageFindingDetail(view, token, findingId) {
               ${extras.facts.length ? `<div class="detail-block-title" style="margin-top:${extras.obs.length ? '12px' : '0'}">${icon('spark')} Facts</div><ul class="obs-list is-facts">${extras.facts.map((o) => `<li>${esc(typeof o === 'string' ? o : safeJson(o))}</li>`).join('')}</ul>` : ''}
             </section>` : ''}
             <section class="panel" id="fd-evidence">
-              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence gallery</div><div class="panel-title">Proof attached to this finding <span class="muted" style="font-weight:500;font-size:12px">· ${ev.length}</span></div><div class="panel-sub">Click Inspect to pretty-print requests/responses, view state hex or render images. Downloads are raw bytes.</div></div><div class="panel-actions"><a class="view-all" href="#/evidence">Evidence vault ${icon('arrow-right')}</a></div></div>
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence gallery</div><div class="panel-title">Evidence attached to this finding <span class="muted" style="font-weight:500;font-size:12px">· ${ev.length}</span></div><div class="panel-sub">Click Inspect to pretty-print requests/responses, view state hex or render images. Downloads are raw bytes.</div></div><div class="panel-actions"><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div>
               ${evidenceGalleryHTML(ev)}
             </section>
           </div>
@@ -4825,7 +4860,7 @@ async function pageFindingDetail(view, token, findingId) {
 }
 
 // ---------------------------------------------------------------------------
-// 6i. Evidence vault
+// 6i. Evidence
 // ---------------------------------------------------------------------------
 
 function evidenceTileHTML(e) {
@@ -4865,9 +4900,9 @@ async function pageEvidence(view, token, openId) {
   let deepLinkOpened = false;
 
   view.innerHTML = `${pageHead({
-    kicker: 'EVIDENCE VAULT',
+    kicker: 'EVIDENCE',
     title: 'Evidence',
-    sub: 'Every claim points at bytes. Requests, responses, before/after state, WASM and notes are content-addressed with blake3 and stored under the data directory — inspect them raw, pretty-printed or as hex.',
+    sub: 'Requests, responses, before/after state, WASM and notes are content-addressed with blake3 and stored under the data directory — inspect them raw, pretty-printed or as hex.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="ev-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/findings">${icon('shield')} Findings</a>`,
   })}
   <div class="filter-bar reveal">
@@ -4908,7 +4943,7 @@ async function pageEvidence(view, token, openId) {
       return;
     }
     if (!items.length) {
-      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No evidence matches these filters', text: 'Try another kind, clear the search, or inspect the full vault.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-ev-clear' }], inline: true })}</div>`;
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No evidence matches these filters', text: 'Try another kind, clear the search, or inspect all evidence.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-ev-clear' }], inline: true })}</div>`;
       return;
     }
     if (state.evidenceView === 'grid') {
@@ -5020,7 +5055,7 @@ async function pageGraph(view, token) {
   let suppressClick = false;
 
   view.innerHTML = `${pageHead({
-    kicker: 'INTELLIGENCE GRAPH',
+    kicker: 'GRAPH',
     title: 'Graph explorer',
     sub: 'The dual graph: assets (testnets, nodes, contracts, instances) and exploration (goals, intents, agents, facts, findings, evidence, vectors). Force-laid client-side with no dependencies — click a node to inspect it.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="graph-refresh-btn">${icon('refresh')} Refresh</button><button class="btn btn-sm btn-ghost" type="button" id="graph-view-runs">${icon('activity')} Runs</button>`,
@@ -5253,7 +5288,7 @@ async function pageGraph(view, token) {
     const showAllLabels = nodes.length <= 34;
     const showEdgeLabels = edges.length <= 44;
     const pos = g.layout;
-    const defs = `<defs><radialGradient id="graph-center-glow" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="rgba(34,211,238,.16)"/><stop offset="100%" stop-color="rgba(34,211,238,0)"/></radialGradient></defs>`;
+    const defs = '';
     let edgeSvg = '';
     for (const e of edges) {
       const a = pos.get(e.from);
@@ -5507,7 +5542,7 @@ async function pageSkills(view, token) {
   let all = [];
 
   view.innerHTML = `${pageHead({
-    kicker: 'TRADE CRAFT',
+    kicker: 'SKILLS',
     title: 'Skills library',
     sub: 'Operator playbooks: concrete preconditions, commands, API calls, evidence requirements, pitfalls and remediation. Skills link to the exploit vectors they exercise.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="skills-reload-btn">${icon('refresh')} Reload skills</button><a class="btn btn-sm btn-ghost" href="#/vectors">${icon('crosshair')} Attack Lab</a>`,
@@ -5719,7 +5754,7 @@ function openReportModal({ runId = '', runGoal = '' } = {}) {
     const runOptions = [`<option value="">All findings (portfolio report)</option>`].concat(runs.map((r) => `<option value="${esc(r.id)}">${esc(truncate(r.goal || r.id, 56))} — ${esc(r.status)}</option>`));
     if (runId && !runs.some((r) => r.id === runId)) runOptions.push(`<option value="${esc(runId)}">${esc(truncate(runGoal || runId, 56))}</option>`);
     const modal = openModal({
-      kicker: 'DELIVERABLES',
+      kicker: 'REPORTS',
       title: 'Generate report',
       subtitle: 'Assemble findings, evidence references and run context into a shareable deliverable. You can preview and download it from the Reports page.',
       size: 'md',
@@ -5817,7 +5852,7 @@ async function pageReports(view, token, reportId) {
   let loaded = false;
 
   view.innerHTML = `${pageHead({
-    kicker: 'DELIVERABLES',
+    kicker: 'REPORTS',
     title: 'Reports',
     sub: 'Generate markdown, JSON or CSV deliverables from findings and runs, preview them inline, then download or hand them off. Reports are persisted under the data directory with a SHA-256 fingerprint.',
     actions: `<button class="btn btn-sm btn-primary" type="button" id="rep-new-btn">${icon('plus')} Generate report</button><button class="btn btn-sm btn-secondary" type="button" id="rep-refresh-btn">${icon('refresh')} Refresh</button>`,
@@ -5899,7 +5934,7 @@ async function pageReports(view, token, reportId) {
     if (fmt === 'md') {
       content = previewTab === 'raw'
         ? `<pre class="rep-raw">${esc(text)}</pre>`
-        : `<div style="padding:22px 24px;border-radius:11px;border:1px solid var(--line);background:rgba(6,10,19,.48)"><div class="md">${renderMarkdown(text)}</div></div>`;
+        : `<div style="padding:16px 18px;border-radius:5px;border:1px solid var(--line);background:var(--surface-inset)"><div class="md">${renderMarkdown(text)}</div></div>`;
     } else if (fmt === 'json') {
       let pretty = text;
       try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch { /* leave as-is */ }
@@ -6019,7 +6054,7 @@ function normalizeRawSettings(raw) {
 async function pageSettings(view, token) {
   const q = (sel) => view.querySelector(sel);
   const headHtml = pageHead({
-    kicker: 'CONTROL PLANE',
+    kicker: 'SETTINGS',
     title: 'Settings',
     sub: 'LLM planner credentials, autonomy policy, testnet defaults and runtime paths. Mutable values are stored in the local database; environment variables provide the fallbacks.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="settings-refresh-btn">${icon('refresh')} Refresh</button>`,
@@ -6090,7 +6125,7 @@ async function pageSettings(view, token) {
           <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Runtime</div><div class="panel-title">Freenet runtime</div><div class="panel-sub">How the server resolves the Freenet binary used to spawn testnet nodes.</div></div></div>
           <div class="settings-grid">
             <div class="field"><label class="field-label" for="set-binary">Freenet binary</label><input class="input mono" id="set-binary" type="text" value="${esc(s.freenet_binary || '')}" placeholder="stdio → PATH lookup" autocomplete="off" spellcheck="false"><p class="hint"><span class="mono">stdio</span> resolves <span class="mono">freenet</span> from <span class="mono">PATH</span>; otherwise a path or binary name is used.</p></div>
-            <div class="field"><label class="field-label">Resolved binary</label><div class="input mono" style="display:flex;align-items:center;height:38px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:rgba(6,10,19,.4);color:var(--text-2)" title="${esc(h.freenet_binary || '')}">${esc(h.freenet_binary || '—')}</div><p class="hint">Reported live by <span class="mono">/api/health</span> — read-only.</p></div>
+            <div class="field"><label class="field-label">Resolved binary</label><div class="input mono" style="display:flex;align-items:center;height:31px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:var(--surface-inset);color:var(--text-2)" title="${esc(h.freenet_binary || '')}">${esc(h.freenet_binary || '—')}</div><p class="hint">Reported live by <span class="mono">/api/health</span> — read-only.</p></div>
           </div>
           <div id="health-card" style="margin-top:6px">${''}</div>
         </section>
@@ -6265,6 +6300,7 @@ async function boot() {
   if (!location.hash || location.hash === '#') {
     try { history.replaceState(null, '', '#/'); } catch { /* noop */ }
   }
+  syncThemeUi();
   bindChrome();
   updateSseUi();
   const route = parseRoute();

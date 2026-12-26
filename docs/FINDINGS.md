@@ -411,18 +411,20 @@ for probes. Key points:
 
 - **End-to-end demo:** `freenet-loophole demo --serve --peers 2` (release binary 18 MB, fresh data
   directory) ran **18/18 executable vectors** through the agent pipeline as run
-  `run_03f7940093b1`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
-  facts, 140 events, and a **175,734-byte** Markdown report (`docs/reports/demo-report.md`;
+  `run_cc7a128c44b7`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
+  facts, 140 events, and a **175,736-byte** Markdown report (`docs/reports/demo-report.md`;
   original under `data/reports/`). The daemon then served the UI with the live 3-node testnet
-  (`tn_cacbd18da2cc`); smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log
+  (`tn_85480a231532`); smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log
   instances hosted on all 3 nodes**.
 - **Seed findings:** 12 additional code-proven/research findings (host FDA-H-01..09, Radica
   R-07/R-08/R-09) are imported as `open`/research-seed, so the UI shows 30 findings total
   (2 critical, 8 high, 8 medium, 5 low, 7 info) without misrepresenting host code proofs as live
   replays.
-- **UI:** headless Chromium (1600x1100) loaded dashboard, findings, attack lab, testnet, graph,
-  skills, reports and run detail with **zero console/page errors** and no old-brand text;
-  screenshots in `docs/screenshots/`. `/api/findings` is 277 KB and `/api/dashboard` 168 KB
+- **UI:** headless Chromium loaded the overview, findings, evidence, attack lab, testnet, graph,
+  skills, reports, settings and contracts pages in **both light and dark themes** (1600x1100),
+  with **zero console/page errors**, no old-brand text and no horizontal overflow. The theme
+  toggle persisted `loophole.theme` across reload; mobile 390x844 had no overflow on overview,
+  findings, run, testnet and settings. `/api/findings` is 277 KB and `/api/dashboard` 168 KB
   (after stripping evidence blobs from stored finding results), both <50 ms.
 - **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)`
   returned FDA-C-02 and FDA-R-07.

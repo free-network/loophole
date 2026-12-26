@@ -3,7 +3,7 @@
 [![CI](https://github.com/free-network/loophole/actions/workflows/ci.yml/badge.svg)](https://github.com/free-network/loophole/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Offensive security workbench for Freenet contracts — with receipts.**
+**Freenet security workbench — test network, exploit vectors, evidence-backed findings.**
 
 `freenet-loophole` boots an isolated multi-node Freenet test network, imports real Calliope and
 Radica contracts, executes an evidence-bound attack catalog against the real WASM on those
@@ -54,9 +54,16 @@ One-command demo + live UI:
 
 ### Screenshots
 
-| Mission control | Findings |
+The UI ships with **light and dark themes** — it follows the OS preference until you toggle it
+from the top bar (persisted under `loophole.theme`).
+
+| Overview — dark | Overview — light |
 | --- | --- |
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Findings](docs/screenshots/findings.png) |
+| ![Overview dark](docs/screenshots/dashboard.png) | ![Overview light](docs/screenshots/dashboard-light.png) |
+
+| Findings — dark | Findings — light |
+| --- | --- |
+| ![Findings dark](docs/screenshots/findings.png) | ![Findings light](docs/screenshots/findings-light.png) |
 
 | Agent run (live evidence) | Attack lab |
 | --- | --- |
@@ -103,8 +110,10 @@ data/reports/          generated markdown / JSON / CSV reports
 - **Evidence-bound findings.** Every finding carries the exact request/response, before/after
   states, hashes, node and testnet, plus root cause, steps and remediation. Negative controls
   and disproven leads are recorded instead of hidden.
-- **Web UI.** Mission-control SPA with live SSE, run timeline, transcripts, attack lab, findings
-  browser, evidence viewer, SVG graph, skills browser and report export.
+- **Web UI.** Dense, monospace-first console with flat enterprise styling, light and dark
+  themes (top-bar toggle, persisted), live SSE, run timeline, transcripts, attack lab, findings
+  browser, evidence viewer, SVG graph, skills browser and report export. The overview replaces
+  the old hero with a status strip, KPIs, a static coverage radar and data tables.
 - **Skills.** 25 `SKILL.md` playbooks (ARTeX-compatible frontmatter) loaded by the agent
   pipeline and readable in the UI. They cover each attack, the testnet harness, state
   engineering, evidence quality, reporting, MCP/API usage and the pipeline itself.
