@@ -61,7 +61,7 @@ pinned tool rootfs), and the latest Freenet source reference:
 ./target/release/freenet-loophole run get <run_id>  # goals, agents, tool calls, approvals
 ./target/release/freenet-loophole tools             # agent tool catalog per role
 ./target/release/freenet-loophole settings set agent_planner_token_budget unlimited
-./target/release/freenet-loophole settings set agent_worker_token_budget 300000
+./target/release/freenet-loophole settings set agent_worker_token_budget 600000
 ./target/release/freenet-loophole subnet status     # sidecar, cluster hash, active runs
 ./target/release/freenet-loophole subnet restart    # apply changed LLM/budget settings now
 ```
@@ -298,14 +298,15 @@ runtime instead of the deterministic planner:
   calls, pending approvals and the live transcript.
 - **Budgets (user-settable, with unlimited).** Two layers, both editable in **Settings → Agent
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
-  - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`,
-    `agent_planner_token_budget`, `agent_worker_token_budget`, and `agent_planner_max_children`
-    (planner concurrency). `unlimited` (or `0`) omits `max_tokens` / lifts the child cap
-    (`max_children = 4294967295`). Planner/worker budgets are carved by subagent-net (a worker
-    gets at most half of the planner's remaining tokens).
-  - *Default run budgets* for new autonomous runs: `agent_default_token_budget`,
-    `agent_default_max_tool_calls`, `agent_default_max_wall_secs`, `agent_default_max_rounds`,
-    `agent_default_max_agents`.
+  - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`
+    (default 150k), `agent_planner_token_budget` (8M), `agent_worker_token_budget` (2M), and
+    `agent_planner_max_children` (planner concurrency, default = default workers).
+    `unlimited` (or `0`) omits `max_tokens` / lifts the child cap (`max_children = 4294967295`).
+    Planner/worker budgets are carved by subagent-net (a worker gets at most half of the planner's
+    remaining tokens).
+  - *Default run budgets* for new autonomous runs: `agent_default_token_budget` (9M),
+    `agent_default_max_tool_calls` (500), `agent_default_max_wall_secs` (3600),
+    `agent_default_max_rounds` (12), `agent_default_max_agents` (12).
   - *Per-run overrides* on `POST /api/runs`, the run form in the UI, and `run start`:
     `token_budget`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `worker_count`
     — **`0` means unlimited** (e.g. `freenet-loophole run start "..." --mode autonomous

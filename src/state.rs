@@ -37,16 +37,16 @@ impl RunControl {
 
 /// Default token budgets for the autonomous-run agent types (override in Settings;
 /// `"unlimited"` omits the limit in the generated cluster HCL).
-pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 120_000;
-pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 800_000;
-pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 200_000;
+pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 150_000;
+pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 8_000_000;
+pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 2_000_000;
 /// Default run-level budgets for autonomous runs (override in Settings or per run;
 /// 0 / None = unlimited).
-pub const AGENT_RUN_TOKENS_DEFAULT: u64 = 1_200_000;
-pub const AGENT_RUN_TOOL_CALLS_DEFAULT: u32 = 150;
-pub const AGENT_RUN_WALL_SECS_DEFAULT: u64 = 1800;
-pub const AGENT_RUN_ROUNDS_DEFAULT: u32 = 8;
-pub const AGENT_RUN_MAX_AGENTS_DEFAULT: u32 = 8;
+pub const AGENT_RUN_TOKENS_DEFAULT: u64 = 9_000_000;
+pub const AGENT_RUN_TOOL_CALLS_DEFAULT: u32 = 500;
+pub const AGENT_RUN_WALL_SECS_DEFAULT: u64 = 3600;
+pub const AGENT_RUN_ROUNDS_DEFAULT: u32 = 12;
+pub const AGENT_RUN_MAX_AGENTS_DEFAULT: u32 = 12;
 
 /// Parse a budget setting: `"unlimited"` (or `none`/`inf`) → `None`, otherwise a
 /// non-negative integer; unset/unparseable falls back to `default`.

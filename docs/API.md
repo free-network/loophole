@@ -179,15 +179,15 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `agent_goals_token_budget` | `120000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
-| `agent_planner_token_budget` | `800000` | Planner tree token budget (workers' budgets are carved out of it) |
-| `agent_worker_token_budget` | `200000` | Worker token budget |
+| `agent_goals_token_budget` | `150000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
+| `agent_planner_token_budget` | `8000000` | Planner tree token budget (workers' budgets are carved out of it) |
+| `agent_worker_token_budget` | `2000000` | Worker token budget |
 | `agent_planner_max_children` | `default_workers` | Planner concurrency limit (`unlimited` → `max_children = 4294967295`) |
-| `agent_default_token_budget` | `1200000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
-| `agent_default_max_tool_calls` | `150` | Default executed tool-call cap |
-| `agent_default_max_wall_secs` | `1800` | Default wall-clock cap (pause time included) |
-| `agent_default_max_rounds` | `8` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
-| `agent_default_max_agents` | `8` | Default total agents incl. goals + planner (`unlimited` = no cap) |
+| `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
+| `agent_default_max_tool_calls` | `500` | Default executed tool-call cap |
+| `agent_default_max_wall_secs` | `3600` | Default wall-clock cap (pause time included) |
+| `agent_default_max_rounds` | `12` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
+| `agent_default_max_agents` | `12` | Default total agents incl. goals + planner (`unlimited` = no cap) |
 
 When a request changes LLM or `agent_*` settings, the workbench regenerates `data/subnet/cluster.hcl`
 and returns an `apply` object (`{restarted, applies, reason?, note?}`); the sidecar is restarted

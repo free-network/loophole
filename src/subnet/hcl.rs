@@ -110,9 +110,9 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
 // Token budgets (per agent type; the workbench's run token budget is enforced
 // separately by the supervisor). The planner budget must be large enough to
 // reserve its workers' budgets out of it.
-pub const GOALS_MAX_TOKENS: u64 = 120_000;
-pub const PLANNER_MAX_TOKENS: u64 = 800_000;
-pub const WORKER_MAX_TOKENS: u64 = 200_000;
+pub const GOALS_MAX_TOKENS: u64 = 150_000;
+pub const PLANNER_MAX_TOKENS: u64 = 8_000_000;
+pub const WORKER_MAX_TOKENS: u64 = 2_000_000;
 
 pub const GOALS_COMPACT_AT: u64 = 48_000;
 pub const PLANNER_COMPACT_AT: u64 = 96_000;
@@ -727,7 +727,7 @@ mod tests {
         // Finite budgets still render max_tokens and hash differently.
         let (finite, _) = sample_opts();
         let f = generate(&finite).unwrap();
-        assert!(f.hcl.contains("budget = { max_tokens = 800000, max_depth = 1, max_children = 3 }"));
+        assert!(f.hcl.contains("budget = { max_tokens = 8000000, max_depth = 1, max_children = 3 }"));
         assert_ne!(gen.hash, f.hash);
     }
 

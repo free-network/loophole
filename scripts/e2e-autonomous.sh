@@ -68,11 +68,11 @@ body="$(jq -nc --arg goal "$GOAL" --arg tn "$TN" --argjson workers "$WORKERS" '{
   worker_count: $workers,
   allow_nix: false,
   network_default: "lab+web",
-  max_tool_calls: 200,
-  max_wall_secs: 900,
-  max_rounds: 8,
-  max_agents: ($workers + 3),
-  token_budget: 1200000
+  max_tool_calls: 0,
+  max_wall_secs: 0,
+  max_rounds: 0,
+  max_agents: 0,
+  token_budget: 0
 }')"
 RUN="$(curl -fsS -X POST "$BASE/api/runs" -H 'content-type: application/json' -d "$body" | jq -r .id)"
 echo "run: $RUN"

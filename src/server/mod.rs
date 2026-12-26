@@ -1886,14 +1886,14 @@ mod tests {
     async fn settings_budget_validation_view_and_restart_refusal() {
         let (state, dir) = temp_state("settings");
         let view = get_settings(State(state.clone())).await.0;
-        assert_eq!(view["settings"]["agent_goals_token_budget"], "120000");
-        assert_eq!(view["settings"]["agent_planner_token_budget"], "800000");
-        assert_eq!(view["settings"]["agent_worker_token_budget"], "200000");
-        assert_eq!(view["settings"]["agent_default_token_budget"], "1200000");
-        assert_eq!(view["settings"]["agent_default_max_tool_calls"], "150");
-        assert_eq!(view["settings"]["agent_default_max_wall_secs"], "1800");
-        assert_eq!(view["settings"]["agent_default_max_rounds"], "8");
-        assert_eq!(view["settings"]["agent_default_max_agents"], "8");
+        assert_eq!(view["settings"]["agent_goals_token_budget"], "150000");
+        assert_eq!(view["settings"]["agent_planner_token_budget"], "8000000");
+        assert_eq!(view["settings"]["agent_worker_token_budget"], "2000000");
+        assert_eq!(view["settings"]["agent_default_token_budget"], "9000000");
+        assert_eq!(view["settings"]["agent_default_max_tool_calls"], "500");
+        assert_eq!(view["settings"]["agent_default_max_wall_secs"], "3600");
+        assert_eq!(view["settings"]["agent_default_max_rounds"], "12");
+        assert_eq!(view["settings"]["agent_default_max_agents"], "12");
         assert_eq!(
             view["settings"]["agent_planner_max_children"],
             state.config.default_workers.to_string()
