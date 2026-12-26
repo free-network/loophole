@@ -1,6 +1,6 @@
 # Plan: autonomous tool-using agent runs on subagent-net + bwrap/Nix toolbox
 
-Status: **implementing (decisions locked; M0 + M1a + M3 surfaces done; M1b/M2 in progress)**. Date: 2026-12-26.
+Status: **implemented and verified end-to-end (live testnet + DeepSeek autonomous run completed, all goals proven, reports generated)**. Date: 2026-12-26.
 Scope: freenet-loophole on Linux (x86_64), NixOS-style host with Nix + bubblewrap.
 **This revision replaces the earlier custom-loop plan: autonomous runs are built on
 `~/plan-ai/subagent-net` (its agent runtime, LLM client, subagents, tools, hooks, approvals,
@@ -21,8 +21,8 @@ Tracked in git on `main` (stage commits, all green at each commit):
 | M1b: `agent-mcp` stdio bridge + `/api/agent/tools*` + tool handlers (`get_freenet_source_path`, `sandbox_exec`, domain, `vector_run`) | `228213b` | **done** — 21 unit tests + ignored real-sandbox test; real-node bridge/gateway test passes; tool lists control 20 / tools 17; stdout JSON-RPC purity fix (`b616227`); per-call cancel endpoint |
 | M2: generated HCL, `subnet dev` sidecar, hub client, supervisor, policy hook, approvals, mirroring | `7c5d027` | **done** — 34 subnet tests (real sidecar + mock-LLM full loop, pause/resume/steer/cancel, recovery, fork, policy, HCL); real-bridge gated test passes |
 | User-settable budgets + unlimited option (agent token budgets, planner children, run budgets; Settings/API/CLI/UI; auto-apply/restart) | `7686636`, `33c2248` | **done** — `unlimited`/`0` semantics; tests for settings parsing, HCL unlimited (`max_tokens` omitted, `max_children = 4294967295`), create_run defaults/overrides; verified live: `settings set agent_* unlimited` regenerates HCL + restarts sidecar, unlimited run caps accepted |
-| Run detail UI decluttered with tabs (Overview / Plan / Findings / Tool calls + workspace / Transcript / Graph) | — | **done** — tool-call inspector (args, status, exit, duration, evidence, sandbox metadata) + read-only workspace browser |
-| Live E2E (real testnet + DeepSeek) + hardening + final clean instance | — | in progress — real runs confirmed 5–9 findings via oracle per run (e.g. `FDA-C-02/C-03/C-04/C-06`, `FDA-R-01/R-07`, controls `N-01/N-02/N-03`), recorded facts/evidence, ran sandbox_exec (lab+web, `/freenet-src`), generated reports; budget defaults sized from those runs (goals 150k / planner 8M / worker 2M; run 9M tokens, 500 calls, 3600s, 12 rounds, 12 agents) and fully user-settable/unlimited. Final unlimited-budget E2E in progress. |
+| Run detail UI decluttered with tabs (Overview / Plan / Findings / Tool calls + workspace / Transcript / Graph) | `521bb18` (+polish) | **done** — tool-call inspector (args, status, exit, duration, evidence, sandbox metadata) + read-only workspace browser; verified with Playwright (tabs switch, 94 tool cards, 38 workspace files, no page errors) |
+| Live E2E (real testnet + DeepSeek) + hardening + final clean instance | — | **done** — see below. Final green run `run_c14d98d5ec50` (scoped goal: Calliope board vectors FDA-C-02/03/04/06) with **unlimited agent token budgets and unlimited run caps**: status **completed**; **7/7 goals proven** (operator root + recon + 4 oracle goals + report goal); **4 oracle-confirmed findings** (`FDA-C-02` critical, `FDA-C-03` medium, `FDA-C-04` high, `FDA-C-06` high; 0 open candidates); 22 facts; 179 tool calls; 6 intents all done; 5.18M tokens; 3 workers; agent-written report in `/workspace/report/calliope_board_report.md` (+ `.json`) and recon note; generated workbench report (`rep_6a8be0909c44`, 97 KB) with goals/proofs/agent tree/tool appendix; no approvals needed; `lab+web` sandbox + `/freenet-src` + `get_freenet_source_path` exercised; report/conversation verified. Earlier runs exercised goals decomposition (7 goals), Radica/thread/control vectors (up to 9 confirmed findings), cancel, steer-free operation, and exposed the budget defaults now tuned and user-settable. |
 
 Locked decisions (from §10): `subnet dev` sidecar; vendored snapshot (MIT, `NOTICE.md`); separate
 goals/planner/worker mixtures; role-scoped control/tools stdio MCP bridges; oracle-only confirmed
@@ -745,3 +745,25 @@ network profiles, approvals, and the oracle-only confirmed-findings rule in READ
 - **Binaries:** freenet/fdev static-pie; fdev `-p/--port`, `--address`, `--node-url`, env
   `WS_API_PORT`; default 7509 → wrappers override.
 - **slirp/pasta:** `slirp4netns 1.3.8`, `passt` in nixpkgs; `/dev/net/tun` present; not tested.
+
+
+## Appendix B — E2E evidence highlights (2026-12-26)
+
+- **Final green run:** `run_c14d98d5ec50` on testnet `tn_1b3f99c563ba` (1 gateway + 2 peers, live), goal
+  "Prove the Calliope board oracle vectors…" → goals agent proposed 7 goals + constraints; planner
+  planned 6 intents and spawned 3 workers; workers ran `sandbox_exec` (network `lab+web`, `/freenet-src`
+  readable, Freenet source check via `get_freenet_source_path`), `vector_run` (FDA-C-02/03/04/06),
+  `record_fact` (22 facts), `workspace_write` (reports/recon), wrote `report/calliope_board_report.md`
+  (20,931 B) and `report/calliope_board_report.json`; planner proved all 7 goals (oracle goals via
+  confirmed findings, recon/report goals via verified evidence + facts); supervisor marked run
+  **completed** with summary. Report `rep_6a8be0909c44` generated (97 KB, all sections incl.
+  `5.1`–`5.5`).
+- **Controls verified live:** `settings set agent_*_token_budget unlimited` → HCL omits `max_tokens`
+  (`budget = { max_depth = 0, max_children = 0 }` / `{ max_depth = 1, max_children = 3 }`) and the
+  sidecar restarts automatically; `POST /api/runs` with `token_budget/max_tool_calls/max_wall_secs/
+  max_rounds/max_agents = 0` (unlimited) accepted; operator `cancel` returned `cancelled` and stopped
+  the tree; earlier runs confirmed `FDA-C-02/C-03/C-04/C-06`, `FDA-R-01/R-07`, and controls
+  `N-01/N-02/N-03` through the oracle.
+- **Budget defaults from measurements:** goals 150k / planner 8M / worker 2M tokens; run defaults 9M
+  tokens, 500 tool calls, 3600 s wall, 12 re-prompts, 12 agents — all overridable per run (API/CLI/UI)
+  or in Settings, with `0`/`unlimited` meaning no cap.
