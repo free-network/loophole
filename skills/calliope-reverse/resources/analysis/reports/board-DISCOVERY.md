@@ -1,0 +1,13 @@
+# Calliope board — discovery summary
+
+- **Params**: `0x01 ‖ owner_pub[32] ‖ utf8(slug)`; `params[1..33]` = ed25519 admin key; `blake3(params)` binds every signature.
+- **State (CBOR)**: `{threads:[{thread:[u8;32], nonce:[u8;16], bump:u64, replies:u64, created_ms:u64, title, preview, thumb:Option<[u8;32]>}], removals:[{thread,bump,at_ms,sig:[u64;64]}], pins:[{thread,pinned,at_ms,sig}]}`. Byte fields are **arrays of ints**, not bstr.
+- **validate_state** → `Ok(Valid|Invalid)` only (never an error string). Rules: threads strictly ascending `(bump,thread)`, no dup id; title ≤120 B, preview ≤300 B, bump ≤2^40; removals ascending `(bump,thread)`, unique by thread, cap 150; pins ascending by thread, unique, cap 150; **no tombstoned thread may still be present**; total state ≤409 600 B. **Signatures are not checked here.**
+- **update_state** never rejects on content: `Delta` and `State` are both **merged** (State is *not* a replacement). Per-entry limit failures, bad signatures, pins for unknown threads are silent no-ops.
+- **Merge**: threads by id (`replies=max`, meta replaced iff incoming bump is greater); removals valid-sig only, first-per-thread kept, and a tombstone deletes the thread entry *and* its pin (a later `threads` delta cannot resurrect it); pins valid-sig only and only for an existing thread, upserted by id (`pinned:false` is stored as an entry); then sort (threads/removals by `(bump,thread)`, pins by thread) and truncate to the last 150 of each.
+- **Output**: update always returns the **full re-serialized state** (idempotent re-application). Only CBOR errors surface: `de/serialization error: delta: Semantic(None, "missing field \`threads\`")` (threads required, removals/pins default).
+- **Signatures** (ed25519 over blake3): `"calliope-board-remove-v1"‖blake3(params)‖thread‖bump_be8‖at_ms_be8`; `"calliope-board-pin-v1"‖blake3(params)‖thread‖pinned(1B)‖at_ms_be8`.
+- **summarize_state** (CBOR): `{threads: map<id,bump>, removed: [id], pins: map<id,at_ms> (both pinned:true and false entries), horizon: "Open"|"OldestRetained"}` — `Open` always observed; `OldestRetained` never emitted.
+- **get_state_delta**: returns `{threads,removals,pins}` = state entries whose **id** is missing from the summary (summary bump values ignored); matching summary → empty delta.
+- **Wasm evidence**: exports 503/502/501/500 → impl funcs 149 (validate), 103 (update/sig), 211 (summary), 210 (delta); strings at 0x1017be–0x101975; caps 150/150/150/409600 in func 149, 120/300/2^40 in func 134.
+- **Artifacts**: `analysis/board/REPORT.md`, `tests/run.sh` (wasm-direct probe harness), `tests/probe.py`, `tests/sigprobe.py`, `tests/vectors/`; reconstruction in `reconstructed/calliope-board/`.

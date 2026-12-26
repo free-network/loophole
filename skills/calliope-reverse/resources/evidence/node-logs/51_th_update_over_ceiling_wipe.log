@@ -1,0 +1,13 @@
+CMD: fdev --port 7535 execute update Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL private/work/th_over_ceiling_delta.cbor
+EXIT: 0
+--- STDOUT ---
+Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL
+  2026-12-26T11:06:13.804081Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL
+    at crates/fdev/src/commands.rs:471
+
+  2026-12-26T11:06:13.849802Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 33
+    at crates/fdev/src/commands.rs:482
+
+
+--- STDERR ---
+

@@ -7,8 +7,8 @@ fonts/images/CDNs and no runtime dependencies.
 | File | Role | Size |
 | --- | --- | --- |
 | `web/index.html` | Document shell, sidebar, topbar, theme bootstrap script, inline SVG icon sprite (61 symbols), inline SVG logo/favicon data URI | ~233 lines / 19 KB |
-| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, responsive rules, print styles, reduced-motion support | ~3,690 lines / 245 KB |
-| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, 14 pages, modals, search | ~6,300 lines / 373 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest components, responsive rules, print styles, reduced-motion support | ~4,040 lines / 270 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, 16 pages (incl. Assets + Asset detail), modals (assets, capture, versions, retests, transcript), search | ~8,750 lines / 520 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -38,12 +38,14 @@ strings are parsed into `state.route.query`; all ids in links are
 | --- | --- | --- | --- |
 | `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
 | `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target, vector codes, steps, started), create-run modal |
-| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations with args/status/exit/duration/evidence/sandbox metadata + read-only workspace browser, Transcript = live agents + transcript (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions |
+| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions |
+| `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
+| `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
 | `#/contracts` | **Contracts & artifacts** | `GET/POST /api/contracts`, `GET /api/instances`, `GET /api/testnets`, `GET /api/contracts/:id/wasm` | Artifact cards (kind/source/hashes/params/WASM/default state), "WASM & state" modal with raw JSON + download, register modal (preset / WASM path / base64 + params/state), instances table, "Import to testnet" deep link |
 | `#/vectors` | **Attack Lab** | `GET /api/vectors`, `POST /api/vectors/:id/run`, `POST /api/runs`, `GET /api/testnets`, `GET /api/instances` | Class chips, search, status filter (all/implemented/proven/unproven), vector cards with severity, class, targets, implemented/proven/state-write chips, expandable description/preconditions/steps/tags/references, per-vector run modal (testnet, instance, node, params JSON), resulting proven/finding/observations inline + persistent banner, "Run all compatible" sweep modal, playbook links |
-| `#/findings` | **Findings** | `GET /api/findings` | Search, severity chips, class + triage-status selects, card/table toggle (persisted), severity stripes, evidence/confidence metadata |
-| `#/findings/:id` | **Finding detail** | `GET /api/findings/:id` (wrapper or flat), `GET /api/vectors` (playbook link), `PATCH /api/findings/:id`, `GET /api/evidence` fallback | Header + triage status select, root cause (markdown), exploit steps, observations & facts, evidence gallery with inspect/download, provenance timeline + source links, remediation, report generation shortcut |
+| `#/findings` | **Findings** | `GET /api/findings`, `GET /api/assets` (asset index) | Search, severity chips, class + triage-status selects, card/table toggle (persisted), severity stripes, evidence/confidence metadata, linked-asset chips (`finding.asset_ids`) |
+| `#/findings/:id` | **Finding detail** | `GET /api/findings/:id` (now includes `assets[]` + `retests[]`), `GET /api/vectors`, `PATCH /api/findings/:id`, `GET /api/evidence` fallback, `POST /api/findings/:id/retests`, `GET /api/retests/:id/transcript`, `POST /api/retests/:id/cancel`, `GET/POST/DELETE /api/assets/:id/findings` | Header + triage status select, root cause (markdown), exploit steps, observations & facts, evidence gallery, **Retests panel** (history cards with mode/status/verdict/summary/negative control/evidence/snapshot; Clean-room retest + Fix retest modals; cancel; transcript modal for clean-room agent; 3.5 s polling while active + SSE refresh), **Linked assets panel** (role pill, version, link/unlink, link-asset modal), provenance, remediation, report generation shortcut |
 | `#/evidence` | **Evidence** | `GET /api/evidence`, `GET /api/evidence/:id/raw` (viewer) | Search, kind chips, list/grid toggle (persisted), raw viewer (pretty JSON/text, image, hex dump, download, copy, run/finding links), deep link opens viewer |
 | `#/evidence/:id` | Evidence + auto-open viewer | same + `GET /api/evidence/:id` | Opens the raw viewer for that blob after the list loads |
 | `#/graph` | **Graph explorer** | `GET /api/graph?run_id=`, `GET /api/runs?limit=100` | Deterministic client-side force layout, SVG canvas with pan/zoom, kind legend with counts/toggles, run filter, hover tooltip, click-to-inspect rail (kind, data JSON, links, incident edges), empty states, live refresh on relevant SSE events |
@@ -51,7 +53,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/skills/:id` | **Skill detail** | `GET /api/skills/:id`, `GET /api/vectors` (related labels) | Safe markdown render, generated TOC with smooth scroll, metadata/path/version, related vector links, category styling, reload |
 | `#/reports` | **Reports** | `GET /api/reports`, `GET /api/reports/:id/download`, `POST /api/reports`, `GET /api/runs?limit=100` | Master/detail: report list, inline preview (markdown rendered / JSON pretty / CSV table) with Raw toggle, download, copy raw, generate modal (title, scope, md/json/csv) |
 | `#/reports/:id` | Reports with a selected report | same | Deep link into a report preview |
-| `#/settings` | **Settings** | `GET/PUT /api/settings`, `GET /api/health` | LLM base URL/model/API key (masked, show/hide, only sent when retyped; environment/`.env` values are the defaults until overridden), autonomy radio cards, testnet/worker defaults, freenet binary + resolved path, sticky save bar with dirty state/discard, health card (live check), API/MCP endpoints, data paths, persisted overrides (secret-masked) |
+| `#/settings` | **Settings** | `GET/PUT /api/settings`, `GET /api/health` | LLM base URL/model/API key (masked, show/hide, only sent when retyped; environment/`.env` values are the defaults until overridden), autonomy radio cards, testnet/worker defaults, freenet binary + resolved path, **agent budgets incl. reverse worker + retester tokens (with unlimited toggles) and the `clean_room_retest` auto-retest select (off / high_critical / all)**, sticky save bar with dirty state/discard, health card, API/MCP endpoints, data paths, persisted overrides |
 | anything else | **404** | — | Link back to Overview / Attack Lab / Findings |
 
 ### Query parameters supported inside hashes
@@ -163,10 +165,15 @@ adding components, prefer the tokens and append to that section.
   command hints, static `.radar`, readout `.ov-readout`), KPI stat cards, donut,
   coverage cards, event feed, system rows, finding cards/table, evidence
   tiles/cards/gallery/viewer, vector cards/picker, intent timeline, agent tabs,
-  transcript event rows, mini graph, full graph SVG (`.gnode`, `.gedge`), markdown
-  (`md`), skill cards, report list/preview/CSV table, settings sections/health/
-  API list, logs drawer, state modal, smoke results. `.hero`/`.how-*` rules remain
-  only as the overridden legacy layer.
+  transcript event rows, **conversation transcript** (`.transcript.is-conversation`,
+  `.transcript-modes`/`.transcript-mode` toggle, `.conv-user` prompt bubbles,
+  `.conv-msg`/`.conv-assistant-md` Markdown blocks, `.conv-call` collapsed tool
+  cards with `.conv-call-body` arguments/result/output sections, `.conv-reason`,
+  `.conv-pre`/`.conv-out-md` output blocks, `.conv-callout` display/reason/error
+  hints, `.conv-evidence` links), mini graph, full graph SVG (`.gnode`, `.gedge`),
+  markdown (`md`), skill cards, report list/preview/CSV table, settings sections/
+  health/API list, logs drawer, state modal, smoke results. `.hero`/`.how-*` rules
+  remain only as the overridden legacy layer.
 
 ### Layout & breakpoints
 
@@ -239,12 +246,31 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 `GET /api/vectors` · `GET /api/vectors/:id` · `POST /api/vectors/:id/run` · `GET /api/vectors/:id/runs` ·
 `GET/POST /api/runs` · `GET /api/runs/:id` · `POST /api/runs/:id/{pause,resume,cancel,fork}` ·
 `GET /api/runs/:id/events?after=&limit=` · `GET /api/runs/:id/transcript` ·
+`GET /api/runs/:id/agents/:agent_id/transcript` ·
 `GET /api/graph?run_id=` ·
 `GET/POST /api/findings` · `GET/PATCH /api/findings/:id` ·
 `GET /api/evidence` · `GET /api/evidence/:id` · `GET /api/evidence/:id/raw` ·
 `GET /api/skills` · `GET /api/skills/:id` · `POST /api/skills/reload` ·
 `GET/POST /api/reports` · `GET /api/reports/:id` · `GET /api/reports/:id/download` ·
 `GET /mcp` (opened in a new tab from the dashboard/API card).
+
+**Contract assets & retests** (added with the asset/retest workstreams; all JSON):
+
+| Method | Path | Used by |
+| --- | --- | --- |
+| GET | `/api/assets` | asset index (findings/run chips), Assets page, pickers |
+| POST | `/api/assets` | register asset modal |
+| GET/PATCH/DELETE | `/api/assets/:id` (`?force=1` on delete) | asset detail, edit, delete |
+| GET/POST | `/api/assets/:id/versions` | versions table, add-version modal |
+| POST/DELETE | `/api/assets/:id/links`, `/api/assets/:id/links/:relation_id` | relations panel |
+| GET | `/api/assets/:id/deployments` | deployments (also in detail) |
+| POST | `/api/assets/capture`, `/api/assets/:id/capture` | capture real-world contract (read-only GET or manual upload) |
+| POST | `/api/assets/import`, `/api/assets/:id/import` | import version/deployment to a lab testnet |
+| GET/POST/DELETE | `/api/assets/:id/findings`, `/api/assets/:id/findings/:finding_id` | asset ↔ finding links |
+| POST | `/api/findings/:id/retests` | Clean-room / Fix retest start |
+| GET | `/api/findings/:id/retests`, `/api/retests?status=&finding_id=&asset_id=&limit=` | retest history (finding page, asset page) |
+| GET | `/api/retests/:id`, `/api/retests/:id/transcript` | retest detail / transcript modal |
+| POST | `/api/retests/:id/cancel` | cancel an active retest |
 
 ### Request bodies sent
 
@@ -371,7 +397,7 @@ Unknown kinds fall back to a generic terminal row.
 | Contracts | none | Manual refresh; contract/instance events update shell counts |
 | Attack Lab | `finding`/`run`/`agent_event` → reload vectors after 1.2 s (proven/finding counts) | Explicit refresh |
 | Runs list | `run`; terminal/finding/spawned `agent_event`; `finding` → reload after 0.9 s | Explicit refresh |
-| Run detail | `agent_event` (matching run) appended live to the transcript and agent tabs; structural agent events + `run`/`intent`/`finding`/`evidence`/`graph` trigger a debounced projection refresh; `run`/`finding` event handlers do not filter by run when `run_id` is absent | Every 1.7 s while non-terminal: when SSE is down, `GET /api/runs/:id/events?after=<last event id>&limit=500`; projection refresh every second tick or when SSE is down; stops when terminal. Refresh on tab visible |
+| Run detail | `agent_event` (matching run) appended live to the Events transcript and agent tabs; structural agent events + `run`/`intent`/`finding`/`evidence`/`graph` trigger a debounced projection refresh; when the Transcript tab is in Conversation mode, `agent_event`/`tool_call`/`tool_result`/`agent`/`run` events also schedule a 350–500 ms debounced transcript refetch for the active agent; `run`/`finding` event handlers do not filter by run when `run_id` is absent | Every 1.7 s while non-terminal: when SSE is down, `GET /api/runs/:id/events?after=<last event id>&limit=500`; projection refresh every second tick or when SSE is down; Conversation mode refetches the active agent's `GET /api/runs/:id/agents/:agent_id/transcript` on each tick while the Transcript tab is visible; stops when terminal. Refresh on tab visible |
 | Findings list | `finding` → reload after 0.55 s | Refresh button |
 | Finding detail | `finding` with same id; `evidence` for same run → reload after 0.65 s | Refresh button / route reload |
 | Evidence | `evidence`/`finding` → reload after 0.7 s | Refresh button |
@@ -384,14 +410,80 @@ Shell status (`refreshShell()`, debounced 1.8 s on `run`/`finding`/`evidence`/
 sidebar status pill, version, topbar testnet chip, and nav badges; on failure it
 falls back to `/api/health` and keeps the last good values.
 
-Run detail transcript behavior: events are appended to the DOM in arrival order;
-the transcript auto-scrolls only when the operator is near the bottom (within
-~56 px); otherwise a "Jump to latest" control appears. Switching agent tabs
-re-renders the transcript from `detail.events`. Each event's JSON `data` is
-available in a collapsible `<details>` (truncated to 4 KB for display).
-Refresh operations preserve locally received events that the projection may not
-yet include, dedupe by event id, and preserve scroll position when the operator
-has scrolled up.
+Run detail transcript behavior: the Transcript panel has a **Conversation /
+Events** toggle (`#run-transcript-mode`) in its header and one agent tab per
+hub agent (`subnet_agents`).
+
+- **Conversation** (default for autonomous runs, i.e. when `detail.subnet_agents`
+  is non-empty; auto-selected once the planner spawns agents if the operator
+  has not toggled the view manually) fetches
+  `GET /api/runs/:id/agents/:agent_id/transcript` and renders the hub
+  `messages` array in order:
+  - `user` messages become prompt bubbles; prompts longer than ~480 chars or
+    12 lines start collapsed as a `<details>` with a one-line preview and
+    expand to the Markdown-rendered prompt (short messages render inline).
+  - `assistant` messages with text render `content` through the safe
+    `renderMarkdown`; `reasoning_content`/`reasoning` (when present) is shown
+    behind a collapsed "Reasoning" `<details>`; `content: null` messages with
+    only tool calls render just their tool cards. A live `partial` streaming
+    string is appended as a streaming assistant block.
+  - Each assistant `tool_calls[]` entry becomes a **collapsed** `<details>`
+    card. Its one-line summary shows a tool icon, the tool name, the label
+    (`_display` from the call arguments, then `ToolCall.display`, then
+    `_reason`, then a one-line `description` argument used by sandbox-style
+    tools, else the tool name), the short `_reason` when a display label is
+    present, status pill, and clock/duration/exit when known. The hub
+    transcript uses provider call ids (`call_00_…`) that normally differ from
+    workbench `ToolCall.call_id` (`call_<hex>`), so a record is matched by
+    `call_id` first and then, for tools whose result embeds it (e.g.
+    `sandbox_exec` results carry `call_id`/`tool_call_id`), by parsing the
+    paired result; otherwise status is inferred from the result text
+    (`error…`, error JSON) or shown as running/no-result. Expanding (lazily
+    filled on toggle) shows `_display`/`_reason` callouts, the remaining
+    arguments as pretty JSON, the paired `tool` message (`tool_call_id`) as
+    output — Markdown when it looks like Markdown, pretty-printed JSON when it
+    parses as JSON, else a scrollable `<pre>` (JSON-looking text that fails to
+    parse, e.g. a truncated 16 KB result, stays raw text rather than being
+    interpreted as Markdown) — error callouts, exit/duration/network metadata
+    and evidence links from the matched record. Output is bounded to 4 KB with
+    a "Show N more chars" button (up to 120 KB), and expanded cards/scroll
+    position survive re-renders (`local.convOpen`, `local.convMore`,
+    `local.convCalls`). Prompt/reasoning open keys are scoped per agent so
+    expanding the planner prompt does not expand a worker prompt.
+  - `tool` messages paired to a call are not rendered separately; unmatched
+    tool messages render as collapsed "tool result" cards.
+  - The active agent is `local.activeAgent`; if it is `all` (or stale) the
+    conversation defaults to the planner agent, else the first agent. In
+    Conversation mode the "ALL" tab is omitted; switching to Events selects
+    `all` and switching back selects the planner/active agent.
+  - If the transcript fetch fails (e.g. sidecar/hub unavailable) the panel
+    shows an error with Retry and "Show events"; new live data arriving in an
+    unchanged render is skipped via a signature hash, so polling does not
+    tear down open cards or jump scroll. `local.transcriptMode` is per-page
+    state (not persisted).
+- **Events** is the raw event log (`detail.events`, SSE-appended): entity
+  rows still render in arrival order, `note`/`completed`/`plan`/`llm_done`
+  messages that look like Markdown are rendered with `renderMarkdown`
+  (others stay escaped `pre-wrap`), and each event's JSON `data` is available
+  in a collapsible `<details>` (truncated to 4 KB). Switching agent tabs
+  re-renders from `detail.events`.
+- Vector/legacy runs (no `subnet_agents`) default to Events; the Conversation
+  mode button is disabled with a tooltip, so they keep working unchanged.
+
+Both modes auto-scroll only when the operator is near the bottom (within
+~56–64 px); otherwise a "Jump to latest" control appears and scroll position is
+preserved across refreshes. Refresh operations preserve locally received events
+that the projection may not yet include and dedupe by event id.
+
+Tool calls tab: `tool_calls[]` cards are collapsed by default. The summary
+line shows the tool icon/name plus the same label fallback (`display` field,
+then `_display`, `_reason`, or `description` parsed from args, else just the
+tool pill); expanding shows
+`_display`/`_reason` callouts, redacted arguments, a `result_excerpt` when the
+backend provides one (bounded), error text, evidence/artifact links, and
+sandbox metadata with noise (empty values, `network: none`, empty egress)
+filtered out. Older runs without `display`/`result_excerpt` fall back to
+`_reason` and simply omit the excerpt section.
 
 ---
 

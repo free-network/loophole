@@ -224,6 +224,42 @@ string_enum!(ApprovalStatus {
 });
 
 // ---------------------------------------------------------------------------
+// Contract-centric asset system (app / utility / blob contracts) + retests
+// ---------------------------------------------------------------------------
+
+string_enum!(AssetKind {
+    App => "app",
+    Utility => "utility",
+    Blob => "blob",
+});
+
+string_enum!(RetestMode {
+    CleanRoom => "clean_room",
+    Fix => "fix",
+    AutoCleanRoom => "auto_clean_room",
+});
+
+string_enum!(RetestStatus {
+    Pending => "pending",
+    Running => "running",
+    Completed => "completed",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+string_enum!(RetestVerdict {
+    Reproduced => "reproduced",
+    Fixed => "fixed",
+    Inconclusive => "inconclusive",
+});
+
+impl RetestStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, RetestStatus::Completed | RetestStatus::Failed | RetestStatus::Cancelled)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test network / contracts
 // ---------------------------------------------------------------------------
 
@@ -360,6 +396,163 @@ pub struct VectorView {
 // Runs, agents, intents, events
 // ---------------------------------------------------------------------------
 
+/// A Freenet contract asset: a logical contract type (app / utility / blob).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Asset {
+    pub id: String,
+    pub name: String,
+    pub kind: AssetKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One version (WASM/code) of an asset: lab preset, reconstructed, real-world, fixed, uploaded.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssetVersion {
+    pub id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// preset | lab | reconstructed | real_world | fixed | uploaded
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub wasm_sha256: String,
+    #[serde(default)]
+    pub code_hash_hex: String,
+    #[serde(default)]
+    pub code_hash_b58: String,
+    #[serde(default)]
+    pub wasm_len: usize,
+    #[serde(default)]
+    pub params_hex: Option<String>,
+    #[serde(default)]
+    pub default_state_hex: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub metadata: Value,
+    pub created_at: String,
+}
+
+/// Typed relation between two assets (app uses utility / utility references blob / related).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssetRelation {
+    pub id: String,
+    pub from_asset_id: String,
+    pub to_asset_id: String,
+    /// uses | references | depends_on | part_of | related
+    pub relation: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: String,
+}
+
+/// A deployment of an asset version: a lab testnet instance or a real-world contract capture.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssetDeployment {
+    pub id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    /// lab | real
+    pub environment: String,
+    #[serde(default)]
+    pub testnet_id: Option<String>,
+    /// Lab ContractInstance db id.
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    /// Real-world contract key / base58 instance id.
+    #[serde(default)]
+    pub contract_key: Option<String>,
+    #[serde(default)]
+    pub params_hex: Option<String>,
+    #[serde(default)]
+    pub state_hash: Option<String>,
+    #[serde(default)]
+    pub state_len: Option<usize>,
+    #[serde(default)]
+    pub node_url: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: String,
+}
+
+/// Link between a finding and an asset/version/deployment.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FindingAsset {
+    #[serde(default)]
+    pub id: String,
+    pub finding_id: String,
+    pub asset_id: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    /// affected | fixed | related
+    #[serde(default)]
+    pub role: String,
+    pub created_at: String,
+}
+
+/// One execution of a finding retest: clean-room re-verification or fix/regression retest.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Retest {
+    pub id: String,
+    pub finding_id: String,
+    pub mode: RetestMode,
+    pub status: RetestStatus,
+    #[serde(default)]
+    pub verdict: Option<RetestVerdict>,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    #[serde(default)]
+    pub testnet_id: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    /// Clean-room agent id (clean-room/auto modes).
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Oracle run id (fix mode) or retest agent's oracle run.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub negative_control: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    /// Snapshot before the retest (finding, status, report/evidence ids).
+    #[serde(default)]
+    pub before: Value,
+    /// Outcome details (oracle run/findings/evidence, states, verdict basis).
+    #[serde(default)]
+    pub after: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Run {
     pub id: String,
@@ -421,6 +614,9 @@ pub struct Run {
     pub max_rounds: u32,
     #[serde(default)]
     pub max_agents: u32,
+    /// Asset ids this run is scoped to (empty = unscoped: whole catalog).
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
 }
 
 /// A goal/subgoal of an autonomous run (ArTeX-style goals → intents → facts/findings).
@@ -648,6 +844,9 @@ pub struct Intent {
     pub created_by: Option<String>,
     #[serde(default)]
     pub outcome: Option<String>,
+    /// Assets scoped to this intent (contract-centric asset system).
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -741,6 +940,9 @@ pub struct Finding {
     pub updated_at: String,
     #[serde(default)]
     pub source: Option<String>,
+    /// Assets this finding is linked to (kept in sync with `finding_assets`).
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -810,6 +1012,20 @@ pub struct SkillInfo {
     #[serde(default)]
     pub body: String,
     pub updated_at: String,
+    /// Reference files shipped alongside SKILL.md (bounded metadata; bodies via
+    /// `skills_read(skill_id, resource)` / `GET /api/skills/:id/resources/:path`).
+    #[serde(default)]
+    pub resources: Vec<SkillResourceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillResourceInfo {
+    /// Path relative to the skill directory, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    /// text | markdown | rust | wasm | binary | ...
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -988,6 +1204,9 @@ pub struct RunDetail {
     pub subnet_agents: Vec<SubnetAgent>,
     #[serde(default)]
     pub cluster: Option<SubnetCluster>,
+    /// Assets scoped to this run (resolved from run.asset_ids).
+    #[serde(default)]
+    pub assets: Vec<Asset>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1317,9 @@ pub struct CreateRunRequest {
     pub max_rounds: Option<u32>,
     #[serde(default)]
     pub max_agents: Option<u32>,
+    /// Optional contract-asset scope for the run (asset ids).
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

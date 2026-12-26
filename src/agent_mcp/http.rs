@@ -259,6 +259,7 @@ mod tests {
         cfg.toolbox_dir = dir.join("no-toolbox");
         cfg.freenet_binary = dir.join("no-bin").to_string_lossy().to_string();
         cfg.agent_mcp_token = TOKEN.into();
+        cfg.crate_cache_dir = dir.join("crate-cache");
         (AppState::new(cfg).unwrap(), dir)
     }
 
@@ -341,8 +342,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["role"], "tools");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 17);
-        assert_eq!(body["count"], 17);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 44);
+        assert_eq!(body["count"], 44);
         let names: Vec<&str> = body["tools"]
             .as_array()
             .unwrap()
@@ -350,7 +351,20 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"sandbox_exec"));
+        assert!(names.contains(&"testnet_list"));
+        assert!(names.contains(&"fetch_crate_source"));
+        assert!(names.contains(&"asset_list"));
+        assert!(names.contains(&"skill_resource"));
+        assert!(names.contains(&"retest_context"));
         assert!(!names.contains(&"goal_add"));
+        // Every tool schema carries the optional `_display` transcript label.
+        for t in body["tools"].as_array().unwrap() {
+            assert_eq!(
+                t["inputSchema"]["properties"]["_display"]["type"], "string",
+                "tool {} missing _display: {t}",
+                t["name"]
+            );
+        }
         let r = client
             .get(format!("{base}/api/agent/tools?role=control"))
             .bearer_auth(TOKEN)
@@ -359,7 +373,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 45);
         let r = client
             .get(format!("{base}/api/agent/tools?role=ops"))
             .bearer_auth(TOKEN)
@@ -461,7 +475,7 @@ mod tests {
         let r = client
             .post(format!("{base}/api/agent/tool"))
             .bearer_auth(TOKEN)
-            .json(&json!({"role": "tools", "name": "facts_list", "arguments": {}, "meta": worker_meta, "call_id": "call_http_1"}))
+            .json(&json!({"role": "tools", "name": "facts_list", "arguments": {"_display": "Check facts"}, "meta": worker_meta, "call_id": "call_http_1"}))
             .send()
             .await
             .unwrap();
@@ -516,6 +530,11 @@ mod tests {
         assert_eq!(facts.call_id, "call_http_1");
         assert_eq!(facts.status, ToolCallStatus::Ok);
         assert_eq!(facts.subnet_agent_id, "worker-1");
+        // `_display` is accepted, stripped from recorded args and stored on the call.
+        assert_eq!(facts.display.as_deref(), Some("Check facts"));
+        assert_eq!(facts.args, json!({}));
+        assert_eq!(facts.args_digest, crate::sandbox::sha256_hex(b"{}"));
+        assert!(facts.result_excerpt.as_deref().map(|s| s.contains("facts")).unwrap_or(false), "{:?}", facts.result_excerpt);
         assert!(rows.iter().any(|r| r.tool == "control.goal_add" && r.status == ToolCallStatus::Ok));
         assert!(rows.iter().any(|r| r.tool == "tools.goal_add" && r.status == ToolCallStatus::Denied));
         assert!(rows.iter().any(|r| r.tool == "tools.no_such_tool" && r.status == ToolCallStatus::Denied));

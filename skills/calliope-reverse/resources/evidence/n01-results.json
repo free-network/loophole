@@ -1,0 +1,117 @@
+{
+  "n01_base": {
+    "base_posts": [
+      "post one",
+      "post two"
+    ],
+    "params_hex": "01e4d77f3717d08c731e70b8940e0586b9a45d27117edb0ae83e20e49a41283e751111111111111111111111111111111170726f6265",
+    "instance_hint": null
+  },
+  "n01_state_v0_p3_only": {
+    "variant": "State",
+    "result": "Ok(new_state 245 bytes)",
+    "out_b3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_p3_only_check": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three"
+    ]
+  },
+  "n01_delta_v1_p3_only": {
+    "variant": "Delta",
+    "result": "Ok(new_state 245 bytes)",
+    "out_b3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_p3_only_check": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three"
+    ]
+  },
+  "n01_state_v0_zero_sig_removal": {
+    "variant": "State",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_zero_sig_removal_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "removals": 0
+  },
+  "n01_delta_v1_zero_sig_removal": {
+    "variant": "Delta",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_zero_sig_removal_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "removals": 0
+  },
+  "n01_state_v0_valid_removal": {
+    "variant": "State",
+    "result": "Ok(new_state 272 bytes)",
+    "out_b3": "5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_valid_removal_check": {
+    "posts": [
+      "post two"
+    ],
+    "removals": 1
+  },
+  "n01_delta_v1_valid_removal": {
+    "variant": "Delta",
+    "result": "Ok(new_state 272 bytes)",
+    "out_b3": "5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_valid_removal_check": {
+    "posts": [
+      "post two"
+    ],
+    "removals": 1
+  },
+  "n01_state_v0_empty_posts": {
+    "variant": "State",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_empty_posts_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "unchanged": true
+  },
+  "n01_stateanddelta_v2": {
+    "result": "Ok(new_state 244 bytes)",
+    "posts": [
+      "post one",
+      "post two",
+      "post four"
+    ],
+    "note": "state part merged; delta part not applied by this build (P5 absent)"
+  },
+  "n01_related_state_v3": {
+    "result": "Err(InvalidUpdate)"
+  },
+  "n01_related_delta_v4": {
+    "result": "Err(InvalidUpdate)"
+  },
+  "n01_related_stateanddelta_v5": {
+    "result": "Err(InvalidUpdate)"
+  }
+}

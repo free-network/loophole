@@ -1,0 +1,458 @@
+{
+  "fdev_th_put_2posts": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/01_th_put_2posts.log",
+    "output_tail": "Publishing contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:57.618102Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:03:57.647829Z  INFO fdev::commands: Contract published successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_th_after_put": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/02_th_after_put.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 168 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_put.state.cbor"
+  },
+  "node_th_put": {
+    "instance": "Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL",
+    "params_hex": "01e4d77f3717d08c731e70b8940e0586b9a45d27117edb0ae83e20e49a41283e754444444444444444444444444444444470726f6265",
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "state_blake3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1"
+  },
+  "fdev_th_update_as_state_p3": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/03_th_update_as_state_p3.log",
+    "output_tail": "Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:57.768765Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:57.773825Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 124\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_state_p3": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/04_th_after_state_p3.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 245 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_state_p3.state.cbor"
+  },
+  "node_th_state_p3": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three"
+    ],
+    "state_blake3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+    "note": "P1,P2,P3 -> State MERGES on the real node (no replacement)"
+  },
+  "fdev_th_update_delta_p4": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/05_th_update_delta_p4.log",
+    "output_tail": "Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:57.893756Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:57.901972Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 155\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_delta_p4": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/06_th_after_delta_p4.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 321 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_delta_p4.state.cbor"
+  },
+  "node_th_delta_p4": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three",
+      "post four"
+    ],
+    "state_blake3": "f82279ed603b9ec8fba10f22c39a18b8da6096f9bef1bbdb8b8a9aed285a79af"
+  },
+  "fdev_th_update_as_state_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/07_th_update_as_state_badrem.log",
+    "output_tail": "Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:58.029026Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:58.032924Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 155\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_state_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/08_th_after_state_badrem.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 321 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_state_badrem.state.cbor"
+  },
+  "node_th_state_badrem": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three",
+      "post four"
+    ],
+    "removals": 0,
+    "state_blake3": "f82279ed603b9ec8fba10f22c39a18b8da6096f9bef1bbdb8b8a9aed285a79af",
+    "note": "zero-sig removal sent via --as-state is DROPPED on-node"
+  },
+  "fdev_th_update_delta_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/09_th_update_delta_badrem.log",
+    "output_tail": "Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:58.156124Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:58.158738Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 155\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_delta_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/10_th_after_delta_badrem.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 321 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_delta_badrem.state.cbor"
+  },
+  "node_th_delta_badrem": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three",
+      "post four"
+    ],
+    "removals": 0,
+    "unchanged": true
+  },
+  "fdev_th_update_delta_goodrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/11_th_update_delta_goodrem.log",
+    "output_tail": "Updating contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n  2026-12-26T11:03:58.286759Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:58.294201Z  INFO fdev::commands: Contract updated successfully, response_key: Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL, summary_bytes: 155\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_delta_goodrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/12_th_after_delta_goodrem.log",
+    "output_tail": "Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL\nContract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 430 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_delta_goodrem.state.cbor"
+  },
+  "node_th_delta_goodrem": {
+    "posts": [
+      "post two",
+      "post three",
+      "post four"
+    ],
+    "removals": 1,
+    "state_blake3": "c7d0683845b3b6a29e121362219452b1f87a44274790bb50acd4fecac0307173"
+  },
+  "fdev_th_put_fake_tombstone_fresh": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/13_th_put_fake_tombstone_fresh.log",
+    "output_tail": "Publishing contract DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52\n  2026-12-26T11:03:58.426248Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:03:58.452859Z  INFO fdev::commands: Contract published successfully, response_key: DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_th_fake_tombstone_installed": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/14_th_fake_tombstone_installed.log",
+    "output_tail": "Getting contract DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52\nContract DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52: 144 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_fake_tombstone_installed.state.cbor"
+  },
+  "node_th_fresh_fake_tombstone": {
+    "instance": "DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52",
+    "accepted": true,
+    "posts": 0,
+    "removals": 1,
+    "sig_zero": true,
+    "state_blake3": "d8844e9c84d9fd409cb900e89e8e4f4cf62e30289d043bdff88f75f344679ff1"
+  },
+  "fdev_th_put_seq2pow32_fresh": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/15_th_put_seq2pow32_fresh.log",
+    "output_tail": "Publishing contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\n  2026-12-26T11:03:58.582165Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:03:58.596310Z  INFO fdev::commands: Contract published successfully, response_key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_th_seq2pow32_installed": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/16_th_seq2pow32_installed.log",
+    "output_tail": "Getting contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\nContract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg: 132 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_seq2pow32_installed.state.cbor"
+  },
+  "node_th_fresh_seq2pow32": {
+    "instance": "BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg",
+    "accepted": true,
+    "state_blake3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb",
+    "seqs": [
+      4294967296
+    ]
+  },
+  "fdev_th_update_seq2pow32_plus1": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/17_th_update_seq2pow32_plus1.log",
+    "output_tail": "Updating contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\n  2026-12-26T11:03:58.718046Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:58.720716Z  INFO fdev::commands: Contract updated successfully, response_key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg, summary_bytes: 63\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_th_after_append_2pow32_plus1": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/18_th_after_append_2pow32_plus1.log",
+    "output_tail": "Getting contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg\nContract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg: 132 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_append_2pow32_plus1.state.cbor"
+  },
+  "node_th_append_after_freeze": {
+    "posts": 1,
+    "unchanged": true,
+    "note": "seq 2^32+1 append silently filtered (ceiling=2^32)"
+  },
+  "node_real_board_instance": {
+    "instance": "9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu",
+    "expected": "9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu"
+  },
+  "fdev_board_put_real": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/19_board_put_real.log",
+    "output_tail": "Publishing contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:03:58.843744Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:03:59.099101Z  INFO fdev::commands: Contract published successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_board_baseline": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/20_board_baseline.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 17257 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_baseline.state.cbor"
+  },
+  "node_board_baseline": {
+    "threads": 43,
+    "removals": 4,
+    "pins": 1,
+    "state_blake3": "3ccd975518fbf1531e715df74b97976358fdc84063a0417bb4c5085510d50c2b",
+    "matches_real": true
+  },
+  "fdev_board_update_metadata_hijack": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/21_board_update_metadata_hijack.log",
+    "output_tail": "Updating contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:03:59.228951Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:59.246122Z  INFO fdev::commands: Contract updated successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu, summary_bytes: 3198\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_board_after_hijack": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/22_board_after_hijack.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 17283 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_after_hijack.state.cbor"
+  },
+  "node_board_hijack": {
+    "threads": 43,
+    "title": "HIJACKED",
+    "bump": 1099511627776,
+    "replies": 4294967295,
+    "created_ms": 18446744073709551615,
+    "nonce_kept": true,
+    "state_blake3": "cb92c198a80b593c90eac94f1b1c38f8cff0f302168e6a9c4cd7633550876af3"
+  },
+  "fdev_board_update_flood150": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/23_board_update_flood150.log",
+    "output_tail": "Updating contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:03:59.370876Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:59.389987Z  INFO fdev::commands: Contract updated successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu, summary_bytes: 11376\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_board_after_flood": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/24_board_after_flood.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 27693 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_after_flood.state.cbor"
+  },
+  "node_board_flood": {
+    "threads": 150,
+    "removals": 0,
+    "pins": 0,
+    "real_remaining": 0,
+    "state_blake3": "d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d",
+    "validate": "Ok(Valid)"
+  },
+  "fdev_board_update_legit_after_flood": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/25_board_update_legit_after_flood.log",
+    "output_tail": "Updating contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:03:59.589478Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:59.597122Z  INFO fdev::commands: Contract updated successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu, summary_bytes: 11376\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_board_after_legit_attempt": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/26_board_after_legit_attempt.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 27693 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_after_legit_attempt.state.cbor"
+  },
+  "node_board_legit_after_flood": {
+    "unchanged": true,
+    "present": false
+  },
+  "fdev_board_probe_put": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/27_board_probe_put.log",
+    "output_tail": "Publishing contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n  2026-12-26T11:03:59.734415Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:03:59.748065Z  INFO fdev::commands: Contract published successfully, response_key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_board_probe_after_put": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/28_board_probe_after_put.log",
+    "output_tail": "Getting contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\nContract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz: 186 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_after_put.state.cbor"
+  },
+  "node_boardprobe_put": {
+    "instance": "5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz",
+    "threads": 1
+  },
+  "fdev_board_probe_state_add": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/29_board_probe_state_add.log",
+    "output_tail": "Updating contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n  2026-12-26T11:03:59.906580Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:03:59.917545Z  INFO fdev::commands: Contract updated successfully, response_key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz, summary_bytes: 172\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_board_probe_after_state_add": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/30_board_probe_after_state_add.log",
+    "output_tail": "Getting contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\nContract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz: 346 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_after_state_add.state.cbor"
+  },
+  "node_boardprobe_state_add": {
+    "threads": 2,
+    "titles": [
+      "thread one",
+      "thread two"
+    ],
+    "note": "State merges T2 into T1"
+  },
+  "fdev_board_probe_state_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/31_board_probe_state_badrem.log",
+    "output_tail": "Updating contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n  2026-12-26T11:04:00.055264Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:04:00.059015Z  INFO fdev::commands: Contract updated successfully, response_key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz, summary_bytes: 172\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_board_probe_after_state_badrem": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/32_board_probe_after_state_badrem.log",
+    "output_tail": "Getting contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz\nContract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz: 346 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_after_state_badrem.state.cbor"
+  },
+  "node_boardprobe_state_badrem": {
+    "threads": 2,
+    "removals": 0,
+    "unchanged": true,
+    "note": "zero-sig removal via --as-state dropped on-node"
+  },
+  "fdev_n2_board_put_fake_real_params": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/33_n2_board_put_fake_real_params.log",
+    "output_tail": "Publishing contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:04:00.198252Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:00.269939Z  INFO fdev::commands: Contract published successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_n2_board_fake_installed": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/34_n2_board_fake_installed.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 17238 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/n2_board_fake_installed.state.cbor"
+  },
+  "node2_fda_c03_fake_state_installed": {
+    "instance": "9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu",
+    "threads": 42,
+    "removals": 5,
+    "pins": 2,
+    "fake_removal_ids": [
+      "03df3b7995ed18ac36c291dac119aad9b86cfe0f9d3275d8a876f2ec04b85517"
+    ],
+    "fake_pin_ids": [
+      "8b3ddc5e47bc6e6610cdf9380bd89c5eaa23f6207f7110d0aed77679af4ac559"
+    ],
+    "state_blake3": "465d4aa25063c1bfa77bd12bd533cb30f627f1b2fbee810f601a98c22d88b7e8",
+    "validate": "Ok(Valid)"
+  },
+  "fdev_n2_board_put_real_over_fake": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/35_n2_board_put_real_over_fake.log",
+    "output_tail": "Publishing contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n  2026-12-26T11:04:00.440758Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:00.459359Z  INFO fdev::commands: Contract updated successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\n    at crates/fdev/src/commands.rs:329"
+  },
+  "fdev_n2_board_real_over_fake": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/36_n2_board_real_over_fake.log",
+    "output_tail": "Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu\nContract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 17238 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/n2_board_real_over_fake.state.cbor"
+  },
+  "node2_fda_c03_fake_persists_after_real_put": {
+    "threads": 42,
+    "removals": 5,
+    "pins": 2,
+    "fake_removal_ids": [
+      "03df3b7995ed18ac36c291dac119aad9b86cfe0f9d3275d8a876f2ec04b85517"
+    ],
+    "state_blake3": "465d4aa25063c1bfa77bd12bd533cb30f627f1b2fbee810f601a98c22d88b7e8"
+  },
+  "fdev_eq_put_base_node1": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/37_eq_put_base_node1.log",
+    "output_tail": "Publishing contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.584959Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:00.597844Z  INFO fdev::commands: Contract published successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_eq_put_base_node2": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/38_eq_put_base_node2.log",
+    "output_tail": "Publishing contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.653971Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:00.678361Z  INFO fdev::commands: Contract published successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:321"
+  },
+  "fdev_eq_n1_update_A": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/39_eq_n1_update_A.log",
+    "output_tail": "Updating contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.735978Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:04:00.742869Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN, summary_bytes: 105\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_eq_n1_update_B": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/40_eq_n1_update_B.log",
+    "output_tail": "Updating contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.803505Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:04:00.806180Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN, summary_bytes: 105\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_eq_n2_update_B": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/41_eq_n2_update_B.log",
+    "output_tail": "Updating contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.864747Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:04:00.877461Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN, summary_bytes: 105\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_eq_n2_update_A": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/42_eq_n2_update_A.log",
+    "output_tail": "Updating contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:00.936014Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:471\n  2026-12-26T11:04:00.938334Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN, summary_bytes: 105\n    at crates/fdev/src/commands.rs:482"
+  },
+  "fdev_eq_node1_final": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/43_eq_node1_final.log",
+    "output_tail": "Getting contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\nContract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN: 191 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node1_final.state.cbor"
+  },
+  "fdev_eq_node2_final": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/44_eq_node2_final.log",
+    "output_tail": "Getting contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\nContract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN: 191 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node2_final.state.cbor"
+  },
+  "node2_fda_c04_two_node_divergence": {
+    "instance": "Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN",
+    "node1_title": "TITLE-A",
+    "node2_title": "TITLE-B",
+    "node1_state_blake3": "96a5690630acec081040a4a53bb568a22e2e7108270a0d2a505fff6434e57b84",
+    "node2_state_blake3": "96187f8082fa53f59be3d1130333f8add0033993a109cbd165445d9ac9924014",
+    "states_differ": true,
+    "summaries_byte_identical": true,
+    "summary_blake3": "d41cf4b515285952e9ff5c4b199b508428f2a5777f0288e16a2db771796f8245"
+  },
+  "fdev_eq_put_n1_state_to_node2": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/45_eq_put_n1_state_to_node2.log",
+    "output_tail": "Publishing contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:01.214140Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:01.331097Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:329"
+  },
+  "fdev_eq_node2_after_fullstate_heal": {
+    "port": 7536,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/46_eq_node2_after_fullstate_heal.log",
+    "output_tail": "Getting contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\nContract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN: 191 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node2_after_fullstate_heal.state.cbor"
+  },
+  "fdev_eq_put_n2_state_to_node1": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/47_eq_put_n2_state_to_node1.log",
+    "output_tail": "Publishing contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n  2026-12-26T11:04:01.466110Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:311\n  2026-12-26T11:04:01.476460Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\n    at crates/fdev/src/commands.rs:329"
+  },
+  "fdev_eq_node1_after_fullstate_heal": {
+    "port": 7535,
+    "exit": 0,
+    "log": "/home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/logs/48_eq_node1_after_fullstate_heal.log",
+    "output_tail": "Getting contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN\nContract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN: 191 bytes\nState written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node1_after_fullstate_heal.state.cbor"
+  },
+  "node2_fda_c04_fullstate_heal_ineffective": {
+    "node2_title_after": "TITLE-B",
+    "node1_title_after": "TITLE-A",
+    "node2_unchanged": true,
+    "node1_unchanged": true,
+    "note": "full-state PUT merges via update_state(State); equal bump keeps local metadata"
+  }
+}

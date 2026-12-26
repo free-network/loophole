@@ -137,14 +137,16 @@ records evidence. `params` is a vector-specific options object.
 | POST | `/api/sandbox/check` | — | sandbox doctor JSON (`ok`, `checks`, `network`) |
 | GET | `/api/subnet/status` | — | sidecar status (running, port, cluster hash/version, agents) |
 | POST | `/api/subnet/restart?force=1` | — | restart the sidecar to apply regenerated HCL (refused while autonomous runs are active unless `force=1`) |
-| GET | `/api/tools` | — | agent tool catalog per role (`control`, `tools`) |
+| GET | `/api/tools` | — | agent tool catalog per role (`control`, `tools`), including `_display` in every schema |
 | POST | `/api/agent-hooks/pre-tool` | subagent-net hook body (bearer `LOOPHOLE_AGENT_HOOK_TOKEN`) | policy `Outcome` |
 | GET | `/api/agent/tools?role=control\|tools` | bearer `LOOPHOLE_AGENT_MCP_TOKEN` | `{ role, tools }` |
 | POST | `/api/agent/tool` | `{ role, name, arguments, meta }` (bearer MCP token) | MCP tool result |
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`), `goal_mode` (`decompose` default | `operator` | `autonomous`), `allow_nix`,
-`network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, and budgets
+`network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, optional
+`asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
+planner context to those assets — an unscoped run sees the whole catalog), and budgets
 (`worker_count`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
 For autonomous runs **`0` means unlimited** for every budget (and `worker_count: 0` = unlimited
 workers, bounded only by the cluster's planner `max_children` and `max_agents`); omitted budgets
@@ -161,9 +163,14 @@ other budgets / operator cancel).
   spawns workers (`spawn_agent`), binds them (`intent_assign`), waits and calls `goal_prove` /
   `goal_abandon`; workers call `tools.*` handled by the workbench (sandbox_exec, workspace,
   record_fact, propose_finding, vector_run, intent_complete, get_freenet_source_path, ...).
-  `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents` and
-  `cluster`. Only oracle `vector_run` results produce `confirmed` findings; agent
-  `propose_finding` creates `open` candidates (`source: "agent"`). `goal_prove` is
+  `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents`,
+  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). Only oracle
+  `vector_run` results produce `confirmed` findings; agent `propose_finding` creates `open`
+  candidates (`source: "agent"`). Both accept optional `asset_id`/`version_id` to link the
+  finding to a contract asset (also inferred from a lab deployment of the target instance);
+  `intent_add` accepts `asset_ids`. Findings carry `asset_ids`. A planner may spawn `worker` or
+  `reverse` agents (`spawn_agent(type="reverse")`); the clean-room `retester` agent is spawned by
+  the workbench retest runner (never by the planner) with the tenant `retest:<retest_id>`. `goal_prove` is
   server-validated (oracle-worded goals need a confirmed finding; recon goals need verified
   evidence + facts). Approvals are only requested for allowlist expansion, `direct` egress and
   scope/budget changes (allowlisted `web` + `lab` are free). Pause (`?mode=safe|quick|hard`),
@@ -182,6 +189,9 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 | `agent_goals_token_budget` | `150000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
 | `agent_planner_token_budget` | `8000000` | Planner tree token budget (workers' budgets are carved out of it) |
 | `agent_worker_token_budget` | `2000000` | Worker token budget |
+| `agent_reverse_token_budget` | `3000000` | Reverse-engineering worker (`loophole-reverse`) token budget |
+| `agent_retester_token_budget` | `2000000` | Clean-room retester (`loophole-retester`) token budget |
+| `clean_room_retest` | `off` | Auto clean-room retest of confirmed findings: `off`, `high_critical`, or `all` |
 | `agent_planner_max_children` | `default_workers` | Planner concurrency limit (`unlimited` → `max_children = 4294967295`) |
 | `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
 | `agent_default_max_tool_calls` | `500` | Default executed tool-call cap |
@@ -200,11 +210,15 @@ automatically when no autonomous run is active. `POST /api/subnet/restart` (or `
 | --- | --- | --- | --- |
 | GET | `/api/findings?severity=&class=&status=&run_id=&vector_id=` | — | `Finding[]` |
 | POST | `/api/findings` | `Finding` (manual import; id optional) | `Finding` |
-| GET | `/api/findings/:id` | — | `Finding` + `{ evidence: Evidence[] }` |
+| GET | `/api/findings/:id` | — | `{ finding: Finding, evidence: Evidence[], assets: [{link: FindingAsset, asset: Asset, version: AssetVersion?}], retests: Retest[] }` |
 | PATCH | `/api/findings/:id` | `{ status?, severity?, summary?, remediation? }` | `Finding` |
 | GET | `/api/evidence` | — | `Evidence[]` |
 | GET | `/api/evidence/:id` | — | `Evidence` |
 | GET | `/api/evidence/:id/raw` | — | raw bytes with stored content-type |
+
+`Finding.asset_ids` lists linked contract assets (`FindingAsset` rows: `role` `affected` |
+`fixed` | `related`, optional `version_id`/`deployment_id`). Retests are also available from the
+`/api/findings/:id/retests` and `/api/retests` routes (see **Contract assets** and **Retests**).
 
 Evidence is content-addressed (`blake3` of bytes) under `<data>/evidence/<2>/<digest>`. Each
 attack records request payloads (contract key, params, state/delta hex, node), node responses,
@@ -215,7 +229,8 @@ before/after states, and the transcript of what was proven.
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | GET | `/api/skills` | — | `SkillInfo[]` (no bodies) |
-| GET | `/api/skills/:id` | — | `SkillInfo` with markdown `body` |
+| GET | `/api/skills/:id` | — | `SkillInfo` with markdown `body` and `resources: [{path, size, kind}]` |
+| GET | `/api/skills/:id/resources/:path` | — | one resource file: `{skill_id, path, kind, size, truncated, encoding: "utf-8"\|"base64", content, ...}` (path confined to the skill dir; bounded 512 KiB; 404 for traversal/unknown) |
 | POST | `/api/skills/reload` | — | `{ ok, count }` |
 | GET | `/api/reports` | — | `ReportInfo[]` |
 | POST | `/api/reports` | `{ run_id?, title?, format?: "md" \| "json" \| "csv" }` | `ReportInfo` |
@@ -227,6 +242,89 @@ before/after states, and the transcript of what was proven.
 MCP tools: `list_vectors`, `list_findings`, `get_finding`, `start_run`, `run_status`,
 `run_vector`, `export_report`. The MCP endpoint is a minimal Streamable-HTTP JSON-RPC surface
 (initialize, tools/list, tools/call) so an external agent can drive the pipeline.
+
+**Agent tool catalog** (`GET /api/agent/tools?role=control|tools`, `GET /api/tools`, and the
+`loophole agent-mcp --role control|tools` stdio bridge) exposes the workbench tools used by
+autonomous agents. Both roles get `_display` (an optional one-line transcript label, stripped
+before dispatch; `ToolCall.display`/`result_excerpt` are recorded and returned by
+`GET /api/runs/:id/tool-calls`), and both get the shared read tools (`run_context`,
+`facts_list`, `findings_list`, `evidence_read`, `vectors_list`/`vector_run` for tools,
+`skills_list`, `skills_read`, `skill_resource`, `testnet_info`, `get_freenet_source_path`).
+Groups added beyond the original planner/worker set:
+
+| Group | Tools |
+| --- | --- |
+| Agent lab testnets (lab-only; ≤3 running, ≤1 gateway, ≤2 peers; never the live node) | `testnet_list`, `testnet_get`, `testnet_create`, `testnet_stop`, `testnet_resize`, `testnet_smoke`, `testnet_logs`, `testnet_import` |
+| Sources (crates.io + skill resources) | `fetch_crate_source`, `crate_source_list`, `skill_resource` |
+| Contract assets | `asset_list`, `asset_get`, `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_unlink`, `asset_capture_real`, `asset_import`, `asset_link_finding` |
+| Retests | `retest_start`, `retest_list`, `retest_get`, `retest_cancel` (both roles); `retest_context`, `retest_record_result` (tools role, retester only) |
+
+Policy (`src/subnet/policy.rs`) allows `spawn_agent(type="worker"|"reverse")` from the planner
+only, restricts the clean-room retester to a small tool allowlist (no findings/facts/run_context/
+intents/asset writes/testnet mutations; `vector_run` only for the finding's target vector and
+prepared testnet/instance; `sandbox_exec` network `none`/`lab`), denies `testnet_*` and mutating
+asset/retest tools for the goals role, and enforces finding/run ownership for `asset_link_finding`,
+`retest_start`, `retest_cancel`. The MCP bridge enforces the retester allowlist as defense in
+depth. `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
+
+## Contract assets
+
+Contract-centric catalog of Freenet contracts: **assets** (`kind`: `app` | `utility` | `blob`),
+**versions** (`source`: `preset` | `lab` | `reconstructed` | `real_world` | `fixed` | `uploaded`;
+WASM sha256/code hash, params, default state, artifact link), typed **relations**
+(`uses`, `references`, `depends_on`, `part_of`, `related`), **deployments** (`environment`: `lab`
+with testnet/instance ids, or `real` with contract key/node URL/state hash), `FindingAsset` links
+and retest history. Assets, versions and bytes live under `<data>/contract-assets/<asset>/<version>/`;
+the catalog is seeded from preset artifacts at boot (`ensure_seeded`, idempotent). Real-world
+capture is **read-only**: WS `Get{return_contract_code:true}` against `ws://127.0.0.1:7509` (or any
+node URL) — the live node is never mutated; manual WASM/params/state upload is also supported.
+Captured/fixed versions can be imported into a lab testnet and retested.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/assets?kind=&q=&tag=&source=` | — | `{ assets: [summary], count }` |
+| POST | `/api/assets` | `{ name, kind, description?, tags?, metadata? }` | `Asset` |
+| GET | `/api/assets/:id` | — | detail (asset + versions + deployments + relations + finding links + retests + counts) |
+| PATCH | `/api/assets/:id` | `{ name?, description?, tags?, metadata? }` | `Asset` |
+| DELETE | `/api/assets/:id?force=1` | — | `{ ok, ... }` (refuses while referenced: relations/findings/deployments/retests; `force=1` cascades relations + finding links, still refuses lab/real deployments or retests) |
+| GET/POST | `/api/assets/:id/versions` | `{ label?, source?, artifact_id?\|preset?\|wasm_path?\|wasm_base64?, params_hex?, state_hex?, notes?, metadata? }` | versions / `AssetVersion` |
+| POST | `/api/assets/:id/links` | `{ to_asset_id, relation, note? }` | `AssetRelation` |
+| DELETE | `/api/assets/:id/links/:relation_id` | — | `{ ok, relation }` |
+| GET | `/api/assets/:id/deployments` | — | `{ deployments, count }` |
+| POST | `/api/assets/capture` | `{ asset_id?\|name?+kind?, contract_key?, node_url?, wasm_base64?\|wasm_path?\|artifact_id?\|preset?, params_hex?, state_hex?, label?, notes? }` | capture result (version + deployment; read-only GET or manual upload) |
+| POST | `/api/assets/:id/capture` | same body (asset id from path) | capture result |
+| POST | `/api/assets/import` | `{ asset_id?\|version_id?\|deployment_id?, testnet_id?, params_hex?, state_hex?, name?, all_nodes?, create_testnet?, testnet_name?, gateways?, peers? }` | `{ testnet, instance, deployment, artifact, asset, version, ... }` |
+| POST | `/api/assets/:id/import` | same body (asset id from path) | import result |
+| GET/POST | `/api/assets/:id/findings` | `{ finding_id, version_id?, deployment_id?, role? }` | `{ findings, count }` / `FindingAsset` |
+| DELETE | `/api/assets/:id/findings/:finding_id` | — | `{ ok, removed }` |
+| GET | `/api/assets/:id/retests` | — | `{ retests, count }` |
+
+`asset_import` / `testnet_import` (asset args) import onto a **lab** testnet (a fresh one by
+default) and record a lab `AssetDeployment`. CLI: `freenet-loophole assets list|show|register|capture|import`.
+
+## Retests
+
+ArTeX-style finding retests: **clean-room** re-verification (a restricted `loophole-retester`
+agent sees only `retest_context` — asset/version/deployment, prepared lab testnet/instance, target
+vector, evidence and rules; never the finding title/summary/class/severity/report) and
+**fix/regression** retests (re-run the finding's oracle against a chosen/captured/fixed asset
+version in a fresh lab testnet; verdict `reproduced` | `fixed` | `inconclusive`).
+`auto_clean_room` retests are created when a finding becomes confirmed and the `clean_room_retest`
+setting is `high_critical` or `all`. Verdicts update the finding: `fixed` → `FindingStatus::Fixed`
+(+ fixed-version link/evidence/note); `reproduced` stays `confirmed` (+ note); `inconclusive` is
+recorded only. A negative/baseline control is required for `reproduced`/`fixed`.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| POST | `/api/findings/:id/retests` | `{ mode?: "fix"\|"clean_room", version_id?, deployment_id?, asset_id?, testnet_id?, notes? }` | `{ retest, created }` (202 when created, 200 when an active retest already exists) |
+| GET | `/api/findings/:id/retests` | — | `{ finding_id, retests: [retest-view] }` |
+| GET | `/api/retests?status=&finding_id=&asset_id=&limit=` | — | `{ retests: [retest-view], count }` |
+| GET | `/api/retests/:id` | — | retest view (retest + finding summary + asset/version/deployment + transcript availability) |
+| POST | `/api/retests/:id/cancel` | — | `{ cancelled: true, retest }` |
+| GET | `/api/retests/:id/transcript` | — | `{ retest_id, agent_id, available, transcript }` (clean-room retester hub transcript) |
+
+CLI: `freenet-loophole findings retest <finding_id> [--mode fix|clean_room] [--version ID|--deployment ID|--asset ID] [--testnet ID] [--notes ...]`;
+`freenet-loophole retests list|show|cancel|start ...`.
 
 ## Static UI
 

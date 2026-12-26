@@ -1,0 +1,13 @@
+CMD: fdev --port 7535 execute update 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_update_legit_after_flood.update.cbor
+EXIT: 0
+--- STDOUT ---
+Updating contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu
+  2026-12-26T11:03:59.589478Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu
+    at crates/fdev/src/commands.rs:471
+
+  2026-12-26T11:03:59.597122Z  INFO fdev::commands: Contract updated successfully, response_key: 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu, summary_bytes: 11376
+    at crates/fdev/src/commands.rs:482
+
+
+--- STDERR ---
+

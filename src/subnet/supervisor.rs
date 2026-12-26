@@ -417,6 +417,71 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
         out.push_str(&format!("- Scope: {}.\n", run.scope.join(", ")));
     }
 
+    // Scoped contract assets (app / utility / blob contracts with versions and deployments).
+    if !run.asset_ids.is_empty() {
+        out.push_str(&format!(
+            "\n## Scoped contract assets ({}) — use `asset_get`, `asset_import`, `asset_capture_real`, `asset_link_finding`, `retest_start`\n",
+            run.asset_ids.len()
+        ));
+        for aid in run.asset_ids.iter().take(20) {
+            match state.db.get_asset(aid) {
+                Ok(Some(a)) => {
+                    out.push_str(&format!(
+                        "  - `{}` [{}] {} — {}\n",
+                        a.id,
+                        a.kind,
+                        a.name,
+                        short(&a.description, 220)
+                    ));
+                    if let Ok(versions) = state.db.list_asset_versions(aid) {
+                        for v in versions.iter().take(8) {
+                            out.push_str(&format!(
+                                "      - version `{}` source={} label={:?} artifact={} params={} code_hash={}\n",
+                                v.id,
+                                v.source,
+                                v.label,
+                                v.artifact_id.as_deref().unwrap_or("-"),
+                                v.params_hex.as_deref().map(|x| short(x, 24)).unwrap_or_else(|| "-".into()),
+                                short(&v.code_hash_hex, 20),
+                            ));
+                        }
+                        if versions.len() > 8 {
+                            out.push_str(&format!(
+                                "      - … and {} more versions (asset_get lists all)\n",
+                                versions.len() - 8
+                            ));
+                        }
+                    }
+                    if let Ok(deps) = state.db.list_asset_deployments(aid) {
+                        for d in deps.iter().take(8) {
+                            out.push_str(&format!(
+                                "      - deployment `{}` env={} version={} testnet={} instance={} contract_key={}\n",
+                                d.id,
+                                d.environment,
+                                d.version_id.as_deref().unwrap_or("-"),
+                                d.testnet_id.as_deref().unwrap_or("-"),
+                                d.instance_id.as_deref().unwrap_or("-"),
+                                d.contract_key.as_deref().unwrap_or("-"),
+                            ));
+                        }
+                        if deps.len() > 8 {
+                            out.push_str(&format!(
+                                "      - … and {} more deployments (asset_get lists all)\n",
+                                deps.len() - 8
+                            ));
+                        }
+                    }
+                }
+                Ok(None) => out.push_str(&format!("  - `{aid}` (not registered; run asset_list)\n")),
+                Err(e) => out.push_str(&format!("  - `{aid}`: lookup error {e}\n")),
+            }
+        }
+        out.push_str(
+            "  - Link findings to assets with `propose_finding`/`vector_run` `asset_id`/`version_id` (auto-inferred from a lab deployment) and `asset_link_finding`; scope intents with `intent_add(asset_ids=[...])`.\n\
+             - Real-world/fixed versions: `asset_capture_real` is READ-ONLY (WS Get against a node; never mutate the live node on :7509); `asset_import` imports a version into a lab testnet; `retest_start(finding_id, mode=\"clean_room\"|\"fix\", version_id?|deployment_id?|testnet_id?)` runs a clean-room re-verification (restricted `loophole-retester` agent) or a fix/regression oracle retest.\n",
+        );
+    }
+
     // Vectors.
     let catalog = crate::vectors::catalog();
     let implemented: Vec<&VectorDef> = catalog.iter().filter(|v| v.implemented).collect();
@@ -447,8 +512,14 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
             skills.len()
         ));
         for s in skills.iter().take(40) {
-            out.push_str(&format!("  - `{}` — {}\n", s.id, short(&s.title, 110)));
+            let rc = if s.resources.is_empty() {
+                String::new()
+            } else {
+                format!(" [{} resources]", s.resources.len())
+            };
+            out.push_str(&format!("  - `{}` — {}{}\n", s.id, short(&s.title, 110), rc));
         }
+        out.push_str("  (Read a skill body with skills_read; reference files it lists are read with skill_resource(skill_id, path).)\n");
         if skills.len() > 40 {
             out.push_str(&format!("  - … and {} more (skills_list lists all).\n", skills.len() - 40));
         }
@@ -491,9 +562,9 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
     // Tool briefing.
     out.push_str(
         "\n## Tool briefing\n\
-         - `control.*` (goals/planner only): run_context, goal_list/add/update/prove/abandon, constraint_list/add, intent_add/assign/list/complete, facts_list, findings_list, evidence_read, vectors_list, skills_list/read, testnet_info, get_freenet_source_path.\n\
-         - `tools.*` (workers only): run_context, sandbox_exec, workspace_list/read/write, record_fact, propose_finding, intent_complete, vector_run, evidence_read, testnet_info, vectors_list, skills_list/read, facts_list, findings_list, get_freenet_source_path.\n\
-         - Builtins (runtime, not MCP): spawn_agent(type=\"worker\", prompt=…) → returns JSON {\"id\": \"<child agent id>\", \"type\": …}; wait_for(ids=[\"<child agent id>\", …]) blocks until those children report and returns their reports; send_message(to, content); list_agents(); pause_agent/resume_agent/cancel_agent(id, …) (planner only; workers cannot spawn).\n\
+         - `control.*` (goals/planner only): run_context, goal_list/add/update/prove/abandon, constraint_list/add, intent_add/assign/list/complete, facts_list, findings_list, evidence_read, vectors_list, skills_list/read, skill_resource, testnet_info, get_freenet_source_path; agent lab testnet tools testnet_list/get/create/stop/resize/smoke/logs/import (lab-only: ≤3 running, ≤1 gateway, ≤2 peers); fetch_crate_source + crate_source_list (crates.io source cached at /crate-src); assets asset_list/get/register/update/version_add/link/unlink/capture_real/import/link_finding; retests retest_start/list/get/cancel.\n\
+         - `tools.*` (worker, reverse and clean-room retester agents): run_context, sandbox_exec, workspace_list/read/write, record_fact, propose_finding, intent_complete, vector_run, evidence_read, testnet_info, vectors_list, skills_list/read, skill_resource, facts_list, findings_list, get_freenet_source_path, the agent testnet/crate/asset/retest tools above; the clean-room retester additionally has retest_context + retest_record_result and is restricted to a small allowlist (no findings/facts/run_context/intent/asset/testnet mutations).\n\
+         - Builtins (runtime, not MCP): spawn_agent(type=\"worker\"|\"reverse\", prompt=…) → returns JSON {\"id\": \"<child agent id>\", \"type\": …}; wait_for(ids=[\"<child agent id>\", …]) blocks until those children report and returns their reports; send_message(to, content); list_agents(); pause_agent/resume_agent/cancel_agent(id, …) (planner only; workers/reverse cannot spawn; the clean-room retester is spawned by the workbench retest runner, never by the planner).\n\
          - `call_reasons = true`: every tool accepts an optional `_reason` (why the call is made); it is audited/policy-checked and stripped before the tool runs. Use it for non-obvious actions.\n\
          - Freenet source reference: `get_freenet_source_path` reports the read-only checkout mounted at `/freenet-src` inside workers' sandboxes (`FREENET_SRC=/freenet-src`); workers inspect it with cat/rg/git, never against the host.\n\
          - Workspace: `/workspace` inside the worker sandbox is persistent per run (`tools.workspace_*` reads/writes the same files); the host path is never exposed to the model.\n",
@@ -528,7 +599,7 @@ pub fn build_goals_prompt(state: &AppState, run: &Run) -> Result<String> {
 /// any goals proposed by the goals agent or operator).
 pub fn build_planner_prompt(state: &AppState, run: &Run, goals: &[Goal]) -> Result<String> {
     let mut p = String::new();
-    p.push_str("You are the planner agent for an autonomous freenet-loophole security run. You own this run: plan intents, spawn worker agents, bind them to intents, inspect their facts/reports, and prove or abandon goals.\n\n");
+    p.push_str("You are the planner agent for an autonomous freenet-loophole security run. You own this run: plan intents, spawn worker or reverse agents, bind them to intents, inspect their facts/reports, manage contract assets and retests, and prove or abandon goals.\n\n");
     p.push_str(&build_context_text(state, run));
 
     let goal_mode = run.goal_mode.as_deref().unwrap_or("decompose");
@@ -580,13 +651,15 @@ pub fn build_planner_prompt(state: &AppState, run: &Run, goals: &[Goal]) -> Resu
     p.push_str(
         "\n## Your loop\n\
          1. Call `control.run_context` and `control.goal_list` to read the current state (goals, constraints, open intents, facts, findings, remaining budget).\n\
-         2. For the highest-priority open goal, add focused intents with `control.intent_add(goal_id, title, description, success_criteria, priority?, vector_id?)` → returns `intent_id`.\n\
-         3. For each intent, `spawn_agent(type=\"worker\", prompt=\"Intent <intent_id> (<title>): … success criteria, target, budget hints …\")` → its result contains the child agent id (`id`); then `control.intent_assign(intent_id, <child id>)`; then `wait_for(ids=[<child id>, …])` to wait for reports (you may run up to the configured number of workers in parallel).\n\
-         4. Read the worker report + new facts/findings (`control.facts_list`, `control.findings_list`, `control.evidence_read`). Add follow-up intents (e.g. reproduce a candidate with an oracle vector).\n\
+         2. For the highest-priority open goal, add focused intents with `control.intent_add(goal_id, title, description, success_criteria, priority?, vector_id?, asset_ids?)` → returns `intent_id`. Pass `asset_ids` (from `run_context.assets`) for intents about scoped contract assets.\n\
+         3. For each intent, `spawn_agent(type=\"worker\"|\"reverse\", prompt=\"Intent <intent_id> (<title>): … success criteria, target, asset/version/deployment ids, budget hints …\")` → its result contains the child agent id (`id`); then `control.intent_assign(intent_id, <child id>)`; then `wait_for(ids=[<child id>, …])` to wait for reports (you may run up to the configured number of workers in parallel). Use `type=\"reverse\"` for reverse-engineering/reconstruction tasks (calls `calliope-reverse`, `contract-reverse-engineering` and `rust-crate-sources` skills, inspects contract WASM + Freenet/crate sources, registers/versions assets); use `type=\"worker\"` for recon, oracle-vector verification and focused experiments.\n\
+         4. Read the worker report + new facts/findings (`control.facts_list`, `control.findings_list`, `control.evidence_read`). Add follow-up intents (e.g. reproduce a candidate with an oracle vector, capture a real-world contract, or verify a fix).\n\
+         4b. Assets and retests: `control.asset_list`/`asset_get` inspect scoped assets and their versions/deployments; `control.asset_import` puts a version on a lab testnet; `control.retest_start(finding_id, mode=\"fix\", version_id?|deployment_id?|testnet_id?)` re-runs the finding's oracle against a chosen version (verdict reproduced/fixed/inconclusive) and `mode=\"clean_room\"` spawns the restricted clean-room retester (it records its own verdict). Do not call `retest_start` for findings of another run.\n\
+         4c. The live Freenet node on :7509 is read-only: `asset_capture_real` only performs a WS GET. Never attempt to PUT/UPDATE/mutate it; all testnets/imports/retests are lab-only.\n
          5. `control.goal_prove(goal_id, evidence_ids, finding_id?, summary)` only when acceptance is met — proof is server-validated: oracle-worded goals require a confirmed finding from `tools.vector_run`; recon goals require recorded facts + verified evidence ids. Otherwise `control.goal_abandon(goal_id, reason)` (or let it stay open only if work remains).\n\
          6. Repeat until every goal is proven/exhausted/abandoned and no intents are open. Then give a final report: goal statuses with proof basis, confirmed findings vs open candidates, key facts, remaining risk/open questions.\n\
          - The supervisor may send you a bounded `continue` message when you stop with open goals/intents; resume from `control.run_context` on each message. Do not repeat calls that already returned the same state.\n\
-         - Workers can only use `tools.*`; you cannot run sandbox commands yourself — spawn a worker for recon/vector work. Keep workers focused: one intent per worker. If a worker fails twice on an intent, abandon/finish it and record why.\n",
+         - Workers and reverse workers can only use `tools.*`; you cannot run sandbox commands yourself — spawn a worker (or reverse worker) for recon/vector/reverse work. Keep workers focused: one intent per worker. If a worker fails twice on an intent, abandon/finish it and record why.\n",
     );
     Ok(p)
 }
@@ -2782,6 +2855,7 @@ pub async fn fork(state: &Arc<AppState>, run_id: &str) -> Result<Run> {
         max_wall_secs: src.max_wall_secs,
         max_rounds: src.max_rounds,
         max_agents: src.max_agents,
+        asset_ids: src.asset_ids.clone(),
     };
     state.db.save_run(&new_run)?;
 

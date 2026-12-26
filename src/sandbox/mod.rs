@@ -127,9 +127,10 @@ pub async fn sandbox_doctor(state: &Arc<AppState>) -> Value {
         if tb.check().ok {
             let ws = state.config.data_dir.join("sandbox-doctor").join("workspace");
             let _ = std::fs::create_dir_all(&ws);
-            let probe = "printf 'inside\\n'; id -u; if (exec 3<>/dev/tcp/127.0.0.1/8787) 2>/dev/null; then echo LOOPBACK_OPEN; else echo LOOPBACK_BLOCKED; fi; echo \"SECRET=${LOOPHOLE_LLM_API_KEY:-unset}\"; echo \"NET_LLM=${LOOPHOLE_LLM_MODEL:-unset}\"; command -v freenet fdev fdev-lab sandbox-entry nix | wc -l; if [ -r /freenet-src/Cargo.toml ]; then echo SRC_READABLE; else echo SRC_MISSING; fi; if touch /freenet-src/.write-probe 2>/dev/null; then echo SRC_WRITABLE; else echo SRC_RO; fi; echo \"FREENET_SRC=${FREENET_SRC:-unset}\"";
+            let probe = "printf 'inside\\n'; id -u; if (exec 3<>/dev/tcp/127.0.0.1/8787) 2>/dev/null; then echo LOOPBACK_OPEN; else echo LOOPBACK_BLOCKED; fi; echo \"SECRET=${LOOPHOLE_LLM_API_KEY:-unset}\"; echo \"NET_LLM=${LOOPHOLE_LLM_MODEL:-unset}\"; command -v freenet fdev fdev-lab sandbox-entry nix | wc -l; if [ -r /freenet-src/Cargo.toml ]; then echo SRC_READABLE; else echo SRC_MISSING; fi; if touch /freenet-src/.write-probe 2>/dev/null; then echo SRC_WRITABLE; else echo SRC_RO; fi; echo \"FREENET_SRC=${FREENET_SRC:-unset}\"; if [ -d /crate-src ]; then echo CRATE_DIR_OK; else echo CRATE_DIR_MISSING; fi; if touch /crate-src/.write-probe 2>/dev/null; then echo CRATE_WRITABLE; else echo CRATE_RO; fi; echo \"CRATE_SRC=${CRATE_SRC:-unset}\"";
             let mut spec = SandboxSpec::new("doctor", &ws, &state.config.skills_dir);
             spec.freenet_src = source::source_dir(&state.config);
+            spec.crate_src = Some(state.config.crate_cache_dir.clone());
             spec.network = NetworkProfile::None;
             spec.shell = true;
             spec.argv = vec![probe.to_string()];
@@ -179,6 +180,19 @@ pub async fn sandbox_doctor(state: &Arc<AppState>) -> Value {
                             "/freenet-src readable and read-only; FREENET_SRC=/freenet-src".into()
                         } else {
                             format!("source mount probe output: {}", out.lines().collect::<Vec<_>>().join(" | "))
+                        },
+                    );
+                    let crate_ok = out.contains("CRATE_DIR_OK")
+                        && out.contains("CRATE_RO")
+                        && !out.contains("CRATE_WRITABLE")
+                        && out.contains("CRATE_SRC=/crate-src");
+                    push(
+                        "crate_src_mount",
+                        crate_ok,
+                        if crate_ok {
+                            "/crate-src readable and read-only; CRATE_SRC=/crate-src".into()
+                        } else {
+                            format!("crate mount probe output: {}", out.lines().collect::<Vec<_>>().join(" | "))
                         },
                     );
                     push(
@@ -260,6 +274,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = Config::from_env();
         cfg.data_dir = dir.clone();
+        cfg.crate_cache_dir = dir.join("crate-cache");
         let state = AppState::new(cfg).unwrap();
         (state, dir)
     }
@@ -354,13 +369,17 @@ mod tests {
         tb.require_ok().expect("toolbox ok");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
+        let cache = state.config.crate_cache_dir.clone();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("probe.txt"), "crate-source-ok").unwrap();
 
         // 1) env scrub + workspace rw + host path absent + loopback blocked.
         let mut s = SandboxSpec::new("run_it", &ws, &state.config.skills_dir);
         s.network = NetworkProfile::None;
         s.shell = true;
         s.freenet_src = source::source_dir(&state.config);
-        s.argv = vec![r#"set -e; echo "SECRET=${LOOPHOLE_LLM_API_KEY:-unset}"; echo hi > /workspace/note.txt; test ! -e /home/maciej; if (exec 3<>/dev/tcp/127.0.0.1/8787) 2>/dev/null; then echo LOOPBACK_OPEN; else echo LOOPBACK_BLOCKED; fi; echo "FREENET_SRC=${FREENET_SRC:-unset}"; grep -q 'name = "freenet"' /freenet-src/crates/core/Cargo.toml && echo SRC_READABLE; if touch /freenet-src/.write-probe 2>/dev/null; then echo SRC_WRITABLE; else echo SRC_RO; fi"#.into()];
+        s.crate_src = Some(cache.clone());
+        s.argv = vec![r#"set -e; echo "SECRET=${LOOPHOLE_LLM_API_KEY:-unset}"; echo hi > /workspace/note.txt; test ! -e /home/maciej; if (exec 3<>/dev/tcp/127.0.0.1/8787) 2>/dev/null; then echo LOOPBACK_OPEN; else echo LOOPBACK_BLOCKED; fi; echo "FREENET_SRC=${FREENET_SRC:-unset}"; grep -q 'name = "freenet"' /freenet-src/crates/core/Cargo.toml && echo SRC_READABLE; if touch /freenet-src/.write-probe 2>/dev/null; then echo SRC_WRITABLE; else echo SRC_RO; fi; echo "CRATE_SRC=${CRATE_SRC:-unset}"; cat /crate-src/probe.txt; echo; if touch /crate-src/.write-probe 2>/dev/null; then echo CRATE_WRITABLE; else echo CRATE_RO; fi"#.into()];
         let r = run_sandbox(&tb, &s).await.unwrap();
         assert_eq!(r.exit_code, Some(0), "stderr: {}", r.stderr);
         assert!(r.stdout.contains("SECRET=unset"), "{}", r.stdout);
@@ -368,6 +387,9 @@ mod tests {
         assert!(r.stdout.contains("SRC_READABLE") && r.stdout.contains("SRC_RO"), "{}", r.stdout);
         assert!(!r.stdout.contains("SRC_WRITABLE"), "freenet source must be read-only: {}", r.stdout);
         assert!(r.stdout.contains("FREENET_SRC=/freenet-src"), "{}", r.stdout);
+        assert!(r.stdout.contains("CRATE_SRC=/crate-src"), "{}", r.stdout);
+        assert!(r.stdout.contains("crate-source-ok"), "{}", r.stdout);
+        assert!(r.stdout.contains("CRATE_RO") && !r.stdout.contains("CRATE_WRITABLE"), "{}", r.stdout);
         assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap().trim(), "hi");
 
         // 2) output cap + timeout kill.

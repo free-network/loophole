@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL -o private/work/th_after_over_ceiling_wipe.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL
+Contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 18 bytes
+State written to private/work/th_after_over_ceiling_wipe.state.cbor
+

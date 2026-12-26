@@ -8,8 +8,10 @@
 
 pub mod agent_mcp;
 pub mod agents;
+pub mod assets;
 pub mod attacks;
 pub mod config;
+pub mod crates;
 pub mod db;
 pub mod demo;
 pub mod freenet;
@@ -19,6 +21,7 @@ pub mod model;
 pub mod pipeline;
 pub mod presets;
 pub mod report;
+pub mod retest;
 pub mod sandbox;
 pub mod server;
 pub mod skills;

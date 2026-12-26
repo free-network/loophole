@@ -133,12 +133,15 @@ pub fn router(state: App) -> Router {
         .route("/api/skills", get(list_skills))
         .route("/api/skills/reload", post(reload_skills))
         .route("/api/skills/{id}", get(get_skill))
+        .route("/api/skills/{id}/resources/{*path}", get(get_skill_resource))
         .route("/api/reports", get(list_reports).post(generate_report))
         .route("/api/reports/{id}", get(get_report))
         .route("/api/reports/{id}/download", get(download_report))
         // --- agent tools API (workbench-side MCP tools, bearer token) and local hooks/sidecar
         .merge(crate::agent_mcp::http::router())
         .merge(crate::subnet::http::router())
+        .merge(crate::assets::http::router())
+        .merge(crate::retest::http::router())
         // --- MCP
         .route("/mcp", get(mcp_info).post(mcp_rpc))
         .fallback(fallback)
@@ -232,6 +235,8 @@ const BUDGET_SETTING_KEYS: &[(&str, u64, u64)] = &[
     ("agent_goals_token_budget", 0, 5_000_000),
     ("agent_planner_token_budget", 0, 20_000_000),
     ("agent_worker_token_budget", 0, 10_000_000),
+    ("agent_reverse_token_budget", 0, 10_000_000),
+    ("agent_retester_token_budget", 0, 10_000_000),
     ("agent_planner_max_children", 0, 64),
     ("agent_default_token_budget", 0, 20_000_000),
     ("agent_default_max_tool_calls", 0, 1000),
@@ -259,6 +264,18 @@ fn validate_budget_setting(key: &str, val: &str) -> Result<(), String> {
         return Err(format!("{key} must be a whole number between {min} and {max}, or 'unlimited'"));
     }
     Ok(())
+}
+
+/// Validate the `clean_room_retest` setting (`off` | `high_critical` | `all`).
+fn validate_clean_room_retest(val: &str) -> Result<(), String> {
+    if matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "off" | "none" | "false" | "0" | "high_critical" | "high-critical" | "all"
+    ) {
+        Ok(())
+    } else {
+        Err("clean_room_retest must be off, high_critical or all".to_string())
+    }
 }
 
 /// Settings whose change requires regenerating the cluster HCL (and restarting the
@@ -289,6 +306,9 @@ fn settings_view(state: &AppState) -> Value {
             "agent_goals_token_budget": agent_tokens_view(s.agent_goals_token_budget),
             "agent_planner_token_budget": agent_tokens_view(s.agent_planner_token_budget),
             "agent_worker_token_budget": agent_tokens_view(s.agent_worker_token_budget),
+            "agent_reverse_token_budget": agent_tokens_view(s.agent_reverse_token_budget),
+            "agent_retester_token_budget": agent_tokens_view(s.agent_retester_token_budget),
+            "clean_room_retest": s.clean_room_retest,
             "agent_planner_max_children": s.agent_planner_max_children
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "unlimited".to_string()),
@@ -329,6 +349,9 @@ async fn put_settings(
         if k == "autonomy" {
             val.parse::<Autonomy>().map_err(ApiError::bad)?;
         }
+        if k == "clean_room_retest" {
+            validate_clean_room_retest(&val).map_err(ApiError::bad)?;
+        }
         state.db.set_setting(k, &val)?;
         hcl_changed = setting_affects_cluster_hcl(k);
     } else {
@@ -346,6 +369,9 @@ async fn put_settings(
             if k == "autonomy" {
                 val.parse::<Autonomy>()
                     .map_err(|e| ApiError::bad(e))?;
+            }
+            if k == "clean_room_retest" {
+                validate_clean_room_retest(&val).map_err(ApiError::bad)?;
             }
             if BUDGET_SETTING_KEYS.iter().any(|(bk, _, _)| bk == k) {
                 validate_budget_setting(k, &val).map_err(ApiError::bad)?;
@@ -930,6 +956,16 @@ async fn create_finding(State(state): State<App>, Json(mut f): Json<Finding>) ->
     f.updated_at = now;
     state.db.save_finding(&f)?;
     state.emit("finding", f.run_id.as_deref(), None, serde_json::to_value(&f).unwrap_or(Value::Null));
+    // Optional automatic clean-room retest of a confirmed finding (setting-gated; off by
+    // default). Never fails the create.
+    if f.status == FindingStatus::Confirmed {
+        let _ = crate::retest::runner::maybe_auto_clean_room(
+            &state,
+            &f.id,
+            "auto:clean_room_retest",
+        )
+        .await;
+    }
     Ok(Json(f))
 }
 
@@ -939,7 +975,37 @@ async fn get_finding(State(state): State<App>, Path(id): Path<String>) -> Result
         .get_finding(&id)?
         .ok_or_else(|| ApiError::not_found(format!("unknown finding {id}")))?;
     let evidence = state.db.evidence_for_finding(&id)?;
-    Ok(Json(json!({ "finding": finding, "evidence": evidence })))
+    // Linked contract assets (FindingAsset joins + compact asset/version info) and
+    // retest history (clean-room + fix/regression), so the finding view is self-contained.
+    let links = state.db.list_finding_assets(&id)?;
+    let assets: Vec<Value> = links
+        .iter()
+        .map(|l| {
+            let asset = state.db.get_asset(&l.asset_id).ok().flatten();
+            let version = l
+                .version_id
+                .as_deref()
+                .and_then(|v| state.db.get_asset_version(v).ok().flatten());
+            json!({
+                "link": l,
+                "asset": asset,
+                "version": version,
+            })
+        })
+        .collect();
+    let retests = crate::retest::list_retests_view(
+        &state,
+        &crate::retest::RetestFilters {
+            finding_id: Some(id.clone()),
+            ..Default::default()
+        },
+    )?;
+    Ok(Json(json!({
+        "finding": finding,
+        "evidence": evidence,
+        "assets": assets,
+        "retests": retests,
+    })))
 }
 
 async fn patch_finding(
@@ -951,6 +1017,7 @@ async fn patch_finding(
         .db
         .get_finding(&id)?
         .ok_or_else(|| ApiError::not_found(format!("unknown finding {id}")))?;
+    let was_confirmed = finding.status == FindingStatus::Confirmed;
     if let Some(v) = body.get("status").and_then(|v| v.as_str()) {
         finding.status = v.parse::<FindingStatus>().map_err(ApiError::bad)?;
     }
@@ -975,6 +1042,14 @@ async fn patch_finding(
     finding.updated_at = now_iso();
     state.db.save_finding(&finding)?;
     state.emit("finding", finding.run_id.as_deref(), None, serde_json::to_value(&finding).unwrap_or(Value::Null));
+    if !was_confirmed && finding.status == FindingStatus::Confirmed {
+        let _ = crate::retest::runner::maybe_auto_clean_room(
+            &state,
+            &finding.id,
+            "auto:clean_room_retest",
+        )
+        .await;
+    }
     Ok(Json(finding))
 }
 
@@ -1020,6 +1095,15 @@ async fn get_skill(State(state): State<App>, Path(id): Path<String>) -> Result<J
     skills::get_skill(&state, &id)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("unknown skill {id}")))
+}
+
+async fn get_skill_resource(
+    State(state): State<App>,
+    Path((id, path)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    skills::read_skill_resource(&state, &id, &path)
+        .map(Json)
+        .map_err(|e| ApiError::not_found(format!("{e:#}")))
 }
 
 async fn reload_skills(State(state): State<App>) -> Json<Value> {
@@ -1889,6 +1973,9 @@ mod tests {
         assert_eq!(view["settings"]["agent_goals_token_budget"], "150000");
         assert_eq!(view["settings"]["agent_planner_token_budget"], "8000000");
         assert_eq!(view["settings"]["agent_worker_token_budget"], "2000000");
+        assert_eq!(view["settings"]["agent_reverse_token_budget"], "3000000");
+        assert_eq!(view["settings"]["agent_retester_token_budget"], "2000000");
+        assert_eq!(view["settings"]["clean_room_retest"], "off");
         assert_eq!(view["settings"]["agent_default_token_budget"], "9000000");
         assert_eq!(view["settings"]["agent_default_max_tool_calls"], "500");
         assert_eq!(view["settings"]["agent_default_max_wall_secs"], "3600");

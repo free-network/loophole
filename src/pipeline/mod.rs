@@ -286,6 +286,18 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
     }
 
     let vector_ids = resolve_vector_ids(&req.vector_ids)?;
+    // Contract-asset scope: explicit asset ids must be registered assets (deduped,
+    // order preserved). An unscoped run sees the whole catalog.
+    let mut asset_ids: Vec<String> = Vec::new();
+    for aid in &req.asset_ids {
+        let aid = aid.trim();
+        if !aid.is_empty() && !asset_ids.iter().any(|x| x == aid) {
+            asset_ids.push(aid.to_string());
+        }
+    }
+    if !asset_ids.is_empty() {
+        crate::assets::validate_asset_ids(state, &asset_ids)?;
+    }
 
     let autonomy = req.autonomy.unwrap_or(settings.autonomy);
     let max_steps = req.max_steps.unwrap_or(settings.default_max_steps).min(1000);
@@ -414,6 +426,7 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         max_wall_secs: if autonomous { max_wall_secs } else { 0 },
         max_rounds: if autonomous { max_rounds } else { 0 },
         max_agents: if autonomous { max_agents } else { 0 },
+        asset_ids,
         ..Default::default()
     };
     state.db.save_run(&run)?;
@@ -757,6 +770,12 @@ pub fn run_detail(state: &AppState, run_id: &str) -> Result<Option<RunDetail>> {
     let Some(run) = state.db.get_run(run_id)? else {
         return Ok(None);
     };
+    let mut assets: Vec<Asset> = Vec::new();
+    for aid in &run.asset_ids {
+        if let Some(a) = state.db.get_asset(aid)? {
+            assets.push(a);
+        }
+    }
     Ok(Some(RunDetail {
         run,
         intents: state.db.list_intents(run_id)?,
@@ -770,6 +789,7 @@ pub fn run_detail(state: &AppState, run_id: &str) -> Result<Option<RunDetail>> {
         approvals: state.db.list_approvals(run_id)?,
         subnet_agents: state.db.list_subnet_agents(run_id)?,
         cluster: state.db.get_subnet_cluster()?,
+        assets,
     }))
 }
 
@@ -1015,6 +1035,7 @@ pub fn build_fork_run(
         summary: None,
         parent_run_id: Some(source.id.clone()),
         model,
+        asset_ids: source.asset_ids.clone(),
         ..Default::default()
     })
 }

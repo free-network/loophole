@@ -518,6 +518,7 @@ fn persist_fallback_finding(
         created_at: now.clone(),
         updated_at: now,
         source: Some("vector".into()),
+        ..Default::default()
     };
     state.db.save_finding(&finding)?;
     if !ev_ids.is_empty() {
@@ -765,6 +766,21 @@ async fn run_intent_inner(
                     severity: f.severity.to_string(),
                     proven: proven || f.status == FindingStatus::Confirmed,
                 })?;
+            }
+
+            // 5b. Optional automatic clean-room retest of a newly confirmed finding
+            // (setting-gated, off by default; never fatal). Retest runners call
+            // `attacks::execute_vector` directly and never pass through this engine, so the
+            // oracle future stays non-recursive.
+            if let Some(f) = finding.as_ref() {
+                if f.status == FindingStatus::Confirmed {
+                    let _ = crate::retest::runner::maybe_auto_clean_room(
+                        state,
+                        &f.id,
+                        "auto:clean_room_retest",
+                    )
+                    .await;
+                }
             }
 
             // 6. Finalize the intent + worker.

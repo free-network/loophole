@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_after_state_badrem.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz
+Contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz: 346 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_after_state_badrem.state.cbor
+

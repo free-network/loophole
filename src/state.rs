@@ -40,6 +40,8 @@ impl RunControl {
 pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 150_000;
 pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 8_000_000;
 pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 2_000_000;
+pub const AGENT_REVERSE_TOKENS_DEFAULT: u64 = 3_000_000;
+pub const AGENT_RETESTER_TOKENS_DEFAULT: u64 = 2_000_000;
 /// Default run-level budgets for autonomous runs (override in Settings or per run;
 /// 0 / None = unlimited).
 pub const AGENT_RUN_TOKENS_DEFAULT: u64 = 9_000_000;
@@ -80,6 +82,8 @@ pub struct ResolvedSettings {
     pub agent_goals_token_budget: Option<u64>,
     pub agent_planner_token_budget: Option<u64>,
     pub agent_worker_token_budget: Option<u64>,
+    pub agent_reverse_token_budget: Option<u64>,
+    pub agent_retester_token_budget: Option<u64>,
     /// Planner `max_children` (`None` = unlimited; HCL u32::MAX).
     pub agent_planner_max_children: Option<u32>,
     /// Defaults for new autonomous runs (`None` = unlimited; 0 when applied to a Run).
@@ -88,6 +92,8 @@ pub struct ResolvedSettings {
     pub agent_default_max_wall_secs: Option<u64>,
     pub agent_default_max_rounds: Option<u32>,
     pub agent_default_max_agents: Option<u32>,
+    /// Automatic clean-room retest of confirmed findings: off | high_critical | all.
+    pub clean_room_retest: String,
 }
 
 pub struct AppState {
@@ -220,6 +226,16 @@ impl AppState {
                 Some(AGENT_WORKER_TOKENS_DEFAULT),
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
+            agent_reverse_token_budget: parse_budget_setting(
+                get("agent_reverse_token_budget"),
+                Some(AGENT_REVERSE_TOKENS_DEFAULT),
+            )
+            .and_then(|v| if v == 0 { None } else { Some(v) }),
+            agent_retester_token_budget: parse_budget_setting(
+                get("agent_retester_token_budget"),
+                Some(AGENT_RETESTER_TOKENS_DEFAULT),
+            )
+            .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_planner_max_children: parse_budget_setting(
                 get("agent_planner_max_children"),
                 Some(self.config.default_workers.clamp(1, 8) as u64),
@@ -248,6 +264,15 @@ impl AppState {
                 Some(AGENT_RUN_MAX_AGENTS_DEFAULT as u64),
             )
             .map(|v| v.min(u32::MAX as u64) as u32),
+            clean_room_retest: {
+                let v = get("clean_room_retest").unwrap_or_default().trim().to_ascii_lowercase();
+                match v.as_str() {
+                    "high_critical" | "high-critical" | "highcritical" => "high_critical".to_string(),
+                    "all" => "all".to_string(),
+                    "" | "off" | "none" | "false" | "0" => "off".to_string(),
+                    other => other.to_string(),
+                }
+            },
         }
     }
 
@@ -383,6 +408,8 @@ impl AppState {
             self.add_graph_edge(None, &format!("artifact:{}", i.artifact_id), &iid, "instantiated_as")?;
             self.add_graph_edge(None, &format!("testnet:{}", i.testnet_id), &iid, "hosts")?;
         }
+        // Contract-asset graph projection (asset nodes, relation/deployment/finding edges).
+        crate::assets::sync_asset_graph(self)?;
         Ok(())
     }
 
@@ -458,6 +485,9 @@ mod tests {
         assert_eq!(s.agent_goals_token_budget, Some(AGENT_GOALS_TOKENS_DEFAULT));
         assert_eq!(s.agent_planner_token_budget, Some(AGENT_PLANNER_TOKENS_DEFAULT));
         assert_eq!(s.agent_worker_token_budget, Some(AGENT_WORKER_TOKENS_DEFAULT));
+        assert_eq!(s.agent_reverse_token_budget, Some(AGENT_REVERSE_TOKENS_DEFAULT));
+        assert_eq!(s.agent_retester_token_budget, Some(AGENT_RETESTER_TOKENS_DEFAULT));
+        assert_eq!(s.clean_room_retest, "off");
         assert_eq!(s.agent_planner_max_children, Some(state.config.default_workers.clamp(1, 8)));
         assert_eq!(s.agent_default_token_budget, Some(AGENT_RUN_TOKENS_DEFAULT));
         assert_eq!(s.agent_default_max_tool_calls, Some(AGENT_RUN_TOOL_CALLS_DEFAULT));

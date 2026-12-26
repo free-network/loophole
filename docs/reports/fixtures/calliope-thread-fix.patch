@@ -1,0 +1,44 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -186,6 +186,11 @@
+     b
+ }
+ 
++/// Stable 16-byte key of a post (its post_id digest); used by the eviction guard.
++fn post_key(p: &Post) -> [u8; 16] {
++    post_id(p)
++}
++
+ pub fn post_id(p: &Post) -> [u8; 16] {
+     let digest = blake3::hash(&canonical_post_bytes(p));
+     let mut id = [0u8; 16];
+@@ -451,6 +456,15 @@
+     ) -> Result<UpdateModification<'static>, ContractError> {
+         let mut st: ThreadState = decode(state.as_ref())?;
+ 
++        // REFERENCE FIX (freenet-loophole retest fixture, FDA-C-01): remember the
++        // posts that already exist so a single update cannot evict them through
++        // the 300-post cap. The deployed contract truncates after merging, which
++        // lets an unauthenticated 300-post delta at the seq ceiling drain every
++        // existing post. Here an update that would drop a pre-existing post is
++        // rejected instead.
++        let existing_post_ids: std::collections::BTreeSet<[u8; 16]> =
++            st.posts.iter().map(post_key).collect();
++
+         let max_seq = st.posts.iter().map(|p| p.seq).max().unwrap_or(0);
+         let ceiling = max_seq.saturating_add(MAX_SEQ_GAP).min(MAX_SEQ);
+ 
+@@ -488,6 +502,13 @@
+             // keep the newest MAX_POSTS / MAX_REMOVALS entries
+             if st.posts.len() > MAX_POSTS {
+                 let cut = st.posts.len() - MAX_POSTS;
++                let kept: std::collections::BTreeSet<[u8; 16]> =
++                    st.posts[cut..].iter().map(post_key).collect();
++                if existing_post_ids.iter().any(|id| !kept.contains(id)) {
++                    return Err(ContractError::Other(
++                        "update would evict existing posts".to_string(),
++                    ));
++                }
+                 st.posts.drain(0..cut);
+             }
+             if st.removals.len() > MAX_REMOVALS {

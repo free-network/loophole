@@ -34,7 +34,43 @@ This document is deliberately opinionated. Where a decision is a recommendation 
 > own embedded testnets, and uses native MCP tool calling + policy hooks for autonomous runs (see
 > Appendix C, which supersedes those parts of the design). `autonomy` is recorded per run but does
 > not gate the deterministic vector pipeline; approvals exist for autonomous-run policy `ask`
-> decisions. No live node (port 7509) or external Freenet network is touched by code.
+> decisions. No live node (port 7509) or external Freenet network is touched by code — the only
+> live-node interaction is the **read-only** real-world asset capture (WS `Get`), see below.
+
+> **Enhancement: contract assets, retests, reverse worker and agent tools (2026-12-26, second pass).**
+> On top of the single-crate implementation, the workbench now includes:
+> - **Contract assets** (`src/assets/**`, tables `assets`/`asset_versions`/`asset_relations`/
+>   `asset_deployments`/`finding_assets`): `app`/`utility`/`blob` contract assets with versions
+>   (`preset`/`lab`/`reconstructed`/`real_world`/`fixed`/`uploaded`), typed relations, lab/real
+>   deployments, finding links and run/intent scoping (`run.asset_ids`, `intent.asset_ids`);
+>   the preset catalog is seeded at boot; real-world capture is GET-only against a node (default
+>   `ws://127.0.0.1:7509`) or manual upload; any version can be imported onto a lab testnet.
+> - **Retests** (`src/retest/**`, table `retests`): **fix/regression** retests re-run the finding's
+>   oracle against a chosen/captured/fixed version in a fresh lab testnet and map the oracle result
+>   to `reproduced`/`fixed`/`inconclusive`; **clean-room** retests spawn the restricted
+>   `loophole-retester` agent (tenant `retest:<id>`, synthetic lab-only run context, tool
+>   allowlist, `retest_context` redacted of finding report fields, mandatory negative control for
+>   `reproduced`/`fixed`, `retest_record_result`); optional auto clean-room on confirmed findings
+>   (`clean_room_retest` setting); verdicts update finding status (`fixed`), links, notes/evidence
+>   and history.
+> - **Reverse worker + reverse skills**: `loophole-reverse` (mixture `reverse`, spawned by the
+>   planner next to `worker`), `prompts/agent/reverse.md`; `calliope-reverse` skill bundle with
+>   resource files (reconstructed sources, findings, attack primitives, fixtures, scripts,
+>   evidence manifest), plus `contract-reverse-engineering`, `rust-crate-sources`,
+>   `contract-assets-and-retests`; skill resource loader/API/MCP tool (`skill_resource`,
+>   `GET /api/skills/:id/resources/:path`).
+> - **Agent tooling**: lab-testnet management tools (`testnet_list/get/create/stop/resize/smoke/
+>   logs/import`; ≤3 running, ≤1 gateway, ≤2 peers; never the live node), crates.io source fetch
+>   (`fetch_crate_source`/`crate_source_list`; shared cache mounted read-only at `/crate-src` in
+>   every sandbox), asset and retest tools, `_display` transcript labels on every tool,
+>   `ToolCall.display`/`result_excerpt`.
+> - **Readable transcript** (`web/app.js`): Conversation/Events toggle, Markdown assistant text,
+>   collapsed prompt bubbles and lazy collapsed tool-call cards (display/`_reason`, inputs,
+>   paired outputs, show-more), live refresh preserving open cards/scroll; Tool calls tab display
+>   and result excerpts.
+>
+> `docs/plans/contract-assets-retest-and-agent-tools.md` is the design contract; `docs/API.md`
+> lists the new routes/tools; `docs/UI.md` describes the Assets/findings/retests UI.
 
 ## 0. Executive summary
 

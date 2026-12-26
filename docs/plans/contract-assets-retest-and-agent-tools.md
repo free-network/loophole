@@ -1,8 +1,10 @@
 # Plan: contract assets, retests, reverse worker, testnet/crate tools and readable transcripts
 
-Status: **implementing** (decisions locked 2026-12-26). Builds on
+Status: **implemented** (decisions locked 2026-12-26; verification/E2E in progress — see
+[§11 Implementation status](#11-implementation-status-2026-12-26)). Builds on
 [`autonomous-agent-runs.md`](autonomous-agent-runs.md) (subagent-net runtime, bwrap/Nix sandbox, MCP
-bridges, goals/intents/facts/findings). This document is the contract for the next stages.
+bridges, goals/intents/facts/findings). This document is the contract for the stages below.
+
 
 ## 0. Locked decisions (user, 2026-12-26)
 
@@ -377,3 +379,51 @@ immutable once finished.
   (2M), both `unlimited`/`0` supported, in Settings/API/UI and HCL.
 - Asset/retest/UI file ownership during implementation: disjoint modules (`src/assets/**`,
   `src/retest/**`, `web/**` UI workstreams) with lead owning shared `model/db/hcl/server/policy`.
+
+## 11. Implementation status (2026-12-26)
+
+All five stages are implemented in the single crate; the verification report is
+[`docs/reports/assets-retests-e2e-report.md`](../reports/assets-retests-e2e-report.md).
+
+| Stage | Status | Where |
+| --- | --- | --- |
+| 1. Foundation + tools/readability | done | `src/model.rs` (`_display`/`result_excerpt`, skill resources), `src/crates.rs`, `src/sandbox/**` (`/crate-src`), `src/agent_mcp/**` (testnet + crate + `skill_resource` tools, `_display` injection/strip, excerpts), `src/subnet/{hcl,policy,supervisor,client}.rs` (reverse/retester agents + budgets + policy + prompts), `src/skills.rs` resources API, `web/**` transcript |
+| 2. Assets | done | `src/assets/**` (store/capture/http/tools/tests), `src/freenet/ws.rs` (`get_contract_with_code`, GET only), DB tables in `src/db.rs`, boot seeding in `src/main.rs`, router merge + finding enrichment in `src/server/mod.rs`, run/intent scope (`Run.asset_ids`, `Intent.asset_ids`), finding links, graph projection, CLI `assets`, UI Assets page + detail |
+| 3. Retests | done | `src/retest/**` (runner/tools/http/tests), DB `retests`, policy `AgentRole::Retester` + restricted allowlist, MCP caller resolution for `retest:<id>`, auto clean-room triggers, CLI `findings retest` + `retests`, UI finding Retests panel + transcript modal |
+| 4. Reverse worker + Calliope skills | done | `prompts/agent/{reverse,retester}.md`, `skills/calliope-reverse/**` (117 resources), `contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests`, `docs/SKILLS.md` (30 skills), HCL mixtures `reverse`/`retester` |
+| 5. Final | done | `docs/API.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/UI.md`, `docs/SKILLS.md`, report + fixtures + screenshots, full test suite, live restart + E2E, commits |
+
+### Deviations / decisions made during implementation
+
+- **Auto clean-room trigger point.** The plan suggested calling
+  `retest::maybe_auto_clean_room` from `attacks::finalize`. The retest runner itself executes
+  oracle vectors through `attacks::execute_vector`, so awaiting the retest module from `finalize`
+  makes the oracle future recursive and non-`Send` (Rust cannot prove the future type cycle). The
+  trigger therefore lives in:
+  - `src/pipeline/engine.rs` after a vector run records a confirmed finding (covers Attack-lab
+    vector runs, deterministic/LLM pipeline runs and agent `vector_run` oracle runs);
+  - `handle_vector_run` after `attach_oracle_confirmed_findings` copies findings into an
+    autonomous run (the `maybe_auto_clean_room` dedupe reuses the oracle finding's active retest by
+    `(vector_id, instance_id)` / `oracle_finding_id`);
+  - `POST /api/findings` and `PATCH /api/findings/:id` when a finding becomes confirmed.
+  Fix-retest oracle runs pass `run_id = None` and never trigger auto retests.
+- **Sandbox relay scope (decision (b)).** Agent-created lab testnets do not change the run's pinned
+  target testnet or the sandbox relay: `sandbox_exec` (`network=lab`) and `vector_run` use the run
+  target (`run_context.testnet`, `/workspace/testnet.json`); `testnet_create` is for isolated lab
+  work (`testnet_import`/`asset_import`, `testnet_smoke`, `testnet_logs`, retest fixtures). The
+  clean-room retester's synthetic run targets the prepared retest testnet/instance, so its
+  `vector_run`/`sandbox_exec` reach the prepared target. Documented in the skills/prompts and the
+  `testnet_create` tool description.
+- **Reference "fixed" version for the E2E.** To exercise a `fixed` verdict end to end, the
+  reconstruction of `calliope_thread` was patched with an eviction guard (reject updates that
+  would evict pre-existing posts through the 300-post cap) and built to wasm; the patch is checked
+  in at [`docs/reports/fixtures/calliope-thread-fix.patch`](../reports/fixtures/calliope-thread-fix.patch)
+  and used by `scripts/e2e-assets-retests.sh`.
+- **`_display`/`_reason` in policy digests.** `policy::args_digest` strips `_display` so hook
+  digests match workbench `ToolCall.args_digest` (effective args); `redact_args` drops `_display`.
+- **Asset deletion / graph.** Force-delete removes asset rows, versions, stored bytes, relations and
+  finding links, but lab/real deployments and retests always block (history); the graph has no
+  delete helpers, so deleted assets may leave their graph node behind.
+- **Test counts.** Control/tools agent tool registries now hold 45/44 tools respectively (30/27
+  static + `skill_resource` + 10 `asset_*` + 4/6 `retest_*`), asserted equal to the HCL
+  `CONTROL_TOOLS`/`TOOLS_TOOLS` lists by `subnet::hcl::tests::registry_and_policy_tool_lists_match`.

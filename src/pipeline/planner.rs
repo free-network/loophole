@@ -872,6 +872,7 @@ mod tests {
             version: "1".into(),
             body: format!("body of {id}"),
             updated_at: String::new(),
+            ..Default::default()
         };
         let skills = vec![
             new_skill("calliope-board-order-divergence", "calliope", &["calliope.board-equal-bump-order"]),
@@ -941,6 +942,7 @@ mod tests {
             version: "1".into(),
             body: String::new(),
             updated_at: String::new(),
+            ..Default::default()
         }];
         let allowed = llm_allowed_vectors(&cat, &[], None, "audit calliope and radica");
         let content = r#"```json
@@ -1041,6 +1043,7 @@ mod tests {
             version: "1".into(),
             body: String::new(),
             updated_at: String::new(),
+            ..Default::default()
         }];
         let run = Run {
             id: "run_x".into(),

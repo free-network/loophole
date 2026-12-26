@@ -92,10 +92,22 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RunCmd,
     },
-    /// Findings.
+    /// Findings (list, or start a retest).
     Findings {
+        #[command(subcommand)]
+        cmd: Option<FindingsCmd>,
         #[arg(long)]
         severity: Option<String>,
+    },
+    /// Contract assets (app / utility / blob contracts): list, show, capture, import.
+    Assets {
+        #[command(subcommand)]
+        cmd: AssetsCmd,
+    },
+    /// Finding retests (clean-room re-verification + fix/regression).
+    Retests {
+        #[command(subcommand)]
+        cmd: RetestsCmd,
     },
     /// Reports.
     Report {
@@ -171,6 +183,143 @@ enum ArchiveCmd {
     },
     /// Show whether the audit archive has been imported.
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum FindingsCmd {
+    /// Start a retest: clean_room (restricted retester agent) or fix (re-run the oracle against a chosen/fixed version).
+    Retest {
+        finding_id: String,
+        /// fix | clean_room (default fix)
+        #[arg(long, default_value = "fix")]
+        mode: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        deployment: Option<String>,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        testnet: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AssetsCmd {
+    /// List contract assets (optional kind/q/tag filters).
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Show one asset with versions, deployments, relations, findings and retests.
+    Show { asset_id: String },
+    /// Register a new contract asset.
+    Register {
+        name: String,
+        /// app | utility | blob
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    /// Capture a real-world contract read-only from a node (GET only) or from a manual upload.
+    Capture {
+        /// Existing asset id (omit to use name+kind).
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// app | utility | blob (required with --name)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Contract instance id / key (base58) to fetch read-only via WS Get.
+        #[arg(long)]
+        contract_key: Option<String>,
+        /// Node WS command URL (default ws://127.0.0.1:7509/v1/contract/command); read-only GET only.
+        #[arg(long)]
+        node_url: Option<String>,
+        /// Manual upload: path to a local WASM file (sent as wasm_base64).
+        #[arg(long)]
+        wasm_file: Option<PathBuf>,
+        /// Manual upload: base64 WASM.
+        #[arg(long)]
+        wasm_base64: Option<String>,
+        /// Manual upload: existing contract artifact id.
+        #[arg(long)]
+        artifact_id: Option<String>,
+        #[arg(long)]
+        params_hex: Option<String>,
+        #[arg(long)]
+        state_hex: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Import an asset version/deployment onto a lab testnet (creates a fresh lab testnet by default).
+    Import {
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Existing live lab testnet id (default: create a fresh one).
+        #[arg(long)]
+        testnet: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// Do not create a fresh testnet when --testnet is omitted (use a running lab testnet).
+        #[arg(long)]
+        no_create_testnet: bool,
+        #[arg(long)]
+        params_hex: Option<String>,
+        #[arg(long)]
+        state_hex: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RetestsCmd {
+    /// List retests (most recent first).
+    List {
+        #[arg(long)]
+        finding: Option<String>,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one retest (with finding summary and transcript availability).
+    Show { retest_id: String },
+    /// Cancel a pending/running retest (and its clean-room agent).
+    Cancel { retest_id: String },
+    /// Start a retest: clean_room or fix.
+    Start {
+        finding_id: String,
+        #[arg(long, default_value = "fix")]
+        mode: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        deployment: Option<String>,
+        #[arg(long)]
+        asset: Option<String>,
+        #[arg(long)]
+        testnet: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -343,7 +492,9 @@ enum SkillsCmd {
 fn build_config(data_dir: Option<PathBuf>) -> Config {
     let mut cfg = Config::from_env();
     if let Some(d) = data_dir {
-        cfg.data_dir = d;
+        // Recompute subnet dir, crate cache and agent tokens from the overridden
+        // data dir (a bare assignment would leave them pointing at the repo data/).
+        cfg.apply_data_dir_override(d);
     }
     cfg
 }
@@ -351,6 +502,13 @@ fn build_config(data_dir: Option<PathBuf>) -> Config {
 fn build_state(cfg: Config) -> Result<Arc<AppState>> {
     let state = AppState::new(cfg)?;
     presets::seed(&state)?;
+    // Seed the contract-asset catalog from the preset artifacts (idempotent; repairs
+    // missing versions/relations and never overwrites operator edits).
+    match freenet_loophole::assets::ensure_seeded(&state) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(assets = n, "seeded contract-asset catalog"),
+        Err(e) => tracing::warn!("asset seeding failed: {e:#}"),
+    }
     // Findings/evidence are never auto-imported: a fresh data directory starts empty and
     // findings are produced only by executable vectors. The historical audit snapshot is
     // opt-in via `freenet-loophole archive import`.
@@ -430,7 +588,11 @@ async fn main() -> Result<()> {
     if let Cmd::AgentMcp { role } = &cli.cmd {
         return freenet_loophole::agent_mcp::bridge::run_cli(role);
     }
-    let cfg = build_config(cli.data_dir.clone());
+    let mut cfg = build_config(cli.data_dir.clone());
+    // Keep Config.bind in sync with --addr / LOOPHOLE_ADDR: the generated cluster HCL, the
+    // policy hook URL and the MCP bridges derive their workbench URL from `bind`, so a server
+    // on a non-default port must not point its sidecar at :8787.
+    cfg.bind = cli.addr.clone();
 
     match cli.cmd {
         Cmd::AgentMcp { .. } => unreachable!(),
@@ -751,14 +913,229 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Findings { severity } => {
+        Cmd::Findings { cmd, severity } => {
             let client = http_client()?;
             let base = cli.server.trim_end_matches('/').to_string();
-            let path = match severity {
-                Some(s) => format!("{base}/api/findings?severity={s}"),
-                None => format!("{base}/api/findings"),
-            };
-            print_json(&get_json(&client, &path).await?);
+            match cmd {
+                Some(FindingsCmd::Retest {
+                    finding_id,
+                    mode,
+                    version,
+                    deployment,
+                    asset,
+                    testnet,
+                    notes,
+                }) => {
+                    print_json(
+                        &post_json(
+                            &client,
+                            &format!("{base}/api/findings/{finding_id}/retests"),
+                            &retest_body(&mode, version, deployment, asset, testnet, notes),
+                        )
+                        .await?,
+                    );
+                }
+                None => {
+                    let path = match severity {
+                        Some(s) => format!("{base}/api/findings?severity={s}"),
+                        None => format!("{base}/api/findings"),
+                    };
+                    print_json(&get_json(&client, &path).await?);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Assets { cmd } => {
+            let client = http_client()?;
+            let base = cli.server.trim_end_matches('/').to_string();
+            match cmd {
+                AssetsCmd::List { kind, q, tag } => {
+                    let mut params: Vec<String> = Vec::new();
+                    if let Some(k) = kind {
+                        params.push(format!("kind={k}"));
+                    }
+                    if let Some(q) = q {
+                        params.push(format!("q={q}"));
+                    }
+                    if let Some(t) = tag {
+                        params.push(format!("tag={t}"));
+                    }
+                    let path = if params.is_empty() {
+                        format!("{base}/api/assets")
+                    } else {
+                        format!("{base}/api/assets?{}", params.join("&"))
+                    };
+                    print_json(&get_json(&client, &path).await?);
+                }
+                AssetsCmd::Show { asset_id } => {
+                    print_json(&get_json(&client, &format!("{base}/api/assets/{asset_id}")).await?);
+                }
+                AssetsCmd::Register {
+                    name,
+                    kind,
+                    description,
+                    tags,
+                } => {
+                    let tags: Vec<String> = tags
+                        .map(|t| t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                        .unwrap_or_default();
+                    let mut body = json!({"name": name, "kind": kind});
+                    if let Some(d) = description {
+                        body["description"] = json!(d);
+                    }
+                    if !tags.is_empty() {
+                        body["tags"] = json!(tags);
+                    }
+                    print_json(&post_json(&client, &format!("{base}/api/assets"), &body).await?);
+                }
+                AssetsCmd::Capture {
+                    asset,
+                    name,
+                    kind,
+                    contract_key,
+                    node_url,
+                    wasm_file,
+                    wasm_base64,
+                    artifact_id,
+                    params_hex,
+                    state_hex,
+                    label,
+                    notes,
+                } => {
+                    let wasm_base64 = match (wasm_file, wasm_base64) {
+                        (Some(path), _) => {
+                            let bytes = std::fs::read(&path)
+                                .with_context(|| format!("read wasm file {}", path.display()))?;
+                            use base64::Engine as _;
+                            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+                        }
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let mut body = json!({});
+                    if let Some(v) = asset {
+                        body["asset_id"] = json!(v);
+                    }
+                    if let Some(v) = name {
+                        body["name"] = json!(v);
+                    }
+                    if let Some(v) = kind {
+                        body["kind"] = json!(v);
+                    }
+                    if let Some(v) = contract_key {
+                        body["contract_key"] = json!(v);
+                    }
+                    if let Some(v) = node_url {
+                        body["node_url"] = json!(v);
+                    }
+                    if let Some(v) = wasm_base64 {
+                        body["wasm_base64"] = json!(v);
+                    }
+                    if let Some(v) = artifact_id {
+                        body["artifact_id"] = json!(v);
+                    }
+                    if let Some(v) = params_hex {
+                        body["params_hex"] = json!(v);
+                    }
+                    if let Some(v) = state_hex {
+                        body["state_hex"] = json!(v);
+                    }
+                    if let Some(v) = label {
+                        body["label"] = json!(v);
+                    }
+                    if let Some(v) = notes {
+                        body["notes"] = json!(v);
+                    }
+                    print_json(&post_json(&client, &format!("{base}/api/assets/capture"), &body).await?);
+                }
+                AssetsCmd::Import {
+                    asset,
+                    version,
+                    deployment,
+                    testnet,
+                    name,
+                    no_create_testnet,
+                    params_hex,
+                    state_hex,
+                } => {
+                    let mut body = json!({"create_testnet": !no_create_testnet});
+                    if let Some(v) = asset {
+                        body["asset_id"] = json!(v);
+                    }
+                    if let Some(v) = version {
+                        body["version_id"] = json!(v);
+                    }
+                    if let Some(v) = deployment {
+                        body["deployment_id"] = json!(v);
+                    }
+                    if let Some(v) = testnet {
+                        body["testnet_id"] = json!(v);
+                    }
+                    if let Some(v) = name {
+                        body["name"] = json!(v);
+                    }
+                    if let Some(v) = params_hex {
+                        body["params_hex"] = json!(v);
+                    }
+                    if let Some(v) = state_hex {
+                        body["state_hex"] = json!(v);
+                    }
+                    print_json(&post_json(&client, &format!("{base}/api/assets/import"), &body).await?);
+                }
+            }
+            Ok(())
+        }
+        Cmd::Retests { cmd } => {
+            let client = http_client()?;
+            let base = cli.server.trim_end_matches('/').to_string();
+            match cmd {
+                RetestsCmd::List {
+                    finding,
+                    asset,
+                    status,
+                    limit,
+                } => {
+                    let mut params: Vec<String> = vec![format!("limit={limit}")];
+                    if let Some(f) = finding {
+                        params.push(format!("finding_id={f}"));
+                    }
+                    if let Some(a) = asset {
+                        params.push(format!("asset_id={a}"));
+                    }
+                    if let Some(s) = status {
+                        params.push(format!("status={s}"));
+                    }
+                    print_json(
+                        &get_json(&client, &format!("{base}/api/retests?{}", params.join("&"))).await?,
+                    );
+                }
+                RetestsCmd::Show { retest_id } => {
+                    print_json(&get_json(&client, &format!("{base}/api/retests/{retest_id}")).await?);
+                }
+                RetestsCmd::Cancel { retest_id } => {
+                    print_json(
+                        &post_json(&client, &format!("{base}/api/retests/{retest_id}/cancel"), &json!({})).await?,
+                    );
+                }
+                RetestsCmd::Start {
+                    finding_id,
+                    mode,
+                    version,
+                    deployment,
+                    asset,
+                    testnet,
+                    notes,
+                } => {
+                    print_json(
+                        &post_json(
+                            &client,
+                            &format!("{base}/api/findings/{finding_id}/retests"),
+                            &retest_body(&mode, version, deployment, asset, testnet, notes),
+                        )
+                        .await?,
+                    );
+                }
+            }
             Ok(())
         }
         Cmd::Report { cmd } => {
@@ -852,4 +1229,41 @@ async fn delete_json(client: &reqwest::Client, url: &str) -> Result<Value> {
 
 fn print_json(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()));
+}
+
+/// Normalize a CLI retest mode (`fix`, `clean-room`, `clean_room`, `auto`) to the API value.
+fn normalize_retest_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clean-room" | "clean_room" | "cleanroom" | "clean" => "clean_room".into(),
+        "auto" | "auto_clean_room" | "auto-clean-room" => "auto_clean_room".into(),
+        "fix" | "regression" | "" => "fix".into(),
+        other => other.to_string(),
+    }
+}
+
+fn retest_body(
+    mode: &str,
+    version: Option<String>,
+    deployment: Option<String>,
+    asset: Option<String>,
+    testnet: Option<String>,
+    notes: Option<String>,
+) -> Value {
+    let mut body = json!({"mode": normalize_retest_mode(mode)});
+    if let Some(v) = version {
+        body["version_id"] = json!(v);
+    }
+    if let Some(v) = deployment {
+        body["deployment_id"] = json!(v);
+    }
+    if let Some(v) = asset {
+        body["asset_id"] = json!(v);
+    }
+    if let Some(v) = testnet {
+        body["testnet_id"] = json!(v);
+    }
+    if let Some(v) = notes {
+        body["notes"] = json!(v);
+    }
+    body
 }

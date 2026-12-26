@@ -589,6 +589,7 @@ fn upsert_finding(
         created_at,
         updated_at: now,
         source: Some("attack-engine".to_string()),
+        ..Default::default()
     };
     state.db.save_finding(&finding)?;
     Ok(finding)

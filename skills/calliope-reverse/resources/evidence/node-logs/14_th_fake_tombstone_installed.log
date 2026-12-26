@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52 -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_fake_tombstone_installed.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52
+Contract DbXEaryVXThGEsiPojS7zbC35ZB9qPX3wggCVmxn7G52: 144 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_fake_tombstone_installed.state.cbor
+

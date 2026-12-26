@@ -20,10 +20,14 @@ use std::path::{Path, PathBuf};
 pub const GOALS_AGENT: &str = "loophole-goals";
 pub const PLANNER_AGENT: &str = "loophole-planner";
 pub const WORKER_AGENT: &str = "loophole-worker";
+pub const REVERSE_AGENT: &str = "loophole-reverse";
+pub const RETESTER_AGENT: &str = "loophole-retester";
 /// Mixture names (the `type` passed to hub `spawn`).
 pub const GOALS_MIXTURE: &str = "goals";
 pub const PLANNER_MIXTURE: &str = "planner";
 pub const WORKER_MIXTURE: &str = "worker";
+pub const REVERSE_MIXTURE: &str = "reverse";
+pub const RETESTER_MIXTURE: &str = "retester";
 /// MCP server names; wire tool names are `control.<tool>` / `tools.<tool>`.
 pub const CONTROL_MCP: &str = "control";
 pub const TOOLS_MCP: &str = "tools";
@@ -55,6 +59,35 @@ pub const CONTROL_TOOLS: &[&str] = &[
     "skills_read",
     "testnet_info",
     "get_freenet_source_path",
+    // agent lab-testnet management
+    "testnet_list",
+    "testnet_get",
+    "testnet_create",
+    "testnet_stop",
+    "testnet_resize",
+    "testnet_smoke",
+    "testnet_logs",
+    "testnet_import",
+    // crate + skill sources
+    "fetch_crate_source",
+    "crate_source_list",
+    "skill_resource",
+    // contract-centric assets
+    "asset_list",
+    "asset_get",
+    "asset_register",
+    "asset_update",
+    "asset_version_add",
+    "asset_link",
+    "asset_unlink",
+    "asset_capture_real",
+    "asset_import",
+    "asset_link_finding",
+    // retests
+    "retest_start",
+    "retest_list",
+    "retest_get",
+    "retest_cancel",
 ];
 
 pub const TOOLS_TOOLS: &[&str] = &[
@@ -75,6 +108,37 @@ pub const TOOLS_TOOLS: &[&str] = &[
     "facts_list",
     "findings_list",
     "get_freenet_source_path",
+    // agent lab-testnet management
+    "testnet_list",
+    "testnet_get",
+    "testnet_create",
+    "testnet_stop",
+    "testnet_resize",
+    "testnet_smoke",
+    "testnet_logs",
+    "testnet_import",
+    // crate + skill sources
+    "fetch_crate_source",
+    "crate_source_list",
+    "skill_resource",
+    // contract-centric assets
+    "asset_list",
+    "asset_get",
+    "asset_register",
+    "asset_update",
+    "asset_version_add",
+    "asset_link",
+    "asset_unlink",
+    "asset_capture_real",
+    "asset_import",
+    "asset_link_finding",
+    // retests (context/record_result are retester-only, still in the tools server)
+    "retest_start",
+    "retest_list",
+    "retest_get",
+    "retest_cancel",
+    "retest_context",
+    "retest_record_result",
 ];
 
 /// Read-only / idempotent tools: safe to re-run after a crash interrupted them.
@@ -91,6 +155,16 @@ pub const CONTROL_IDEMPOTENT: &[&str] = &[
     "skills_read",
     "testnet_info",
     "get_freenet_source_path",
+    "testnet_list",
+    "testnet_get",
+    "testnet_logs",
+    "fetch_crate_source",
+    "crate_source_list",
+    "skill_resource",
+    "asset_list",
+    "asset_get",
+    "retest_list",
+    "retest_get",
 ];
 
 pub const TOOLS_IDEMPOTENT: &[&str] = &[
@@ -105,6 +179,17 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
     "facts_list",
     "findings_list",
     "get_freenet_source_path",
+    "testnet_list",
+    "testnet_get",
+    "testnet_logs",
+    "fetch_crate_source",
+    "crate_source_list",
+    "skill_resource",
+    "asset_list",
+    "asset_get",
+    "retest_list",
+    "retest_get",
+    "retest_context",
 ];
 
 // Token budgets (per agent type; the workbench's run token budget is enforced
@@ -113,6 +198,8 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
 pub const GOALS_MAX_TOKENS: u64 = 150_000;
 pub const PLANNER_MAX_TOKENS: u64 = 8_000_000;
 pub const WORKER_MAX_TOKENS: u64 = 2_000_000;
+pub const REVERSE_MAX_TOKENS: u64 = 3_000_000;
+pub const RETESTER_MAX_TOKENS: u64 = 2_000_000;
 
 pub const GOALS_COMPACT_AT: u64 = 48_000;
 pub const PLANNER_COMPACT_AT: u64 = 96_000;
@@ -121,12 +208,14 @@ pub const COMPACT_KEEP: usize = 8;
 pub const GREP_RESULTS_OVER: u64 = 16_000;
 pub const HOOK_TIMEOUT: &str = "10s";
 
-/// The three prompt files read from `prompts_dir`.
+/// The five prompt files read from `prompts_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSet {
     pub goals: String,
     pub planner: String,
     pub worker: String,
+    pub reverse: String,
+    pub retester: String,
 }
 
 impl PromptSet {
@@ -139,18 +228,32 @@ impl PromptSet {
         let goals = read("goals.md").map_err(|e| anyhow!("missing goals prompt: {e:#}"))?;
         let planner = read("planner.md").map_err(|e| anyhow!("missing planner prompt: {e:#}"))?;
         let worker = read("worker.md").map_err(|e| anyhow!("missing worker prompt: {e:#}"))?;
-        for (name, p) in [("goals.md", &goals), ("planner.md", &planner), ("worker.md", &worker)] {
+        let reverse = read("reverse.md").map_err(|e| anyhow!("missing reverse prompt: {e:#}"))?;
+        let retester = read("retester.md").map_err(|e| anyhow!("missing retester prompt: {e:#}"))?;
+        for (name, p) in [
+            ("goals.md", &goals),
+            ("planner.md", &planner),
+            ("worker.md", &worker),
+            ("reverse.md", &reverse),
+            ("retester.md", &retester),
+        ] {
             if p.trim().is_empty() {
                 return Err(anyhow!("agent prompt {name} is empty"));
             }
         }
-        Ok(Self { goals, planner, worker })
+        Ok(Self { goals, planner, worker, reverse, retester })
     }
 
     /// Hash of the prompt contents (order-stable), recorded with the cluster.
     pub fn hash(&self) -> String {
         let mut h = Sha256::new();
-        for (name, text) in [("goals.md", &self.goals), ("planner.md", &self.planner), ("worker.md", &self.worker)] {
+        for (name, text) in [
+            ("goals.md", &self.goals),
+            ("planner.md", &self.planner),
+            ("worker.md", &self.worker),
+            ("reverse.md", &self.reverse),
+            ("retester.md", &self.retester),
+        ] {
             h.update(name.as_bytes());
             h.update([0u8]);
             h.update(text.as_bytes());
@@ -179,6 +282,8 @@ pub struct HclOptions {
     pub goals_max_tokens: Option<u64>,
     pub planner_max_tokens: Option<u64>,
     pub worker_max_tokens: Option<u64>,
+    pub reverse_max_tokens: Option<u64>,
+    pub retester_max_tokens: Option<u64>,
     pub hook_timeout: String,
     /// Test override: MCP stdio commands for `control` / `tools`.
     pub mcp_command_control: Option<Vec<String>>,
@@ -212,6 +317,8 @@ impl HclOptions {
             goals_max_tokens: settings.agent_goals_token_budget,
             planner_max_tokens: settings.agent_planner_token_budget,
             worker_max_tokens: settings.agent_worker_token_budget,
+            reverse_max_tokens: settings.agent_reverse_token_budget,
+            retester_max_tokens: settings.agent_retester_token_budget,
             hook_timeout: HOOK_TIMEOUT.to_string(),
             mcp_command_control: None,
             mcp_command_tools: None,
@@ -461,7 +568,7 @@ pub fn render(opts: &HclOptions, prompts: &PromptSet) -> String {
         opts.planner_max_tokens,
         1,
         opts.worker_count,
-        &[WORKER_MIXTURE],
+        &[WORKER_MIXTURE, REVERSE_MIXTURE],
         PLANNER_COMPACT_AT,
         true,
     ));
@@ -472,6 +579,32 @@ pub fn render(opts: &HclOptions, prompts: &PromptSet) -> String {
         &prompts.worker,
         opts,
         opts.worker_max_tokens,
+        0,
+        0,
+        &[],
+        WORKER_COMPACT_AT,
+        true,
+    ));
+    out.push('\n');
+    out.push_str(&agent_block(
+        REVERSE_AGENT,
+        "Reverse-engineers Freenet contracts: WASM/source analysis, crate+node source, assets, lab probes and retest fixtures.",
+        &prompts.reverse,
+        opts,
+        opts.reverse_max_tokens,
+        0,
+        0,
+        &[],
+        WORKER_COMPACT_AT,
+        true,
+    ));
+    out.push('\n');
+    out.push_str(&agent_block(
+        RETESTER_AGENT,
+        "Clean-room retester: independently re-verifies one finding from evidence/contract context and records a verdict with a negative control.",
+        &prompts.retester,
+        opts,
+        opts.retester_max_tokens,
         0,
         0,
         &[],
@@ -496,6 +629,20 @@ pub fn render(opts: &HclOptions, prompts: &PromptSet) -> String {
         WORKER_MIXTURE,
         "Intent worker agent.",
         WORKER_AGENT,
+        &[TOOLS_MCP],
+    ));
+    out.push('\n');
+    out.push_str(&mixture_block(
+        REVERSE_MIXTURE,
+        "Reverse-engineering worker agent (contract WASM/source analysis, assets, retest fixtures).",
+        REVERSE_AGENT,
+        &[TOOLS_MCP],
+    ));
+    out.push('\n');
+    out.push_str(&mixture_block(
+        RETESTER_MIXTURE,
+        "Clean-room retester agent for finding re-verification.",
+        RETESTER_AGENT,
         &[TOOLS_MCP],
     ));
     out.push('\n');
@@ -631,6 +778,8 @@ mod tests {
             goals: "GOALS PROMPT\nline two with \"quotes\" and \\ backslash\n".into(),
             planner: "PLANNER PROMPT: `${not_interp}` and %{not_percent}".into(),
             worker: "WORKER PROMPT\n\tTabbed line\n".into(),
+            reverse: "REVERSE PROMPT\nreconstruct + probe\n".into(),
+            retester: "RETESTER PROMPT\nclean-room rules\n".into(),
         };
         let opts = HclOptions {
             exe: "/opt/loophole/freenet-loophole".into(),
@@ -642,6 +791,8 @@ mod tests {
             goals_max_tokens: Some(GOALS_MAX_TOKENS),
             planner_max_tokens: Some(PLANNER_MAX_TOKENS),
             worker_max_tokens: Some(WORKER_MAX_TOKENS),
+            reverse_max_tokens: Some(REVERSE_MAX_TOKENS),
+            retester_max_tokens: Some(RETESTER_MAX_TOKENS),
             hook_timeout: HOOK_TIMEOUT.into(),
             mcp_command_control: None,
             mcp_command_tools: None,
@@ -671,9 +822,13 @@ mod tests {
             "agent \"loophole-goals\"",
             "agent \"loophole-planner\"",
             "agent \"loophole-worker\"",
+            "agent \"loophole-reverse\"",
+            "agent \"loophole-retester\"",
             "mixture \"goals\"",
             "mixture \"planner\"",
             "mixture \"worker\"",
+            "mixture \"reverse\"",
+            "mixture \"retester\"",
             "hook \"loophole-policy\"",
             "on = \"pre_tool\"",
             "tools = [\"control.*\", \"tools.*\"]",
@@ -682,7 +837,7 @@ mod tests {
             "prefix = \"Bearer \"",
             "timeout = \"10s\"",
             "on_lost = \"deny\"",
-            "spawns = [\"worker\"]",
+            "spawns = [\"worker\", \"reverse\"]",
             "isolated = true",
             "call_reasons = true",
             "grep_results = 16000",
@@ -717,6 +872,8 @@ mod tests {
         opts.goals_max_tokens = None;
         opts.planner_max_tokens = None;
         opts.worker_max_tokens = None;
+        opts.reverse_max_tokens = None;
+        opts.retester_max_tokens = None;
         opts.worker_count = u32::MAX;
         let gen = generate(&opts).unwrap();
         let hcl = &gen.hcl;
@@ -754,6 +911,8 @@ mod tests {
         assert_eq!(o.goals_max_tokens, Some(GOALS_MAX_TOKENS));
         assert_eq!(o.planner_max_tokens, Some(PLANNER_MAX_TOKENS));
         assert_eq!(o.worker_max_tokens, Some(WORKER_MAX_TOKENS));
+        assert_eq!(o.reverse_max_tokens, Some(REVERSE_MAX_TOKENS));
+        assert_eq!(o.retester_max_tokens, Some(RETESTER_MAX_TOKENS));
         assert_eq!(o.worker_count, state.config.default_workers.clamp(1, 8));
 
         // Custom finite budgets.
@@ -771,12 +930,19 @@ mod tests {
         state.db.set_setting("agent_goals_token_budget", "unlimited").unwrap();
         state.db.set_setting("agent_planner_token_budget", "unlimited").unwrap();
         state.db.set_setting("agent_worker_token_budget", "unlimited").unwrap();
+        state.db.set_setting("agent_reverse_token_budget", "unlimited").unwrap();
+        state.db.set_setting("agent_retester_token_budget", "unlimited").unwrap();
         state.db.set_setting("agent_planner_max_children", "unlimited").unwrap();
-        let o = HclOptions::from_state(&state);
+        let mut o = HclOptions::from_state(&state);
         assert_eq!(o.goals_max_tokens, None);
         assert_eq!(o.planner_max_tokens, None);
         assert_eq!(o.worker_max_tokens, None);
+        assert_eq!(o.reverse_max_tokens, None);
+        assert_eq!(o.retester_max_tokens, None);
         assert_eq!(o.worker_count, u32::MAX);
+        // Tests must not depend on the repo prompt files being present.
+        let (_, prompts) = sample_opts();
+        o.prompts_override = Some(prompts);
         let hcl = generate(&o).unwrap().hcl;
         assert!(!hcl.contains("max_tokens ="));
         assert!(hcl.contains("max_children = 4294967295"));
@@ -851,6 +1017,48 @@ mod tests {
     }
 
     #[test]
+    fn registry_and_policy_tool_lists_match() {
+        use crate::agent_mcp::tools::tool_defs;
+        use std::collections::BTreeSet;
+        let names = |role: &str| -> BTreeSet<String> {
+            tool_defs(role)
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+                .collect()
+        };
+        let control = names("control");
+        let tools = names("tools");
+        let hcl_control: BTreeSet<String> = CONTROL_TOOLS.iter().map(|s| s.to_string()).collect();
+        let hcl_tools: BTreeSet<String> = TOOLS_TOOLS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(control, hcl_control, "CONTROL_TOOLS must equal the control tool registry");
+        assert_eq!(tools, hcl_tools, "TOOLS_TOOLS must equal the tools tool registry");
+        for name in CONTROL_IDEMPOTENT {
+            assert!(hcl_control.contains(*name), "CONTROL_IDEMPOTENT has unknown tool {name}");
+        }
+        for name in TOOLS_IDEMPOTENT {
+            assert!(hcl_tools.contains(*name), "TOOLS_IDEMPOTENT has unknown tool {name}");
+        }
+        for name in [
+            "testnet_create",
+            "fetch_crate_source",
+            "crate_source_list",
+            "skill_resource",
+            "asset_capture_real",
+            "asset_import",
+            "retest_start",
+        ] {
+            assert!(hcl_control.contains(name), "control must allow {name}");
+            assert!(hcl_tools.contains(name), "tools must allow {name}");
+        }
+        for name in ["retest_context", "retest_record_result"] {
+            assert!(!hcl_control.contains(name), "control must not expose {name}");
+            assert!(hcl_tools.contains(name), "tools must expose {name}");
+        }
+        assert!(CONTROL_IDEMPOTENT.contains(&"skill_resource"));
+        assert!(TOOLS_IDEMPOTENT.contains(&"retest_context"));
+    }
+
+    #[test]
     fn prompt_set_loads_from_dir_and_rejects_missing() {
         let dir = std::env::temp_dir().join(format!("lp-hcl-prompts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -858,8 +1066,13 @@ mod tests {
         std::fs::write(dir.join("goals.md"), "g").unwrap();
         std::fs::write(dir.join("planner.md"), "p").unwrap();
         std::fs::write(dir.join("worker.md"), "w").unwrap();
+        std::fs::write(dir.join("reverse.md"), "r").unwrap();
+        std::fs::write(dir.join("retester.md"), "t").unwrap();
         let p = PromptSet::load(&dir).unwrap();
-        assert_eq!((p.goals.as_str(), p.planner.as_str(), p.worker.as_str()), ("g", "p", "w"));
+        assert_eq!(
+            (p.goals.as_str(), p.planner.as_str(), p.worker.as_str(), p.reverse.as_str(), p.retester.as_str()),
+            ("g", "p", "w", "r", "t")
+        );
         std::fs::remove_file(dir.join("worker.md")).unwrap();
         assert!(PromptSet::load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);

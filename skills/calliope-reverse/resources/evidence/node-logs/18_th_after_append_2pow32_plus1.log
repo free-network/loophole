@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_append_2pow32_plus1.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg
+Contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg: 132 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_append_2pow32_plus1.state.cbor
+

@@ -1455,6 +1455,7 @@ fn test_tool_dispatch(
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 source: Some("oracle".into()),
+                ..Default::default()
             };
             state.db.save_finding(&finding).map_err(|e| e.to_string())?;
             state.emit("finding", Some(&run_id), Some(&caller), serde_json::to_value(&finding).unwrap_or(Value::Null));

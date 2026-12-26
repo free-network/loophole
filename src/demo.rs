@@ -242,6 +242,7 @@ fn finding_from_value(v: &Value, now: &str) -> Option<(Finding, Vec<EvidenceDraf
         created_at,
         updated_at,
         source: Some(source),
+        ..Default::default()
     };
     Some((finding, drafts))
 }

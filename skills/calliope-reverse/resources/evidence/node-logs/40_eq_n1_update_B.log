@@ -1,0 +1,13 @@
+CMD: fdev --port 7535 execute update Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_n1_update_B.update.cbor
+EXIT: 0
+--- STDOUT ---
+Updating contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN
+  2026-12-26T11:04:00.803505Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN
+    at crates/fdev/src/commands.rs:471
+
+  2026-12-26T11:04:00.806180Z  INFO fdev::commands: Contract updated successfully, response_key: Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN, summary_bytes: 105
+    at crates/fdev/src/commands.rs:482
+
+
+--- STDERR ---
+

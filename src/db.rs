@@ -154,6 +154,42 @@ impl Db {
             CREATE TABLE IF NOT EXISTS subnet_cluster (
                 id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY, data TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
+            CREATE TABLE IF NOT EXISTS asset_versions (
+                id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL,
+                code_hash_hex TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_asset_versions_asset ON asset_versions(asset_id);
+            CREATE TABLE IF NOT EXISTS asset_relations (
+                id TEXT PRIMARY KEY, from_asset_id TEXT NOT NULL, to_asset_id TEXT NOT NULL,
+                relation TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_asset_relations_from ON asset_relations(from_asset_id);
+            CREATE INDEX IF NOT EXISTS idx_asset_relations_to ON asset_relations(to_asset_id);
+            CREATE TABLE IF NOT EXISTS asset_deployments (
+                id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL,
+                environment TEXT NOT NULL, testnet_id TEXT, instance_id TEXT,
+                contract_key TEXT, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_asset_deployments_asset ON asset_deployments(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_asset_deployments_instance ON asset_deployments(instance_id);
+            CREATE TABLE IF NOT EXISTS finding_assets (
+                id TEXT PRIMARY KEY, finding_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+                data TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'affected', created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_finding_assets_finding ON finding_assets(finding_id);
+            CREATE INDEX IF NOT EXISTS idx_finding_assets_asset ON finding_assets(asset_id);
+            CREATE TABLE IF NOT EXISTS retests (
+                id TEXT PRIMARY KEY, finding_id TEXT NOT NULL, data TEXT NOT NULL,
+                mode TEXT NOT NULL, status TEXT NOT NULL, asset_id TEXT, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_retests_finding ON retests(finding_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_retests_asset ON retests(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_retests_status ON retests(status);
             "#,
         )?;
         Ok(())
@@ -955,4 +991,350 @@ impl Db {
             .optional()?;
         s.map(from_row).transpose()
     }
+
+    // ---- contract-centric assets -----------------------------------------
+
+    pub fn save_asset(&self, a: &Asset) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO assets(id, data, kind, name, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, kind = excluded.kind, name = excluded.name, updated_at = excluded.updated_at",
+            params![a.id, json(a)?, a.kind.as_str(), a.name, a.created_at, a.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset(&self, id: &str) -> Result<Option<Asset>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM assets WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM assets ORDER BY kind ASC, name ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Asset>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_asset(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM assets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Delete one asset version row.
+    pub fn delete_asset_version(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM asset_versions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Delete all version rows of an asset.
+    pub fn delete_asset_versions_for_asset(&self, asset_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM asset_versions WHERE asset_id = ?1",
+            params![asset_id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete one asset deployment row.
+    pub fn delete_asset_deployment(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM asset_deployments WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Delete all deployment rows of an asset.
+    pub fn delete_asset_deployments_for_asset(&self, asset_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM asset_deployments WHERE asset_id = ?1",
+            params![asset_id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete all typed relations touching an asset (either direction).
+    pub fn delete_asset_relations_for_asset(&self, asset_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM asset_relations WHERE from_asset_id = ?1 OR to_asset_id = ?1",
+            params![asset_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_asset_version(&self, v: &AssetVersion) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO asset_versions(id, asset_id, data, code_hash_hex, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, asset_id = excluded.asset_id, code_hash_hex = excluded.code_hash_hex",
+            params![v.id, v.asset_id, json(v)?, v.code_hash_hex, v.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset_version(&self, id: &str) -> Result<Option<AssetVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM asset_versions WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_asset_versions(&self, asset_id: &str) -> Result<Vec<AssetVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM asset_versions WHERE asset_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<AssetVersion>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_asset_versions(&self) -> Result<Vec<AssetVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM asset_versions ORDER BY asset_id ASC, created_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<AssetVersion>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_asset_relation(&self, r: &AssetRelation) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO asset_relations(id, from_asset_id, to_asset_id, relation, data, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, relation = excluded.relation",
+            params![r.id, r.from_asset_id, r.to_asset_id, r.relation, json(r)?, r.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset_relation(&self, id: &str) -> Result<Option<AssetRelation>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM asset_relations WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn delete_asset_relation(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM asset_relations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_asset_relations(&self, asset_id: Option<&str>) -> Result<Vec<AssetRelation>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        match asset_id {
+            Some(aid) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM asset_relations WHERE from_asset_id = ?1 OR to_asset_id = ?1 ORDER BY created_at ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![aid], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(from_row::<AssetRelation>(r?)?);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare("SELECT data FROM asset_relations ORDER BY created_at ASC, id ASC")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(from_row::<AssetRelation>(r?)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_asset_deployment(&self, d: &AssetDeployment) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO asset_deployments(id, asset_id, data, environment, testnet_id, instance_id, contract_key, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, environment = excluded.environment,
+               testnet_id = excluded.testnet_id, instance_id = excluded.instance_id, contract_key = excluded.contract_key",
+            params![d.id, d.asset_id, json(d)?, d.environment, d.testnet_id, d.instance_id, d.contract_key, d.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset_deployment(&self, id: &str) -> Result<Option<AssetDeployment>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM asset_deployments WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_asset_deployments(&self, asset_id: &str) -> Result<Vec<AssetDeployment>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM asset_deployments WHERE asset_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<AssetDeployment>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_asset_deployments(&self) -> Result<Vec<AssetDeployment>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM asset_deployments ORDER BY asset_id ASC, created_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<AssetDeployment>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_deployment_by_instance(&self, instance_id: &str) -> Result<Option<AssetDeployment>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM asset_deployments WHERE instance_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![instance_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn find_deployment_by_contract_key(&self, contract_key: &str) -> Result<Option<AssetDeployment>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM asset_deployments WHERE contract_key = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![contract_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn save_finding_asset(&self, l: &FindingAsset) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO finding_assets(id, finding_id, asset_id, data, role, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, role = excluded.role",
+            params![l.id, l.finding_id, l.asset_id, json(l)?, l.role, l.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_finding_asset(&self, id: &str) -> Result<Option<FindingAsset>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM finding_assets WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn delete_finding_asset(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM finding_assets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_finding_assets(&self, finding_id: &str) -> Result<Vec<FindingAsset>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM finding_assets WHERE finding_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![finding_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<FindingAsset>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_asset_finding_links(&self, asset_id: &str) -> Result<Vec<FindingAsset>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM finding_assets WHERE asset_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<FindingAsset>(r?)?);
+        }
+        Ok(out)
+    }
+
+    // ---- retests ------------------------------------------------------------
+
+    pub fn save_retest(&self, r: &Retest) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO retests(id, finding_id, data, mode, status, asset_id, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, mode = excluded.mode, status = excluded.status, asset_id = excluded.asset_id",
+            params![r.id, r.finding_id, json(r)?, r.mode.as_str(), r.status.as_str(), r.asset_id, r.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_retest(&self, id: &str) -> Result<Option<Retest>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM retests WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_retests_for_finding(&self, finding_id: &str) -> Result<Vec<Retest>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM retests WHERE finding_id = ?1 ORDER BY created_at DESC, id DESC")?;
+        let rows = stmt.query_map(params![finding_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_retests_for_asset(&self, asset_id: &str) -> Result<Vec<Retest>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM retests WHERE asset_id = ?1 ORDER BY created_at DESC, id DESC")?;
+        let rows = stmt.query_map(params![asset_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_retests(&self, limit: usize) -> Result<Vec<Retest>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM retests ORDER BY created_at DESC, id DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_active_retests(&self) -> Result<Vec<Retest>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM retests WHERE status IN ('pending','running') ORDER BY created_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
 }

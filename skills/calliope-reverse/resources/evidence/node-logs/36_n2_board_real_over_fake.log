@@ -1,0 +1,9 @@
+CMD: fdev --port 7536 execute get 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/n2_board_real_over_fake.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu
+Contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 17238 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/n2_board_real_over_fake.state.cbor
+

@@ -1,0 +1,14 @@
+{
+  "node": "node1 ws7535",
+  "instance": "Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL",
+  "delta": "private/work/th_over_ceiling_delta.cbor (300 posts seq=2^32)",
+  "before_posts": 300,
+  "before_removals": 0,
+  "after_posts": 0,
+  "after_removals": 0,
+  "after_state_len": 18,
+  "after_state_blake3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+  "validate_own_params": "Ok(Valid)",
+  "fdev_update_log": "evidence/node/logs/51_th_update_over_ceiling_wipe.log",
+  "fdev_get_log": "evidence/node/logs/52_th_after_over_ceiling_wipe.log"
+}

@@ -1,0 +1,505 @@
+{
+  "baseline_real_board": {
+    "validate": "Ok(Valid)",
+    "threads": 43,
+    "removals": 4,
+    "pins": 1,
+    "state_bytes": 17257,
+    "state_blake3": "3ccd975518fbf1531e715df74b97976358fdc84063a0417bb4c5085510d50c2b",
+    "summary_bytes": 3190,
+    "summary_blake3": "3058722e8519e263b301a02be40a88e585fa5b3fd34d1d0f28784a13db3dff58"
+  },
+  "fda_c06_target": {
+    "thread": "8b3ddc5e47bc6e6610cdf9380bd89c5eaa23f6207f7110d0aed77679af4ac559",
+    "base_bump": 1,
+    "base_title": "Marina Village",
+    "base_nonce": "e144919680eab0036a598b7d7d9fc737",
+    "base_replies": 0
+  },
+  "fda_c06_metadata_hijack_check": {
+    "result": "Ok(new_state 17283 bytes)",
+    "threads": 43,
+    "entry_bump": 1099511627776,
+    "title": "HIJACKED",
+    "preview": "pwned-by-anyone",
+    "replies": 4294967295,
+    "created_ms": 18446744073709551615,
+    "thumb": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "nonce": "e144919680eab0036a598b7d7d9fc737",
+    "nonce_kept": true,
+    "state_blake3": "cb92c198a80b593c90eac94f1b1c38f8cff0f302168e6a9c4cd7633550876af3",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c06_restore_attempt_check": {
+    "result": "Ok(new_state 17283 bytes)",
+    "title": "HIJACKED",
+    "replies": 4294967295,
+    "bump": 1099511627776,
+    "unchanged": true
+  },
+  "fda_c06_bump_above_ceiling_check": {
+    "result": "Ok(new_state 17283 bytes)",
+    "title": "HIJACKED",
+    "unchanged": true,
+    "note": "bump>2^40 entry filtered by entry_ok, no error"
+  },
+  "fda_c06_replies_max_equal_bump_check": {
+    "result": "Ok(new_state 17261 bytes)",
+    "replies": 4294967295,
+    "title": "Marina Village",
+    "bump": 1,
+    "note": "replies max-joined even at equal bump; title/preview ignored"
+  },
+  "fda_c02_flood_check": {
+    "result": "Ok(new_state 27693 bytes)",
+    "delta_bytes": 27693,
+    "delta_blake3": "394a87ccdac44142a421f001557f7096e331c45fd404013465fb66b972cfd798",
+    "base_threads": 43,
+    "base_removals": 4,
+    "base_pins": 1,
+    "out_threads": 150,
+    "real_threads_remaining": 0,
+    "out_removals": 0,
+    "out_pins": 0,
+    "state_blake3": "d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c02_legit_after_flood_check": {
+    "result_hi": "Ok(new_state 27693 bytes)",
+    "hi_present": false,
+    "hi_unchanged": true,
+    "result_lo": "Ok(new_state 27693 bytes)",
+    "lo_present": false,
+    "lo_unchanged": true,
+    "note": "both updates Ok with state unchanged: silently dropped by cap"
+  },
+  "fda_c02_trim_removal_below_horizon": {
+    "result": "Ok(new_state 24465 bytes)",
+    "rem_bumps": [],
+    "threads": 150
+  },
+  "fda_c02_trim_removal_at_horizon": {
+    "result": "Ok(new_state 24624 bytes)",
+    "rem_bumps": [
+      1000
+    ],
+    "threads": 150
+  },
+  "fda_c02_trim_pin_evicted_thread": {
+    "result": "Ok(new_state 24505 bytes)",
+    "pins": [],
+    "note": "pin whose target thread is evicted by trim is dropped"
+  },
+  "fda_c02_trim_pin_absent_thread": {
+    "result": "Ok(new_state 24664 bytes)",
+    "pins": [
+      "77777777"
+    ],
+    "note": "pin for a thread absent from the state survives trim"
+  },
+  "fda_c04_order_dependence": {
+    "AB_state_blake3": "c7a519602079ca8647e23e3f73109b253aae2ab0bee896fa369d1ad6dd1e6a90",
+    "BA_state_blake3": "5efda4e76867178cad7a1f5ab68652431008269031c272df50cf73ec3c83a70b",
+    "states_differ": true,
+    "AB_title": "TITLE-A",
+    "BA_title": "TITLE-B",
+    "AB_preview": "preview-A",
+    "BA_preview": "preview-B",
+    "bump": 2
+  },
+  "fda_c04_summaries": {
+    "summary_AB_len": 3190,
+    "summary_BA_len": 3190,
+    "summaries_byte_identical": true,
+    "summary_blake3": "8bcbd2321b06eef76ad601e223e3ebe7cee7b5df3703fd6a563ea41cf0627a90"
+  },
+  "fda_c04_summary_blind": {
+    "delta_AB_vs_summary_BA": "Ok(delta 26 bytes)",
+    "delta_BA_vs_summary_AB": "Ok(delta 26 bytes)",
+    "delta_len": 26,
+    "delta_hex": "a36774687265616473806872656d6f76616c73806470696e7380"
+  },
+  "fda_c04_fullstate_merge": {
+    "AB_into_BA_title": "TITLE-B",
+    "BA_into_AB_title": "TITLE-A",
+    "AB_into_BA_unchanged": true,
+    "BA_into_AB_unchanged": true,
+    "note": "State merge is non-commutative on equal bump; neither node adopts the other title"
+  },
+  "fda_c04_control_different_bumps": {
+    "converged": true,
+    "title": "TITLE-B2",
+    "state_blake3": "2a4670be8228ecbe3ad59607c81f27f8ca1df9b3d8d5ea6283c0430903b4ccd7"
+  },
+  "n02_pin_replay_sequence": {
+    "steps": [
+      [
+        "Ok(new_state 408 bytes)",
+        [
+          [
+            true,
+            1000
+          ]
+        ]
+      ],
+      [
+        "Ok(new_state 409 bytes)",
+        [
+          [
+            false,
+            2000
+          ]
+        ]
+      ],
+      [
+        "Ok(new_state 409 bytes)",
+        [
+          [
+            false,
+            2000
+          ]
+        ]
+      ]
+    ],
+    "old_pin_replay_overwrote_newer": false,
+    "final_pins": [
+      [
+        false,
+        2000
+      ]
+    ],
+    "note": "FALSE: newer (False,2000) kept; old (True,1000) replay ignored"
+  },
+  "n02_pin_merge_matrix": {
+    "all_commutative": true,
+    "matrix": [
+      {
+        "a": [
+          true,
+          100
+        ],
+        "b": [
+          true,
+          100
+        ],
+        "result": [
+          [
+            true,
+            100
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          100
+        ],
+        "b": [
+          false,
+          100
+        ],
+        "result": [
+          [
+            true,
+            100
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          100
+        ],
+        "b": [
+          true,
+          200
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          100
+        ],
+        "b": [
+          false,
+          200
+        ],
+        "result": [
+          [
+            false,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          100
+        ],
+        "b": [
+          true,
+          100
+        ],
+        "result": [
+          [
+            true,
+            100
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          100
+        ],
+        "b": [
+          false,
+          100
+        ],
+        "result": [
+          [
+            false,
+            100
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          100
+        ],
+        "b": [
+          true,
+          200
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          100
+        ],
+        "b": [
+          false,
+          200
+        ],
+        "result": [
+          [
+            false,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          200
+        ],
+        "b": [
+          true,
+          100
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          200
+        ],
+        "b": [
+          false,
+          100
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          200
+        ],
+        "b": [
+          true,
+          200
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          true,
+          200
+        ],
+        "b": [
+          false,
+          200
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          200
+        ],
+        "b": [
+          true,
+          100
+        ],
+        "result": [
+          [
+            false,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          200
+        ],
+        "b": [
+          false,
+          100
+        ],
+        "result": [
+          [
+            false,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          200
+        ],
+        "b": [
+          true,
+          200
+        ],
+        "result": [
+          [
+            true,
+            200
+          ]
+        ],
+        "commutative": true
+      },
+      {
+        "a": [
+          false,
+          200
+        ],
+        "b": [
+          false,
+          200
+        ],
+        "result": [
+          [
+            false,
+            200
+          ]
+        ],
+        "commutative": true
+      }
+    ],
+    "equal_at_ms_case": "(True,200) wins over (False,200) in both orders -> max by (at_ms, pinned)"
+  },
+  "n02_older_true_pin_vs_newer_false": {
+    "pins": [
+      [
+        false,
+        2000
+      ]
+    ],
+    "older_rejected": true
+  },
+  "n02_control_zero_sig_pin": {
+    "result": "Ok(new_state 189 bytes)",
+    "pins": [],
+    "unchanged": true
+  },
+  "fda_c03_validate_fake_tombstone_pin": {
+    "validate": "Ok(Valid)",
+    "threads": 42,
+    "removals": 5,
+    "pins": 2,
+    "removed_thread": "03df3b7995ed18ac36c291dac119aad9b86cfe0f9d3275d8a876f2ec04b85517",
+    "removed_bump": 163,
+    "fake_removal_sig_zero": true,
+    "fake_pin_sig_zero": true,
+    "state_len": 17238,
+    "state_blake3": "465d4aa25063c1bfa77bd12bd533cb30f627f1b2fbee810f601a98c22d88b7e8"
+  },
+  "fda_c03_validate_minimal_fake": {
+    "validate": "Ok(Valid)",
+    "state_hex": "a36774687265616473806872656d6f76616c7381a46674687265616498200318df183b1879189518ed181818ac183618c2189118da18c1181918aa18d918b8186c18fe0f189d1832187518d818a8187618f218ec0418b81855176462756d70016561745f6d7301637369679840000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006470696e7381a46674687265616498200318df183b1879189518ed181818ac183618c2189118da18c1181918aa18d918b8186c18fe0f189d1832187518d818a8187618f218ec0418b81855176670696e6e6564f56561745f6d730163736967984000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "fda_c03_control_update_drops_zero_sig": {
+    "delta_result": "Ok(new_state 17257 bytes)",
+    "delta_unchanged": true,
+    "state_result": "Ok(new_state 17257 bytes)",
+    "state_unchanged": true,
+    "note": "both UpdateData::Delta and UpdateData::State verify removal signatures"
+  },
+  "fda_c03_control_removed_thread_present_invalid": {
+    "validate": "Ok(Invalid)"
+  },
+  "n04_state_v0_add_thread": {
+    "result": "Ok(new_state 17432 bytes)",
+    "threads": 44,
+    "unchanged": false,
+    "note": "43 -> 44 threads: State merges, does not replace"
+  },
+  "n04_removal_via_state_and_delta": {
+    "state_result": "Ok(new_state 245 bytes)",
+    "state_threads": 0,
+    "state_removals": 1,
+    "delta_result": "Ok(new_state 245 bytes)",
+    "identical": true,
+    "note": "State and Delta both verify the removal signature and apply it identically"
+  }
+}

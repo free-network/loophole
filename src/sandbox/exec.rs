@@ -2,8 +2,9 @@
 //!
 //! Every invocation gets a fresh PID/IPC/UTS/cgroup/net namespace and a fresh
 //! mount namespace: read-only FHS rootfs, read-only `/nix/store` (or `/nix` rw
-//! + daemon socket for nix), per-run `/workspace` rw, read-only `/skills` and
-//! relay/egress sockets, tmpfs `/tmp`, a minimal `/dev` and a fresh `/proc`.
+//! + daemon socket for nix), per-run `/workspace` rw, read-only `/skills`,
+//! `/freenet-src` and `/crate-src` (cached crates.io sources) plus relay/egress
+//! sockets, tmpfs `/tmp`, a minimal `/dev` and a fresh `/proc`.
 //! Host `/home`, `/etc`, `/run`, `/var`, the Docker socket and host loopback are
 //! never mounted; the environment is cleared and rebuilt from an allowlist.
 
@@ -78,6 +79,8 @@ pub struct SandboxSpec {
     pub gateway_ws_port: Option<u16>,
     /// Latest Freenet source checkout bound read-only at /freenet-src.
     pub freenet_src: Option<PathBuf>,
+    /// Shared crates.io source cache bound read-only at /crate-src (`CRATE_SRC=/crate-src`).
+    pub crate_src: Option<PathBuf>,
     /// Host directory bound read-only at /run/loophole/nix (nix.conf + pinned registry).
     pub nix_etc_dir: Option<PathBuf>,
     pub nix_enabled: bool,
@@ -105,6 +108,7 @@ impl SandboxSpec {
             testnet_id: None,
             gateway_ws_port: None,
             freenet_src: None,
+            crate_src: None,
             nix_etc_dir: None,
             nix_enabled: false,
             network: NetworkProfile::default(),
@@ -200,6 +204,9 @@ pub fn sandbox_env(spec: &SandboxSpec) -> Result<BTreeMap<String, String>> {
             super::source::SANDBOX_ENV.into(),
             super::source::SANDBOX_MOUNT.into(),
         );
+    }
+    if spec.crate_src.is_some() {
+        env.insert("CRATE_SRC".into(), "/crate-src".into());
     }
     if spec.nix_enabled {
         env.insert("NIX_CONF_DIR".into(), "/run/loophole/nix".into());
@@ -363,6 +370,14 @@ pub fn build_bwrap_args(toolbox: &Toolbox, spec: &SandboxSpec, cwd_rel: &str) ->
         a.push("--ro-bind".into());
         a.push(src.display().to_string());
         a.push(super::source::SANDBOX_MOUNT.into());
+    }
+    // Shared crates.io source cache: read-only at /crate-src (mounted even when empty).
+    if let Some(cache) = &spec.crate_src {
+        std::fs::create_dir_all(cache)
+            .with_context(|| format!("create crate cache dir {}", cache.display()))?;
+        a.push("--ro-bind".into());
+        a.push(cache.display().to_string());
+        a.push("/crate-src".into());
     }
 
     // Controlled network hops (Unix sockets only; no host loopback).
@@ -676,6 +691,11 @@ mod tests {
         let mut s5 = spec(&dir.join("ws"), &dir.join("skills"));
         s5.freenet_src = Some(dir.join("freenet-src"));
         assert_eq!(sandbox_env(&s5).unwrap().get("FREENET_SRC").unwrap(), "/freenet-src");
+        assert!(sandbox_env(&s5).unwrap().get("CRATE_SRC").is_none());
+        let mut s6 = spec(&dir.join("ws"), &dir.join("skills"));
+        s6.crate_src = Some(dir.join("crate-cache"));
+        let e6 = sandbox_env(&s6).unwrap();
+        assert_eq!(e6.get("CRATE_SRC").unwrap(), "/crate-src");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -708,6 +728,9 @@ mod tests {
         let src = dir.join("freenet-src");
         std::fs::create_dir_all(&src).unwrap();
         s.freenet_src = Some(src.clone());
+        let crate_cache = dir.join("crate-cache");
+        assert!(!crate_cache.exists(), "cache dir is created by the mount builder");
+        s.crate_src = Some(crate_cache.clone());
         s.relay_dir = Some(relay.clone());
         s.egress_sock = Some(sock.clone());
         s.nix_etc_dir = Some(nixetc.clone());
@@ -727,6 +750,11 @@ mod tests {
         assert!(joined.contains("/usr/bin/sandbox-entry"));
         assert!(joined.contains("/run/loophole/nix"));
         assert!(joined.contains(&format!("--ro-bind {} /freenet-src", src.display())), "freenet src ro-bind missing: {joined}");
+        assert!(
+            joined.contains(&format!("--ro-bind {} /crate-src", crate_cache.display())),
+            "crate cache ro-bind missing: {joined}"
+        );
+        assert!(crate_cache.is_dir(), "crate cache dir must be created for the mount");
         assert!(!joined.contains("/home/maciej"));
         assert!(!joined.contains("/root/"));
         assert!(!joined.contains("/var/run"));
@@ -740,6 +768,14 @@ mod tests {
         assert!(!j2.contains("--bind /nix /nix"));
         assert!(j2.contains("--ro-bind /nix/store /nix/store"));
         assert!(j2.contains("--chdir /workspace/sub"));
+        // still mounted under `network: none` (crate sources are local/read-only)
+        assert!(j2.contains("/crate-src"), "{j2}");
+        // no crate_src -> no /crate-src mount or env var.
+        let mut s3 = spec(&ws, &skills);
+        s3.network = NetworkProfile::None;
+        let j3 = build_bwrap_args(&tb, &s3, "").unwrap().join(" ");
+        assert!(!j3.contains("/crate-src"), "{j3}");
+        assert!(sandbox_env(&s3).unwrap().get("CRATE_SRC").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

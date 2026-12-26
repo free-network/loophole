@@ -126,6 +126,10 @@ pub enum AgentRole {
     Goals,
     Planner,
     Worker,
+    /// Reverse-engineering worker spawned by the planner alongside `worker`.
+    Reverse,
+    /// Clean-room retester spawned by the retest runner (`tenant = "retest:<id>"`).
+    Retester,
     Unknown,
 }
 
@@ -135,6 +139,8 @@ impl AgentRole {
             "goals" | "goal" => Self::Goals,
             "planner" | "plan" => Self::Planner,
             "worker" | "workers" => Self::Worker,
+            "reverse" | "reverser" | "reverse-worker" | "reverse_worker" => Self::Reverse,
+            "retester" | "retest" | "clean-room" | "clean_room" | "cleanroom" => Self::Retester,
             _ => Self::Unknown,
         }
     }
@@ -149,13 +155,72 @@ impl AgentRole {
             Self::Goals => "goals",
             Self::Planner => "planner",
             Self::Worker => "worker",
+            Self::Reverse => "reverse",
+            Self::Retester => "retester",
             Self::Unknown => "unknown",
         }
     }
     pub fn is_control(&self) -> bool {
         matches!(self, Self::Goals | Self::Planner)
     }
+    /// Roles that act on intents and hold the regular `tools.*` toolset.
+    pub fn is_worker_like(&self) -> bool {
+        matches!(self, Self::Worker | Self::Reverse)
+    }
+    pub fn is_retester(&self) -> bool {
+        matches!(self, Self::Retester)
+    }
+    /// Roles allowed to call the `tools.*` MCP server at all.
+    pub fn can_use_tools(&self) -> bool {
+        matches!(self, Self::Worker | Self::Reverse | Self::Retester)
+    }
+    /// Agent types the planner may spawn: worker and reverse (the retester is
+    /// spawned by the workbench retest runner, never by the planner).
+    pub fn spawnable_by_planner(&self) -> bool {
+        matches!(self, Self::Worker | Self::Reverse)
+    }
 }
+
+/// Tools the `goals` role may never call (it only decomposes the goal).
+const GOALS_DENIED_TOOLS: &[&str] = &[
+    "asset_register",
+    "asset_update",
+    "asset_version_add",
+    "asset_link",
+    "asset_unlink",
+    "asset_capture_real",
+    "asset_import",
+    "asset_link_finding",
+    "retest_start",
+    "retest_cancel",
+    "fetch_crate_source",
+];
+
+/// Restricted toolset for the clean-room retester: it must work only from
+/// `retest_context`, execute the prepared vector / sandbox probes, run a
+/// negative control and record a verdict. No run findings/facts/reports,
+/// no intent/goal writes, no asset writes, no testnet mutations.
+const RETESTER_TOOLS: &[&str] = &[
+    "retest_context",
+    "retest_record_result",
+    "sandbox_exec",
+    "workspace_list",
+    "workspace_read",
+    "workspace_write",
+    "vector_run",
+    "vectors_list",
+    "skills_list",
+    "skills_read",
+    "skill_resource",
+    "testnet_list",
+    "testnet_get",
+    "testnet_smoke",
+    "testnet_logs",
+    "testnet_info",
+    "get_freenet_source_path",
+    "fetch_crate_source",
+    "crate_source_list",
+];
 
 /// Arguments that must never be accepted from a model (host escape / mount /
 /// sandbox-escape / secret material).
@@ -231,6 +296,43 @@ pub fn resolve_agent(state: &AppState, agent: &HookAgent) -> Result<(Run, AgentR
     let Some(tenant) = tenant else {
         return Err("agent context has no tenant and is not a mirrored subnet agent".into());
     };
+    // Clean-room retester agents are spawned by the retest runner with the
+    // tenant `retest:<retest_id>` (not a workbench run). Resolve them to a
+    // synthetic read-only run context; audit rows attach to the finding's run.
+    if let Some(rid) = tenant.strip_prefix("retest:") {
+        let rid = rid.trim();
+        if rid.is_empty() {
+            return Err("retest tenant has no retest id".into());
+        }
+        let retest = state
+            .db
+            .get_retest(rid)
+            .map_err(|e| format!("lookup retest {rid}: {e}"))?
+            .ok_or_else(|| format!("tenant {tenant:?} names unknown retest {rid:?}"))?;
+        if from_type != AgentRole::Unknown && from_type != AgentRole::Retester {
+            return Err(format!(
+                "agent type {:?} is not a clean-room retester (tenant {tenant:?})",
+                agent.ty
+            ));
+        }
+        if let Some(r) = row.as_ref() {
+            let row_role = AgentRole::parse(&r.role);
+            if row_role != AgentRole::Retester {
+                return Err(format!(
+                    "agent {} is mapped to role {:?}, not retester",
+                    agent.id, r.role
+                ));
+            }
+        }
+        if retest.status.is_terminal() {
+            return Err(format!(
+                "retest {} is no longer active (status {})",
+                retest.id, retest.status
+            ));
+        }
+        let run = retest_run(state, &retest)?;
+        return Ok((run, AgentRole::Retester));
+    }
     let Some(run) = state
         .db
         .get_run(&tenant)
@@ -258,11 +360,23 @@ pub fn resolve_agent(state: &AppState, agent: &HookAgent) -> Result<(Run, AgentR
                 // `planner`; if a goals agent's first call races ahead of the
                 // supervisor's mirror, correct the row instead of denying the
                 // goals agent's later calls.
+                let worker_race = row_role.is_worker_like() && from_type.is_worker_like();
                 let goals_race = row_role == AgentRole::Planner
                     && from_type == AgentRole::Goals
                     && run.subnet_planner_id.as_deref() != Some(agent.id.as_str())
                     && run.status != RunStatus::Running;
-                if goals_race {
+                if worker_race {
+                    // An unmirrored reverse agent's first call may be registered
+                    // as a plain worker by the MCP handler; the hub's agent type
+                    // is authoritative and both roles have the same privileges.
+                    if row_role != from_type {
+                        let mut fixed = r.clone();
+                        fixed.role = from_type.as_str().into();
+                        fixed.mixture = Some(from_type.as_str().into());
+                        let _ = state.db.save_subnet_agent(&fixed);
+                    }
+                    from_type
+                } else if goals_race {
                     let mut fixed = r.clone();
                     fixed.role = "goals".into();
                     fixed.mixture = Some("goals".into());
@@ -305,13 +419,20 @@ pub fn resolve_agent(state: &AppState, agent: &HookAgent) -> Result<(Run, AgentR
                         ));
                     }
                 }
-                AgentRole::Worker => {
+                AgentRole::Worker | AgentRole::Reverse => {
                     if run.subnet_planner_id.is_none() {
                         return Err(format!(
-                            "unknown worker agent {} has no planner to have spawned it",
+                            "unknown {} agent {} has no planner to have spawned it",
+                            from_type.as_str(),
                             agent.id
                         ));
                     }
+                }
+                AgentRole::Retester => {
+                    return Err(format!(
+                        "retester agent {} must carry a retest:<id> tenant",
+                        agent.id
+                    ));
                 }
                 AgentRole::Unknown => {}
             }
@@ -331,6 +452,34 @@ pub fn resolve_agent(state: &AppState, agent: &HookAgent) -> Result<(Run, AgentR
         ));
     }
     Ok((run, role))
+}
+
+/// Synthetic run context for a clean-room retester. Reuses the finding's run id
+/// for audit rows, scopes the vector/testnet/instance to the prepared retest and
+/// pins the network profile to `lab` (never the live node).
+pub fn retest_run(state: &AppState, retest: &Retest) -> Result<Run, String> {
+    let finding = state
+        .db
+        .get_finding(&retest.finding_id)
+        .map_err(|e| format!("lookup finding {}: {e}", retest.finding_id))?;
+    let vector_id = finding.as_ref().and_then(|f| f.vector_id.clone());
+    let finding_run = finding
+        .as_ref()
+        .and_then(|f| f.run_id.clone())
+        .filter(|s| !s.is_empty());
+    Ok(Run {
+        id: finding_run.unwrap_or_else(|| retest.id.clone()),
+        goal: format!("clean-room retest {}", retest.id),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        target_testnet_id: retest.testnet_id.clone(),
+        target_instance_id: retest.instance_id.clone(),
+        vector_ids: vector_id.into_iter().collect(),
+        asset_ids: retest.asset_id.iter().cloned().collect(),
+        network_default: Some("lab".into()),
+        subnet_tenant: Some(format!("retest:{}", retest.id)),
+        ..Default::default()
+    })
 }
 
 fn normalized_keys(args: &Value) -> Vec<(String, Value)> {
@@ -617,10 +766,10 @@ fn check_intent_scope(state: &AppState, run: &Run, role: AgentRole, caller: &str
                 }
             }
             // control.intent_complete (planner fallback) is allowed for control roles;
-            // tools.intent_complete is only for workers on their own intent.
-            if tool == "tools.intent_complete" && role != AgentRole::Worker {
+            // tools.intent_complete is only for worker/reverse agents on their own intent.
+            if tool == "tools.intent_complete" && !role.is_worker_like() {
                 return Some(Outcome::deny(format!(
-                    "tools.intent_complete is only available to workers (caller role: {})",
+                    "tools.intent_complete is only available to worker or reverse agents (caller role: {})",
                     role.as_str()
                 )));
             }
@@ -680,8 +829,183 @@ fn check_control(state: &AppState, run: &Run, tool: &str, args: &Value) -> Optio
             }
             None
         }
+        "control.asset_link_finding" => {
+            if let Some(o) = check_finding_owned(state, run, tool, args) {
+                return Some(o);
+            }
+            None
+        }
+        "control.retest_start" => check_retest_start(state, run, args),
+        "control.retest_cancel" => check_retest_cancel(state, run, tool, args),
         _ => None,
     }
+}
+
+/// `retest_cancel` may only cancel retests whose finding belongs to this run.
+fn check_retest_cancel(state: &AppState, run: &Run, tool: &str, args: &Value) -> Option<Outcome> {
+    let rid = args
+        .get("retest_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    match state.db.get_retest(rid) {
+        Ok(Some(r)) => check_finding_owned(
+            state,
+            run,
+            tool,
+            &serde_json::json!({"finding_id": r.finding_id}),
+        ),
+        Ok(None) => Some(Outcome::deny(format!("unknown retest {rid:?}"))),
+        Err(e) => Some(Outcome::deny(format!("cannot check retest {rid:?}: {e}"))),
+    }
+}
+
+/// `asset_link_finding` / `retest_start` may only reference findings of this run
+/// (or unscoped manual findings). Findings of another run are denied.
+fn check_finding_owned(state: &AppState, run: &Run, tool: &str, args: &Value) -> Option<Outcome> {
+    let fid = args
+        .get("finding_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    match state.db.get_finding(fid) {
+        Ok(Some(f)) => {
+            if let Some(rid) = f.run_id.as_deref() {
+                if !rid.is_empty() && rid != run.id {
+                    return Some(Outcome::deny(format!(
+                        "finding {fid} belongs to another run ({rid}); {tool} only touches findings of this run"
+                    )));
+                }
+            }
+            None
+        }
+        Ok(None) => Some(Outcome::deny(format!("unknown finding {fid:?}"))),
+        Err(e) => Some(Outcome::deny(format!("cannot check finding {fid:?}: {e}"))),
+    }
+}
+
+/// `retest_start` requires an existing finding (owned by this run), and agents
+/// may only request `fix` or `clean_room`; `auto_clean_room` is system-triggered.
+fn check_retest_start(state: &AppState, run: &Run, args: &Value) -> Option<Outcome> {
+    if let Some(o) = check_finding_owned(state, run, "retest_start", args) {
+        return Some(o);
+    }
+    if let Some(mode) = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match mode.to_ascii_lowercase().as_str() {
+            "fix" | "clean_room" | "clean-room" => {}
+            "auto_clean_room" | "auto" => {
+                return Some(Outcome::deny(
+                    "auto clean-room retests are created automatically by the workbench when the clean_room_retest setting applies; use mode=clean_room or mode=fix",
+                ))
+            }
+            other => {
+                return Some(Outcome::deny(format!(
+                    "unknown retest mode {other:?} (allowed: fix, clean_room)"
+                )))
+            }
+        }
+    }
+    None
+}
+
+/// Extra restrictions for the clean-room retester: only its own retest id, only
+/// the finding's target vector, only its prepared testnet/instance and lab-only
+/// network for sandbox probes.
+fn check_retester_targets(run: &Run, short: &str, args: &Value) -> Option<Outcome> {
+    let retest_id = run
+        .subnet_tenant
+        .as_deref()
+        .and_then(|t| t.strip_prefix("retest:"))
+        .unwrap_or("");
+    match short {
+        "retest_context" | "retest_record_result" => {
+            let claimed = args
+                .get("retest_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match claimed {
+                None => {
+                    return Some(Outcome::deny(format!(
+                        "{short} requires the retest_id from your context ({retest_id})"
+                    )))
+                }
+                Some(id) if id != retest_id => {
+                    return Some(Outcome::deny(format!(
+                        "retest {id} is not this clean-room retester's retest ({retest_id})"
+                    )))
+                }
+                _ => {}
+            }
+        }
+        "vector_run" => {
+            if let Some(raw) = args
+                .get("vector_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let canonical = resolve_vector(raw).map(|d| d.id);
+                let matches = canonical
+                    .as_deref()
+                    .map(|c| run.vector_ids.iter().any(|v| v == c))
+                    .unwrap_or(false);
+                if !run.vector_ids.is_empty() && !matches {
+                    return Some(Outcome::deny(format!(
+                        "clean-room retester may only run the finding's target vector ({})",
+                        run.vector_ids.join(", ")
+                    )));
+                }
+            }
+            for (key, target) in [
+                ("testnet_id", run.target_testnet_id.as_deref()),
+                ("instance_id", run.target_instance_id.as_deref()),
+            ] {
+                if let (Some(v), Some(t)) = (
+                    args.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    target,
+                ) {
+                    if v != t {
+                        return Some(Outcome::deny(format!(
+                            "clean-room retester may only target its prepared {key} {t} (requested {v})"
+                        )));
+                    }
+                }
+            }
+        }
+        "sandbox_exec" => {
+            if let Some(n) = args
+                .get("network")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+            {
+                if n != "none" && n != "lab" {
+                    return Some(Outcome::deny(format!(
+                        "clean-room retester may only use network none or lab (requested {n:?})"
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Whether a clean-room retester may call the named `tools.*` tool (the same
+/// allowlist the hook policy enforces; also used by the MCP bridge handler as
+/// defense in depth).
+pub fn retester_tool_allowed(short: &str) -> bool {
+    RETESTER_TOOLS.contains(&short)
 }
 
 /// Evaluate the policy for one pre-tool hook question. Pure aside from read-only
@@ -722,9 +1046,9 @@ pub fn evaluate(
                     .and_then(Value::as_str)
                 {
                     let ty = ty.trim();
-                    if !ty.is_empty() && ty != "worker" && !ty.starts_with("loophole-worker") {
+                    if !ty.is_empty() && !AgentRole::from_type(ty).spawnable_by_planner() {
                         return Outcome::deny(format!(
-                            "the planner may only spawn worker agents (requested {ty:?})"
+                            "the planner may only spawn worker or reverse agents (requested {ty:?})"
                         ));
                     }
                 }
@@ -747,6 +1071,13 @@ pub fn evaluate(
             if !CONTROL_TOOLS.contains(&short) {
                 return Outcome::deny(format!("unknown control tool {tool:?}"));
             }
+            if role == AgentRole::Goals
+                && (short.starts_with("testnet_") || GOALS_DENIED_TOOLS.contains(&short))
+            {
+                return Outcome::deny(format!(
+                    "goals agents are read-only: {tool:?} is not allowed for the goals role"
+                ));
+            }
             if let Some(o) = check_control(state, run, tool, args) {
                 return o;
             }
@@ -756,14 +1087,24 @@ pub fn evaluate(
             Outcome::allow()
         }
         "tools" => {
-            if role != AgentRole::Worker {
+            if !role.can_use_tools() {
                 return Outcome::deny(format!(
-                    "tool {tool:?} is only available to worker agents (caller is {})",
+                    "tool {tool:?} is only available to worker, reverse or retester agents (caller is {})",
                     role.as_str()
                 ));
             }
             if !TOOLS_TOOLS.contains(&short) {
                 return Outcome::deny(format!("unknown tools tool {tool:?}"));
+            }
+            if role == AgentRole::Retester {
+                if !RETESTER_TOOLS.contains(&short) {
+                    return Outcome::deny(format!(
+                        "clean-room retesters may not call {tool:?}; use retest_context, vector_run, sandbox_exec, workspace/skills tools and retest_record_result"
+                    ));
+                }
+                if let Some(o) = check_retester_targets(run, short, args) {
+                    return o;
+                }
             }
             match tool {
                 "tools.sandbox_exec" => {
@@ -778,6 +1119,21 @@ pub fn evaluate(
                 }
                 "tools.workspace_list" | "tools.workspace_read" | "tools.workspace_write" => {
                     if let Some(o) = check_workspace_path(args) {
+                        return o;
+                    }
+                }
+                "tools.asset_link_finding" => {
+                    if let Some(o) = check_finding_owned(state, run, tool, args) {
+                        return o;
+                    }
+                }
+                "tools.retest_start" => {
+                    if let Some(o) = check_retest_start(state, run, args) {
+                        return o;
+                    }
+                }
+                "tools.retest_cancel" => {
+                    if let Some(o) = check_retest_cancel(state, run, tool, args) {
                         return o;
                     }
                 }
@@ -804,8 +1160,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Digest of the effective tool arguments. UI-only metadata (`_display`) is
+/// stripped so the hook digest matches the workbench `ToolCall.args_digest`
+/// (which is computed over effective args after `_display` is removed).
 pub fn args_digest(args: &Value) -> String {
-    sha256_hex(serde_json::to_string(args).unwrap_or_default().as_bytes())
+    let effective = match args {
+        Value::Object(o) => {
+            let mut m = o.clone();
+            m.remove("_display");
+            Value::Object(m)
+        }
+        other => other.clone(),
+    };
+    sha256_hex(serde_json::to_string(&effective).unwrap_or_default().as_bytes())
 }
 
 /// Redact secret-looking argument values before storing them in `tool_calls`.
@@ -815,6 +1182,10 @@ pub fn redact_args(args: &Value) -> Value {
             Value::Object(o) => {
                 let mut out = serde_json::Map::new();
                 for (k, val) in o {
+                    // UI-only transcript label: stored separately on the tool call.
+                    if k == "_display" {
+                        continue;
+                    }
                     let up = k.to_ascii_uppercase();
                     let secret = up.contains("SECRET")
                         || up.contains("TOKEN")
@@ -1493,5 +1864,407 @@ mod tests {
         audit_outcome(&state, &run, worker, "tools.sandbox_exec", Some("call_4"), &args_secret, &ask2).unwrap();
         let _ = redact_args(&args_secret);
         let _ = dir;
+    }
+
+    fn confirmed_finding(run_id: &str, vector: &str) -> Finding {
+        Finding {
+            id: "find_retest".into(),
+            vector_id: Some(vector.into()),
+            code: "T-1".into(),
+            run_id: Some(run_id.into()),
+            title: "t".into(),
+            severity: Severity::High,
+            class: VectorClass::OrderExecution,
+            confidence: Confidence::High,
+            status: FindingStatus::Confirmed,
+            target: "calliope_board".into(),
+            summary: String::new(),
+            root_cause: String::new(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reverse_and_retester_roles() {
+        assert_eq!(AgentRole::from_type("loophole-reverse@host"), AgentRole::Reverse);
+        assert_eq!(AgentRole::from_type("reverse"), AgentRole::Reverse);
+        assert_eq!(AgentRole::from_type("loophole-retester@host"), AgentRole::Retester);
+        assert_eq!(AgentRole::from_type("retester"), AgentRole::Retester);
+        assert_eq!(AgentRole::parse("worker"), AgentRole::Worker);
+        assert!(AgentRole::Reverse.is_worker_like());
+        assert!(AgentRole::Reverse.can_use_tools());
+        assert!(!AgentRole::Worker.is_retester());
+        assert!(!AgentRole::Retester.is_control());
+        assert!(AgentRole::Worker.spawnable_by_planner());
+        assert!(AgentRole::Reverse.spawnable_by_planner());
+        assert!(!AgentRole::Retester.spawnable_by_planner());
+        assert!(!AgentRole::Goals.spawnable_by_planner());
+    }
+
+    #[test]
+    fn reverse_worker_gets_worker_tools_and_spawn_rules() {
+        let (state, dir) = temp_state("reverse");
+        let run = make_run(&state, "run_rev");
+        let planner = "11111111-1111-1111-1111-111111111111";
+        let rev = "66666666-6666-6666-6666-666666666666";
+        make_agent(&state, &run, planner, "planner", "loophole-planner@h", None);
+        make_agent(&state, &run, rev, "reverse", "loophole-reverse@h", Some(planner));
+
+        // Resolves reverse role from the mirrored row.
+        let (r, role) = resolve_agent(
+            &state,
+            &hook_agent(rev, "loophole-reverse@h", Some("run_rev")),
+        )
+        .unwrap();
+        assert_eq!(r.id, "run_rev");
+        assert_eq!(role, AgentRole::Reverse);
+
+        // Reverse worker is worker-like: tools allowed, control denied.
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Reverse, rev, "tools.run_context", &json!({})).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Reverse, rev, "tools.skills_read", &json!({"skill_id": "x"})).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Reverse, rev, "control.goal_add", &json!({"title": "x"})).decision,
+            Decision::Deny
+        );
+        // intent_complete accepted for reverse workers on their own intent.
+        let intent = Intent {
+            id: "int_rev".into(),
+            run_id: "run_rev".into(),
+            title: "reverse".into(),
+            status: IntentStatus::Pending,
+            sequence: 1,
+            created_at: now_iso(),
+            assigned_agent_id: Some(rev.into()),
+            ..Default::default()
+        };
+        state.db.save_intent(&intent).unwrap();
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Reverse, rev, "tools.intent_complete", &json!({"intent_id": "int_rev", "summary": "ok"})).decision,
+            Decision::Allow
+        );
+
+        // Planner may spawn worker/reverse; not retester/goals/planner/unknown.
+        for ty in ["worker", "reverse", "loophole-worker@h", "loophole-reverse@h"] {
+            assert_eq!(
+                evaluate(&state, &run, AgentRole::Planner, planner, "spawn_agent", &json!({"type": ty})).decision,
+                Decision::Allow,
+                "spawn {ty}"
+            );
+        }
+        for ty in ["retester", "loophole-retester@h", "goals", "planner", "admin"] {
+            let o = evaluate(&state, &run, AgentRole::Planner, planner, "spawn_agent", &json!({"type": ty}));
+            assert_eq!(o.decision, Decision::Deny, "spawn {ty}");
+            assert!(o.reason.unwrap().contains("worker or reverse"), "spawn {ty}");
+        }
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Reverse, rev, "spawn_agent", &json!({"type": "worker"})).decision,
+            Decision::Deny
+        );
+
+        // Goals are read-only: testnet_* and mutating asset/retest tools denied.
+        for tool in [
+            "control.testnet_list",
+            "control.testnet_create",
+            "control.asset_register",
+            "control.asset_capture_real",
+            "control.retest_start",
+            "control.fetch_crate_source",
+        ] {
+            let o = evaluate(&state, &run, AgentRole::Goals, planner, tool, &json!({}));
+            assert_eq!(o.decision, Decision::Deny, "{tool}");
+            assert!(o.reason.unwrap().contains("read-only"), "{tool}");
+        }
+        // Goals may still read assets/skills.
+        for tool in ["control.asset_list", "control.asset_get", "control.skills_list", "control.skill_resource"] {
+            assert_eq!(
+                evaluate(&state, &run, AgentRole::Goals, planner, tool, &json!({})).decision,
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+
+        // Planner may use the new asset/testnet/retest control tools.
+        for tool in ["control.testnet_list", "control.asset_register", "control.skill_resource"] {
+            assert_eq!(
+                evaluate(&state, &run, AgentRole::Planner, planner, tool, &json!({})).decision,
+                Decision::Allow,
+                "{tool}"
+            );
+        }
+        // retest_start for an unknown finding is denied even for the planner.
+        let o = evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_start", &json!({"finding_id": "find_missing", "mode": "clean_room"}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("unknown finding"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_room_retester_context_and_restrictions() {
+        let (state, dir) = temp_state("retester");
+        let run = make_run(&state, "run_cr");
+        let rev = "66666666-6666-6666-6666-666666666666";
+        make_agent(&state, &run, rev, "reverse", "loophole-reverse@h", Some("11111111-1111-1111-1111-111111111111"));
+        let vector = crate::vectors::catalog()
+            .into_iter()
+            .find(|v| v.implemented)
+            .expect("implemented vector");
+        let finding = confirmed_finding("run_cr", &vector.id);
+        state.db.save_finding(&finding).unwrap();
+        let retest = Retest {
+            id: "retest_cr1".into(),
+            finding_id: finding.id.clone(),
+            mode: RetestMode::CleanRoom,
+            status: RetestStatus::Running,
+            asset_id: Some("asset_1".into()),
+            testnet_id: Some("tn_retest".into()),
+            instance_id: Some("inst_retest".into()),
+            created_at: now_iso(),
+            started_at: Some(now_iso()),
+            ..Default::default()
+        };
+        state.db.save_retest(&retest).unwrap();
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: "tn_retest".into(),
+                name: "retest-lab".into(),
+                status: TestnetStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .db
+            .save_instance(&ContractInstance {
+                id: "inst_retest".into(),
+                artifact_id: "art".into(),
+                testnet_id: "tn_retest".into(),
+                name: "retest-inst".into(),
+                kind: "lab".into(),
+                instance_id_b58: "x".into(),
+                code_hash_hex: "x".into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let agent_id = "99999999-9999-9999-9999-999999999999";
+        let ha = hook_agent(agent_id, "loophole-retester@h", Some("retest:retest_cr1"));
+        let (srun, role) = resolve_agent(&state, &ha).unwrap();
+        assert_eq!(role, AgentRole::Retester);
+        assert_eq!(srun.id, "run_cr", "audit attaches to the finding's run");
+        assert_eq!(srun.subnet_tenant.as_deref(), Some("retest:retest_cr1"));
+        assert_eq!(srun.target_testnet_id.as_deref(), Some("tn_retest"));
+        assert_eq!(srun.target_instance_id.as_deref(), Some("inst_retest"));
+        assert_eq!(srun.network_default.as_deref(), Some("lab"));
+
+        // Unknown retest / wrong agent type / terminal retest are rejected.
+        assert!(resolve_agent(&state, &hook_agent(agent_id, "loophole-retester@h", Some("retest:nope"))).is_err());
+        assert!(resolve_agent(&state, &hook_agent(agent_id, "loophole-worker@h", Some("retest:retest_cr1"))).is_err());
+        let mut done = retest.clone();
+        done.status = RetestStatus::Completed;
+        state.db.save_retest(&done).unwrap();
+        let err = resolve_agent(&state, &ha).unwrap_err();
+        assert!(err.contains("no longer active"), "{err}");
+        state.db.save_retest(&retest).unwrap();
+
+        // Restricted toolset: context/record + sandbox/vector/skills/testnet-read.
+        for tool in [
+            "tools.retest_context",
+            "tools.retest_record_result",
+            "tools.sandbox_exec",
+            "tools.workspace_read",
+            "tools.vector_run",
+            "tools.vectors_list",
+            "tools.skills_read",
+            "tools.skill_resource",
+            "tools.testnet_list",
+            "tools.testnet_get",
+            "tools.testnet_smoke",
+            "tools.testnet_logs",
+            "tools.get_freenet_source_path",
+            "tools.fetch_crate_source",
+        ] {
+            let args = match tool {
+                "tools.retest_context" | "tools.retest_record_result" => {
+                    json!({"retest_id": "retest_cr1", "verdict": "reproduced", "summary": "s", "negative_control": "n"})
+                }
+                "tools.vector_run" => json!({"vector_id": vector.id, "testnet_id": "tn_retest", "instance_id": "inst_retest"}),
+                "tools.sandbox_exec" => json!({"command": "true", "network": "lab"}),
+                _ => json!({}),
+            };
+            let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, tool, &args);
+            assert_eq!(o.decision, Decision::Allow, "{tool}: {o:?}");
+        }
+        // Denied: findings/facts/run context/evidence_read/goals/intents/writes/asset/testnet mutations.
+        for tool in [
+            "tools.run_context",
+            "tools.findings_list",
+            "tools.facts_list",
+            "tools.evidence_read",
+            "tools.propose_finding",
+            "tools.record_fact",
+            "tools.intent_complete",
+            "tools.testnet_create",
+            "tools.testnet_stop",
+            "tools.testnet_resize",
+            "tools.testnet_import",
+            "tools.asset_list",
+            "tools.asset_register",
+            "tools.asset_capture_real",
+            "tools.asset_link_finding",
+            "tools.retest_start",
+            "tools.retest_list",
+            "tools.retest_cancel",
+            "control.goal_list",
+            "control.goal_add",
+            "control.intent_assign",
+            "control.findings_list",
+        ] {
+            let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, tool, &json!({}));
+            assert_eq!(o.decision, Decision::Deny, "{tool}: {o:?}");
+        }
+        // retest_context must name its own retest id.
+        let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.retest_context", &json!({"retest_id": "retest_other"}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("not this clean-room retester"));
+        let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.retest_context", &json!({}));
+        assert_eq!(o.decision, Decision::Deny);
+        // vector_run only for the finding's target vector and prepared target.
+        let other = crate::vectors::catalog()
+            .into_iter()
+            .find(|v| v.implemented && v.id != vector.id)
+            .expect("second implemented vector");
+        let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.vector_run", &json!({"vector_id": other.id}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("target vector"));
+        let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.vector_run", &json!({"vector_id": vector.id, "instance_id": "inst_other"}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("prepared instance_id"));
+        // sandbox_exec lab-only.
+        let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.sandbox_exec", &json!({"command": "id", "network": "lab+web"}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("none or lab"));
+        assert_eq!(
+            evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.sandbox_exec", &json!({"command": "id", "network": "none"})).decision,
+            Decision::Allow
+        );
+
+        // A retester tenant cannot become a normal worker: worker type with retest tenant denied above.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_link_finding_and_retest_start_ownership() {
+        let (state, dir) = temp_state("ownership");
+        let run = make_run(&state, "run_own");
+        let other = make_run(&state, "run_other");
+        let planner = "11111111-1111-1111-1111-111111111111";
+        let worker = "22222222-2222-2222-2222-222222222222";
+        make_agent(&state, &run, planner, "planner", "loophole-planner@h", None);
+        make_agent(&state, &run, worker, "worker", "loophole-worker@h", Some(planner));
+        let mine = confirmed_finding("run_own", "calliope.board-equal-bump-order");
+        let theirs = Finding {
+            id: "find_other".into(),
+            run_id: Some("run_other".into()),
+            ..mine.clone()
+        };
+        let unscoped = Finding {
+            id: "find_manual".into(),
+            run_id: None,
+            ..mine.clone()
+        };
+        state.db.save_finding(&mine).unwrap();
+        state.db.save_finding(&theirs).unwrap();
+        state.db.save_finding(&unscoped).unwrap();
+
+        for (role, caller, server) in [
+            (AgentRole::Planner, planner, "control"),
+            (AgentRole::Worker, worker, "tools"),
+        ] {
+            for tool_name in ["asset_link_finding", "retest_start"] {
+                let tool = format!("{server}.{tool_name}");
+                let args = if tool_name == "retest_start" {
+                    json!({"finding_id": "find_retest", "mode": "fix"})
+                } else {
+                    json!({"finding_id": "find_retest", "asset_id": "asset_1"})
+                };
+                assert_eq!(evaluate(&state, &run, role, caller, &tool, &args).decision, Decision::Allow, "{tool} own");
+                let args_other = if tool_name == "retest_start" {
+                    json!({"finding_id": "find_other", "mode": "fix"})
+                } else {
+                    json!({"finding_id": "find_other", "asset_id": "asset_1"})
+                };
+                let o = evaluate(&state, &run, role, caller, &tool, &args_other);
+                assert_eq!(o.decision, Decision::Deny, "{tool} other run");
+                assert!(o.reason.unwrap().contains("another run"), "{tool}");
+                let args_manual = if tool_name == "retest_start" {
+                    json!({"finding_id": "find_manual", "mode": "fix"})
+                } else {
+                    json!({"finding_id": "find_manual", "asset_id": "asset_1"})
+                };
+                assert_eq!(evaluate(&state, &run, role, caller, &tool, &args_manual).decision, Decision::Allow, "{tool} unscoped");
+            }
+        }
+        // auto_clean_room is system-only; unknown mode denied.
+        for mode in ["auto_clean_room", "auto", "bogus"] {
+            let o = evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_start", &json!({"finding_id": "find_retest", "mode": mode}));
+            assert_eq!(o.decision, Decision::Deny, "mode {mode}");
+        }
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_start", &json!({"finding_id": "find_retest"})).decision,
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_start", &json!({"finding_id": "find_retest", "mode": "clean_room"})).decision,
+            Decision::Allow
+        );
+        // retest_cancel is scoped by the retest's finding.
+        let r = Retest {
+            id: "retest_own".into(),
+            finding_id: "find_retest".into(),
+            mode: RetestMode::CleanRoom,
+            status: RetestStatus::Running,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_retest(&r).unwrap();
+        let r_other = Retest {
+            id: "retest_other".into(),
+            finding_id: "find_other".into(),
+            mode: RetestMode::CleanRoom,
+            status: RetestStatus::Running,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_retest(&r_other).unwrap();
+        assert_eq!(
+            evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_cancel", &json!({"retest_id": "retest_own"})).decision,
+            Decision::Allow
+        );
+        let o = evaluate(&state, &run, AgentRole::Planner, planner, "control.retest_cancel", &json!({"retest_id": "retest_other"}));
+        assert_eq!(o.decision, Decision::Deny);
+        assert!(o.reason.unwrap().contains("another run"));
+        let _ = other;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn args_digest_and_audit_strip_display_metadata() {
+        let plain = json!({"title": "T", "intent_id": "i1"});
+        let with_display = json!({"title": "T", "intent_id": "i1", "_display": "Add goal T"});
+        assert_eq!(args_digest(&plain), args_digest(&with_display), "_display must not change the digest");
+        assert_ne!(args_digest(&plain), args_digest(&json!({"title": "T2", "intent_id": "i1"})));
+        let red = redact_args(&json!({"command": "ls", "_display": "List files", "token": "s"}));
+        assert!(red.get("_display").is_none(), "_display is not persisted in audit args");
+        assert_eq!(red["token"], "***");
+        assert_eq!(red["command"], "ls");
     }
 }

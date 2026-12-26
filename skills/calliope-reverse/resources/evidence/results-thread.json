@@ -1,0 +1,271 @@
+{
+  "n01_base": {
+    "base_posts": [
+      "post one",
+      "post two"
+    ],
+    "params_hex": "01e4d77f3717d08c731e70b8940e0586b9a45d27117edb0ae83e20e49a41283e751111111111111111111111111111111170726f6265",
+    "instance_hint": null
+  },
+  "n01_state_v0_p3_only": {
+    "variant": "State",
+    "result": "Ok(new_state 245 bytes)",
+    "out_b3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_p3_only_check": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three"
+    ]
+  },
+  "n01_delta_v1_p3_only": {
+    "variant": "Delta",
+    "result": "Ok(new_state 245 bytes)",
+    "out_b3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_p3_only_check": {
+    "posts": [
+      "post one",
+      "post two",
+      "post three"
+    ]
+  },
+  "n01_state_v0_zero_sig_removal": {
+    "variant": "State",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_zero_sig_removal_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "removals": 0
+  },
+  "n01_delta_v1_zero_sig_removal": {
+    "variant": "Delta",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_zero_sig_removal_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "removals": 0
+  },
+  "n01_state_v0_valid_removal": {
+    "variant": "State",
+    "result": "Ok(new_state 272 bytes)",
+    "out_b3": "5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_valid_removal_check": {
+    "posts": [
+      "post two"
+    ],
+    "removals": 1
+  },
+  "n01_delta_v1_valid_removal": {
+    "variant": "Delta",
+    "result": "Ok(new_state 272 bytes)",
+    "out_b3": "5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d",
+    "validate": "Ok(Valid)"
+  },
+  "n01_delta_v1_valid_removal_check": {
+    "posts": [
+      "post two"
+    ],
+    "removals": 1
+  },
+  "n01_state_v0_empty_posts": {
+    "variant": "State",
+    "result": "Ok(new_state 168 bytes)",
+    "out_b3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+    "validate": "Ok(Valid)"
+  },
+  "n01_state_v0_empty_posts_check": {
+    "posts": [
+      "post one",
+      "post two"
+    ],
+    "unchanged": true
+  },
+  "n01_stateanddelta_v2": {
+    "result": "Ok(new_state 244 bytes)",
+    "posts": [
+      "post one",
+      "post two",
+      "post four"
+    ],
+    "note": "state part merged; delta part not applied by this build (P5 absent)"
+  },
+  "n01_related_state_v3": {
+    "result": "Err(InvalidUpdate)"
+  },
+  "n01_related_delta_v4": {
+    "result": "Err(InvalidUpdate)"
+  },
+  "n01_related_stateanddelta_v5": {
+    "result": "Err(InvalidUpdate)"
+  },
+  "fda_c01_flood_300posts": {
+    "variant": "Delta",
+    "result": "Ok(new_state 25662 bytes)",
+    "out_b3": "b744809a664a906e881d77c85cfc0ed338e7d51c10f8d58451c3e02dd08f93a6",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_flood_300posts_check": {
+    "base_posts": 15,
+    "base_maxseq": 14,
+    "delta_seq": 270,
+    "delta_cbor_len": 25662,
+    "out_posts": 300,
+    "real_posts_remaining": 0,
+    "all_attacker": true,
+    "out_state_blake3": "b744809a664a906e881d77c85cfc0ed338e7d51c10f8d58451c3e02dd08f93a6",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_legit_append_seq271": {
+    "variant": "Delta",
+    "result": "Ok(new_state 25674 bytes)",
+    "out_b3": "b683f09414e7d12d6ac5abcb5eccac21924b17994b2202b83c781d464cbe3eb7",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_legit_append_check": {
+    "legit_present": true,
+    "posts": 300
+  },
+  "fda_c01_second_flood_527": {
+    "variant": "Delta",
+    "result": "Ok(new_state 25966 bytes)",
+    "out_b3": "e651eadc6f4da69735e309b1b1f20a0f3c41d0298171012691236f7f01bf4341",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_second_flood_check": {
+    "legit_present": false,
+    "posts": 300
+  },
+  "fda_c01_over_ceiling_wipe_300at2pow32": {
+    "variant": "Delta",
+    "result": "Ok(new_state 18 bytes)",
+    "out_b3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_over_ceiling_wipe_check": {
+    "posts": 0,
+    "removals": 0,
+    "state_len": 18,
+    "state_blake3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+    "validate": "Ok(Valid)",
+    "note": "300 over-ceiling posts evict all 15 posts, then are filtered -> empty valid state"
+  },
+  "fda_c01_over_ceiling_299at5000": {
+    "variant": "Delta",
+    "result": "Ok(new_state 184 bytes)",
+    "out_b3": "9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_over_ceiling_299_check": {
+    "posts": 1,
+    "seqs": [
+      14
+    ],
+    "state_blake3": "9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9",
+    "note": "truncation-before-filter proof: 14 real posts evicted, 299 filtered, 1 real post kept"
+  },
+  "fda_c01_trim_base_validate": {
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_trim_removals_horizon": {
+    "variant": "Delta",
+    "result": "Ok(new_state 26017 bytes)",
+    "out_b3": "991d97545720e3da131250457e9de6e9c8e6c050f880fc7600927201e07b8178",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_trim_removals_horizon_check": {
+    "posts": 300,
+    "min_post_seq": 3,
+    "retained_removal_seqs": [
+      100,
+      259,
+      260
+    ],
+    "note": "removals with seq < min retained post seq (3) dropped; seq 100/259/260 kept"
+  },
+  "fda_c03_validate_fake_tombstones": {
+    "validate": "Ok(Valid)",
+    "removals": 15,
+    "all_zero_sigs": true,
+    "state_len": 1932,
+    "state_blake3": "deb9e07965d24bba06f36c2c4c11681cc5d01c37ba067239016805f3d0279ef0"
+  },
+  "fda_c03_validate_one_fake_tombstone": {
+    "validate": "Ok(Valid)"
+  },
+  "fda_c03_control_delta_zero_sig": {
+    "variant": "Delta",
+    "result": "Ok(new_state 2243 bytes)",
+    "out_b3": "8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c03_control_delta_zero_sig_check": {
+    "unchanged": true
+  },
+  "fda_c07_validate_fresh_seq_2pow32": {
+    "validate": "Ok(Valid)",
+    "state_len": 132,
+    "state_blake3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb"
+  },
+  "fda_c07_validate_fresh_first_seq_5000": {
+    "validate": "Ok(Valid)"
+  },
+  "fda_c07_validate_fresh_seq_2pow32_plus1": {
+    "validate": "Ok(Invalid)"
+  },
+  "fda_c07_delta_append_2pow32_plus1": {
+    "variant": "Delta",
+    "result": "Ok(new_state 132 bytes)",
+    "out_b3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c07_delta_append_check": {
+    "unchanged": true,
+    "posts": [
+      "seq ceiling freeze"
+    ]
+  },
+  "fda_c07_delta_append_same_seq": {
+    "variant": "Delta",
+    "result": "Ok(new_state 247 bytes)",
+    "out_b3": "7c495acc6238c5ee5a772a2f06351ea886cb9ba17de14d92941fd01341f7c9b2",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c07_delta_append_same_seq_check": {
+    "posts": 2,
+    "unchanged": false
+  },
+  "n03_state_seq_2pow32_on_real_rejected": {
+    "variant": "State",
+    "result": "Ok(new_state 2243 bytes)",
+    "out_b3": "8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8",
+    "validate": "Ok(Valid)"
+  },
+  "n03_state_seq_2pow32_on_real_check": {
+    "unchanged": true
+  },
+  "baseline_real_state_validate": {
+    "validate": "Ok(Valid)",
+    "posts": 15,
+    "removals": 0,
+    "state_bytes": 2243,
+    "state_blake3": "8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8",
+    "summary_bytes": 507,
+    "summary_blake3": "bb1485cfea159d00ea7b03b2f000041629af845fd4bd38e37556168a923e667e"
+  }
+}

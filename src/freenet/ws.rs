@@ -319,3 +319,134 @@ pub fn reply_error(reply: &Reply) -> String {
         .unwrap_or("unknown error")
         .to_string()
 }
+
+// ---------------------------------------------------------------------------
+// Read-only contract-code capture (contract asset system)
+// ---------------------------------------------------------------------------
+
+/// Outcome of a read-only `Get` with `return_contract_code: true`: the contract's WASM,
+/// parameters and state as reported by the node, plus the key the node answered with.
+///
+/// Used by `assets::capture` for real-world contract capture. This path only ever sends a
+/// `ContractRequest::Get` — it never PUTs or UPDATEs anything, so it is safe against the live
+/// node (`www` / `:7509`).
+#[derive(Debug, Clone, Default)]
+pub struct ContractCapture {
+    /// Base58 contract instance id the node answered with.
+    pub instance_b58: String,
+    /// Base58 code hash the node answered with.
+    pub code_hash_b58: String,
+    pub wasm: Vec<u8>,
+    pub params: Vec<u8>,
+    pub state: Vec<u8>,
+    /// JSON-safe summary of the GET response (lengths/hashes only, no full blobs).
+    pub response: Value,
+}
+
+impl WsClient {
+    /// Read-only GET that asks the node to include the contract WASM
+    /// (`return_contract_code: true`) and returns WASM + params + state.
+    ///
+    /// Fails when the node answers `NotFound`, times out, or does not include contract code
+    /// (for example a proxy/peer that only serves state). **GET only.**
+    pub async fn get_contract_with_code(
+        &mut self,
+        instance_b58: &str,
+        timeout: Duration,
+    ) -> Result<ContractCapture> {
+        use freenet_stdlib::client_api::HostResponse;
+
+        let key = ContractInstanceId::from_base58(instance_b58.trim())
+            .map_err(|e| anyhow!("invalid contract key '{instance_b58}': {e}"))?;
+        let req = ClientRequest::ContractOp(ContractRequest::Get {
+            key,
+            return_contract_code: true,
+            subscribe: false,
+            blocking_subscribe: false,
+        });
+        if let Err(e) = self.api.send(req).await {
+            return Err(anyhow!("send GET to {} failed: {e}", self.url));
+        }
+        let resp = match tokio::time::timeout(timeout, self.api.recv()).await {
+            Err(_) => {
+                return Err(anyhow!(
+                    "timeout after {}s waiting for GET response from {}",
+                    timeout.as_secs(),
+                    self.url
+                ))
+            }
+            Ok(Err(e)) => return Err(anyhow!("node {} error on GET: {e}", self.url)),
+            Ok(Ok(r)) => r,
+        };
+        let cr = match resp {
+            HostResponse::ContractResponse(cr) => cr,
+            other => {
+                return Err(anyhow!(
+                    "unexpected host response to GET from {}: {}",
+                    self.url,
+                    format!("{other:?}").chars().take(200).collect::<String>()
+                ))
+            }
+        };
+        match cr {
+            ContractResponse::GetResponse { key, contract, state } => {
+                let instance_b58 = key.encoded_contract_id();
+                let code_hash_b58 = key.encoded_code_hash();
+                let state = state.as_ref().to_vec();
+                let Some(contract) = contract else {
+                    return Err(anyhow!(
+                        "node {} did not return contract code for {instance_b58} (return_contract_code=true)",
+                        self.url
+                    ));
+                };
+                let (wasm, params) = match contract {
+                    ContractContainer::Wasm(ContractWasmAPIVersion::V1(wc)) => {
+                        (wc.code().data().to_vec(), wc.params().as_ref().to_vec())
+                    }
+                    #[allow(unreachable_patterns)]
+                    other => {
+                        return Err(anyhow!(
+                            "unsupported contract container from {}: {other:?}",
+                            self.url
+                        ))
+                    }
+                };
+                let response = json!({
+                    "type": "get_response",
+                    "key": instance_b58,
+                    "code_hash": code_hash_b58,
+                    "wasm_len": wasm.len(),
+                    "params_len": params.len(),
+                    "state_len": state.len(),
+                    "state_hash": blake3_hex(&state),
+                });
+                Ok(ContractCapture {
+                    instance_b58,
+                    code_hash_b58,
+                    wasm,
+                    params,
+                    state,
+                    response,
+                })
+            }
+            ContractResponse::NotFound { instance_id } => Err(anyhow!(
+                "contract {instance_b58} not found on node {} (instance_id={})",
+                self.url,
+                instance_id.encode()
+            )),
+            other => {
+                let name = match &other {
+                    ContractResponse::PutResponse { .. } => "put_response",
+                    ContractResponse::UpdateResponse { .. } => "update_response",
+                    ContractResponse::SubscribeResponse { .. } => "subscribe_response",
+                    ContractResponse::UnsubscribeResponse { .. } => "unsubscribe_response",
+                    _ => "contract_response",
+                };
+                Err(anyhow!(
+                    "node {} answered GET for {instance_b58} with unexpected {name}",
+                    self.url
+                ))
+            }
+        }
+    }
+}

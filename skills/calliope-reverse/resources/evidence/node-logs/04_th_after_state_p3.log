@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_state_p3.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL
+Contract Jm2RLKz3XDPUDSKhC9qmT6iKtuUjgDNm6RgoLWduSqL: 245 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_after_state_p3.state.cbor
+

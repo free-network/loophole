@@ -113,7 +113,11 @@ impl AgentSummary {
 pub fn role_from_type(ty: &str) -> &'static str {
     let base = ty.split('@').next().unwrap_or(ty);
     let lower = base.to_ascii_lowercase();
-    if lower.contains("goals") || lower.contains("goal") {
+    if lower.contains("retester") || lower.contains("retest") {
+        "retester"
+    } else if lower.contains("reverse") || lower.contains("reverser") {
+        "reverse"
+    } else if lower.contains("goals") || lower.contains("goal") {
         "goals"
     } else if lower.contains("planner") || lower.contains("plan") {
         "planner"

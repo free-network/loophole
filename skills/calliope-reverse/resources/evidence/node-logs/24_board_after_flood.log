@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_after_flood.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu
+Contract 9RHRiFk4vRy9zKxQNMjubJopgUG9WbQBCfDxnGYUXtsu: 27693 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_after_flood.state.cbor
+

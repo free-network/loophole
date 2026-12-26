@@ -31,6 +31,9 @@ pub struct Config {
     pub subnet_bin: String,
     /// Latest Freenet source reference checkout (scripts/fetch-freenet-source.sh; default data/freenet-source).
     pub freenet_src_dir: PathBuf,
+    /// Shared crates.io source cache, bound read-only at `/crate-src` in tool sandboxes
+    /// (`LOOPHOLE_CRATE_CACHE`, default `data_dir/crate-cache`).
+    pub crate_cache_dir: PathBuf,
     /// Sidecar state dir: hub.db, generated cluster HCL, tokens, log (default data/subnet).
     pub subnet_dir: PathBuf,
     /// Bearer token for the internal agent tools API + stdio MCP bridge.
@@ -42,7 +45,7 @@ pub struct Config {
 }
 
 /// Generate or load a random bearer token persisted with 0600 permissions.
-fn load_or_create_token(path: &Path) -> String {
+pub fn load_or_create_token(path: &Path) -> String {
     if let Ok(s) = std::fs::read_to_string(path) {
         let t = s.trim().to_string();
         if !t.is_empty() {
@@ -87,6 +90,15 @@ pub fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Resolve the shared crates.io source cache directory: `LOOPHOLE_CRATE_CACHE` when set and
+/// non-empty, else `<data_dir>/crate-cache`.
+fn crate_cache_dir_from_env(data_dir: &Path) -> PathBuf {
+    match std::env::var("LOOPHOLE_CRATE_CACHE") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+        _ => data_dir.join("crate-cache"),
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         let data_dir = PathBuf::from(env_or(
@@ -120,6 +132,7 @@ impl Config {
             "LOOPHOLE_PROMPTS_DIR",
             manifest_dir().join("prompts/agent").to_string_lossy().to_string(),
         ));
+        let crate_cache_dir = crate_cache_dir_from_env(&data_dir);
         Self {
             data_dir,
             bind,
@@ -161,6 +174,7 @@ impl Config {
                     .to_string_lossy()
                     .to_string(),
             )),
+            crate_cache_dir,
             subnet_dir,
             agent_mcp_token,
             agent_hook_token,
@@ -195,7 +209,30 @@ impl Config {
         std::fs::create_dir_all(self.artifacts_dir())?;
         std::fs::create_dir_all(self.state_dir())?;
         std::fs::create_dir_all(self.reports_dir())?;
+        // `crate_cache_dir` is created lazily by `crates::fetch_crate_source` (and by the
+        // sandbox mount) so startup/tests do not create it under the repo data dir.
         Ok(())
+    }
+
+    /// Override the data directory (e.g. `--data-dir`) and recompute the paths and
+    /// tokens derived from it, unless the corresponding environment variable pins
+    /// them explicitly. Without this, `--data-dir` would leave the subnet dir, crate
+    /// cache and tokens pointing at the repository data dir.
+    pub fn apply_data_dir_override(&mut self, dir: PathBuf) {
+        self.data_dir = dir;
+        let envset = |name: &str| std::env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+        if !envset("LOOPHOLE_SUBNET_DIR") {
+            self.subnet_dir = self.data_dir.join("subnet");
+        }
+        if !envset("LOOPHOLE_CRATE_CACHE") {
+            self.crate_cache_dir = self.data_dir.join("crate-cache");
+        }
+        if !envset("LOOPHOLE_AGENT_MCP_TOKEN") {
+            self.agent_mcp_token = load_or_create_token(&self.subnet_dir.join("agent-mcp.token"));
+        }
+        if !envset("LOOPHOLE_AGENT_HOOK_TOKEN") {
+            self.agent_hook_token = load_or_create_token(&self.subnet_dir.join("hook.token"));
+        }
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -216,6 +253,11 @@ impl Config {
 
     pub fn reports_dir(&self) -> PathBuf {
         self.data_dir.join("reports")
+    }
+
+    /// Shared crates.io source cache (bound read-only at `/crate-src` in tool sandboxes).
+    pub fn crate_cache_dir(&self) -> &Path {
+        &self.crate_cache_dir
     }
 
     pub fn resolve_binary(&self, requested: Option<&str>) -> String {
@@ -474,5 +516,51 @@ NO_EQUALS
         // A missing explicit path is an error; missing default candidates are not.
         let missing = dir.join("nope.env");
         assert!(apply_dotenv_file(&missing).is_err());
+    }
+
+    #[test]
+    fn apply_data_dir_override_moves_subnet_cache_and_tokens() {
+        let base = std::env::temp_dir().join(format!("lp-cfg-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut cfg = Config::from_env();
+        // Simulate a CLI --data-dir override with env pins absent.
+        for k in ["LOOPHOLE_SUBNET_DIR", "LOOPHOLE_CRATE_CACHE", "LOOPHOLE_AGENT_MCP_TOKEN", "LOOPHOLE_AGENT_HOOK_TOKEN"] {
+            std::env::remove_var(k);
+        }
+        cfg.apply_data_dir_override(base.clone());
+        assert_eq!(cfg.data_dir, base);
+        assert_eq!(cfg.subnet_dir, base.join("subnet"));
+        assert_eq!(cfg.crate_cache_dir, base.join("crate-cache"));
+        assert!(cfg.subnet_dir.join("agent-mcp.token").is_file());
+        assert!(cfg.subnet_dir.join("hook.token").is_file());
+        assert_eq!(cfg.agent_mcp_token, std::fs::read_to_string(cfg.subnet_dir.join("agent-mcp.token")).unwrap().trim());
+        // A second config with the same data dir reuses the same persisted tokens.
+        let mut cfg2 = Config::from_env();
+        cfg2.apply_data_dir_override(base.clone());
+        assert_eq!(cfg2.agent_mcp_token, cfg.agent_mcp_token);
+        assert_eq!(cfg2.agent_hook_token, cfg.agent_hook_token);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crate_cache_dir_defaults_under_data_dir() {
+        assert_eq!(
+            crate_cache_dir_from_env(Path::new("/tmp/lp-data-x")),
+            PathBuf::from("/tmp/lp-data-x/crate-cache")
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-cfg-cache-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.crate_cache_dir = dir.join("crate-cache");
+        cfg.ensure_dirs().unwrap();
+        // ensure_dirs stays side-effect free for the crate cache; fetch creates it lazily.
+        assert!(!cfg.crate_cache_dir().exists());
+        assert_eq!(cfg.crate_cache_dir(), dir.join("crate-cache"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

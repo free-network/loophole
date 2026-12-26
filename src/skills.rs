@@ -24,10 +24,16 @@
 //! quoted/unquoted scalars and `|` / `>` block scalars are supported. Unknown
 //! keys are ignored. `id` is always the directory name.
 
-use crate::model::SkillInfo;
+use crate::model::{SkillInfo, SkillResourceInfo};
 use crate::state::AppState;
 use std::collections::BTreeMap;
+use base64::Engine as _;
 use std::path::{Path, PathBuf};
+
+/// Maximum bytes served for one skill resource (larger files are truncated).
+pub const SKILL_RESOURCE_MAX_BYTES: usize = 512 * 1024;
+/// Maximum reference files listed per skill.
+pub const SKILL_RESOURCE_MAX_FILES: usize = 400;
 
 /// A parsed frontmatter value.
 #[derive(Debug, Clone, PartialEq)]
@@ -392,6 +398,116 @@ fn normalize_list(v: &FrontValue) -> Vec<String> {
         .collect()
 }
 
+fn resource_kind(rel: &str) -> &'static str {
+    let lower = rel.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "md" | "markdown" => "markdown",
+        "rs" => "rust",
+        "toml" | "json" | "jsonl" | "yaml" | "yml" | "txt" | "py" | "sh" | "js" | "ts" | "wat" | "cbor" | "hex" => "text",
+        "wasm" => "wasm",
+        _ => "binary",
+    }
+}
+
+fn walk_resources(root: &Path, dir: &Path, out: &mut Vec<SkillResourceInfo>) {
+    if out.len() >= SKILL_RESOURCE_MAX_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= SKILL_RESOURCE_MAX_FILES {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if meta.is_dir() {
+            walk_resources(root, &p, out);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+        if rel == "SKILL.md" || rel.is_empty() {
+            continue;
+        }
+        out.push(SkillResourceInfo { kind: resource_kind(&rel).to_string(), path: rel, size: meta.len() });
+    }
+}
+
+/// Reference files shipped in a skill directory (all regular files except SKILL.md).
+pub fn collect_skill_resources(skills_dir: &Path, skill_id: &str) -> Vec<SkillResourceInfo> {
+    // Only scan directories whose SKILL.md exists, like the loader.
+    let dir = skills_dir.join(skill_id);
+    if !dir.is_dir() || !dir.join("SKILL.md").is_file() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk_resources(&dir, &dir, &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Read one reference file of a skill (bounded, path-confined).
+/// Text files are returned as UTF-8; binary files as base64.
+pub fn read_skill_resource(state: &AppState, skill_id: &str, resource: &str) -> anyhow::Result<serde_json::Value> {
+    let skill_id = skill_id.trim();
+    if skill_id.is_empty() || skill_id.contains('/') || skill_id.contains('\\') || skill_id.contains("..") {
+        anyhow::bail!("invalid skill id");
+    }
+    let dir = state.config.skills_dir.join(skill_id);
+    if !dir.join("SKILL.md").is_file() {
+        anyhow::bail!("unknown skill '{skill_id}'");
+    }
+    let rel = resource.trim().replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.split('/').any(|p| p == ".." || p == ".") {
+        anyhow::bail!("resource path must be a relative path inside the skill directory");
+    }
+    let root = std::fs::canonicalize(&dir).map_err(|e| anyhow::anyhow!("skill dir: {e}"))?;
+    let target = std::fs::canonicalize(dir.join(rel)).map_err(|_| anyhow::anyhow!("unknown resource '{rel}' in skill '{skill_id}'"))?;
+    if !target.starts_with(&root) {
+        anyhow::bail!("resource path escapes the skill directory");
+    }
+    let meta = std::fs::metadata(&target)?;
+    if !meta.is_file() {
+        anyhow::bail!("resource '{rel}' is not a file");
+    }
+    let bytes = std::fs::read(&target)?;
+    let size = bytes.len();
+    let truncated = size > SKILL_RESOURCE_MAX_BYTES;
+    let slice = &bytes[..size.min(SKILL_RESOURCE_MAX_BYTES)];
+    let kind = resource_kind(rel);
+    let listing: Vec<SkillResourceInfo> = collect_skill_resources(&state.config.skills_dir, skill_id);
+    let known = listing.iter().any(|r| r.path == rel);
+    if !known && listing.len() >= SKILL_RESOURCE_MAX_FILES {
+        anyhow::bail!("resource '{rel}' is not listed for skill '{skill_id}' (too many reference files)");
+    }
+    let rel_norm = target.strip_prefix(&root).unwrap_or(&target).to_string_lossy().replace('\\', "/");
+    match std::str::from_utf8(slice) {
+        Ok(text) if !matches!(kind, "wasm" | "binary") => Ok(serde_json::json!({
+            "skill_id": skill_id,
+            "path": rel_norm,
+            "kind": kind,
+            "size": size,
+            "truncated": truncated,
+            "encoding": "utf-8",
+            "content": text,
+        })),
+        _ => Ok(serde_json::json!({
+            "skill_id": skill_id,
+            "path": rel_norm,
+            "kind": kind,
+            "size": size,
+            "truncated": truncated,
+            "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(slice),
+        })),
+    }
+}
+
 /// Parse one `SKILL.md` into a [`SkillInfo`]. `id` is the directory name.
 pub fn parse_skill_file(id: &str, path: &Path) -> Option<SkillInfo> {
     let raw = match std::fs::read_to_string(path) {
@@ -442,6 +558,10 @@ pub fn parse_skill_file(id: &str, path: &Path) -> Option<SkillInfo> {
         updated_at = file_mtime_iso(path);
     }
     let body = body.trim().to_string();
+    let resources = match path.parent().and_then(|p| p.parent()) {
+        Some(skills_dir) => collect_skill_resources(skills_dir, id),
+        None => Vec::new(),
+    };
 
     Some(SkillInfo {
         id: id.to_string(),
@@ -455,6 +575,7 @@ pub fn parse_skill_file(id: &str, path: &Path) -> Option<SkillInfo> {
         version,
         body,
         updated_at,
+        resources,
     })
 }
 
@@ -840,6 +961,7 @@ The playbook body.
             version: "1".into(),
             body: format!("body of {id}"),
             updated_at: String::new(),
+            ..Default::default()
         };
         let skills = vec![
             new_skill(

@@ -1,0 +1,13 @@
+CMD: fdev --port 7535 execute update 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/board_probe_state_add.update.cbor --as-state
+EXIT: 0
+--- STDOUT ---
+Updating contract 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz
+  2026-12-26T11:03:59.906580Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz
+    at crates/fdev/src/commands.rs:471
+
+  2026-12-26T11:03:59.917545Z  INFO fdev::commands: Contract updated successfully, response_key: 5d3bbq4HNR6AyFvhh6kdwvLE7oyJQgcxew6bTQR74SHz, summary_bytes: 172
+    at crates/fdev/src/commands.rs:482
+
+
+--- STDERR ---
+

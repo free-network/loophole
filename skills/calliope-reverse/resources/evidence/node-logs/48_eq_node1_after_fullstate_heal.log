@@ -1,0 +1,9 @@
+CMD: fdev --port 7535 execute get Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN -o /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node1_after_fullstate_heal.state.cbor
+EXIT: 0
+--- STDOUT ---
+
+--- STDERR ---
+Getting contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN
+Contract Afjcjbs2FZctv7B9jq3Z8DW2iD5fhNxMZRZzpTw3DrnN: 191 bytes
+State written to /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/eq_node1_after_fullstate_heal.state.cbor
+

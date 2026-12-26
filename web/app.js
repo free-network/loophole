@@ -91,6 +91,63 @@ const FINDING_STATUS_META = {
   false_positive: { label: 'False positive', tone: 'gray' },
 };
 
+// Mirrors AssetKind / AssetVersion.source / AssetRelation.relation in src/model.rs.
+const ASSET_KINDS = ['app', 'utility', 'blob'];
+const ASSET_KIND_META = {
+  app: { label: 'App', tone: 'violet', icon: 'layout' },
+  utility: { label: 'Utility', tone: 'cyan', icon: 'layers' },
+  blob: { label: 'Blob', tone: 'amber', icon: 'database' },
+};
+const ASSET_SOURCES = ['preset', 'lab', 'reconstructed', 'real_world', 'fixed', 'uploaded'];
+const ASSET_SOURCE_META = {
+  preset: { label: 'Preset', tone: 'gray' },
+  lab: { label: 'Lab', tone: 'cyan' },
+  reconstructed: { label: 'Reconstructed', tone: 'violet' },
+  real_world: { label: 'Real world', tone: 'blue' },
+  fixed: { label: 'Fixed', tone: 'green' },
+  uploaded: { label: 'Uploaded', tone: 'amber' },
+};
+const ASSET_RELATIONS = [
+  { value: 'uses', label: 'uses', hint: 'app → utility' },
+  { value: 'references', label: 'references', hint: 'utility → blob' },
+  { value: 'depends_on', label: 'depends on', hint: 'runtime dependency' },
+  { value: 'part_of', label: 'part of', hint: 'child → parent' },
+  { value: 'related', label: 'related', hint: 'loose association' },
+];
+const ASSET_RELATION_LABELS = {
+  uses: 'uses', references: 'references', depends_on: 'depends on', part_of: 'part of',
+  related: 'related', deployed_as: 'deployed as', captured_from: 'captured from', version_of: 'version of',
+};
+const FINDING_ASSET_ROLES = ['affected', 'fixed', 'related'];
+const FINDING_ASSET_ROLE_META = {
+  affected: { label: 'Affected', tone: 'red' },
+  fixed: { label: 'Fixed', tone: 'green' },
+  related: { label: 'Related', tone: 'gray' },
+};
+const RETEST_MODE_META = {
+  clean_room: { label: 'Clean-room', tone: 'violet', icon: 'lock' },
+  fix: { label: 'Fix retest', tone: 'cyan', icon: 'check' },
+  auto_clean_room: { label: 'Auto clean-room', tone: 'violet', icon: 'spark' },
+};
+const RETEST_STATUS_META = {
+  pending: { label: 'Pending', tone: 'gray', pulse: true },
+  running: { label: 'Running', tone: 'cyan', pulse: true },
+  completed: { label: 'Completed', tone: 'green' },
+  failed: { label: 'Failed', tone: 'red' },
+  cancelled: { label: 'Cancelled', tone: 'gray' },
+};
+const RETEST_VERDICT_META = {
+  reproduced: { label: 'Reproduced', tone: 'red', icon: 'bug' },
+  fixed: { label: 'Fixed', tone: 'green', icon: 'check' },
+  inconclusive: { label: 'Inconclusive', tone: 'gray', icon: 'info' },
+};
+const CLEAN_ROOM_MODES = [
+  { value: 'off', label: 'Off — default', hint: 'No automatic clean-room retests.' },
+  { value: 'high_critical', label: 'High / Critical confirmed findings', hint: 'Spawn the retester when a high or critical finding becomes confirmed.' },
+  { value: 'all', label: 'All confirmed findings', hint: 'Spawn the retester for every finding that becomes confirmed.' },
+];
+const ASSET_PRESET_ALIASES = ['calliope_web', 'calliope_board', 'calliope_thread', 'freepic_blob', 'radica_feed', 'radica_log', 'radica_media'];
+
 const EVIDENCE_KINDS = ['request', 'response', 'state_before', 'state_after', 'wasm', 'log', 'note', 'artifact'];
 const EVIDENCE_KIND_META = {
   request: { label: 'Request', icon: 'send' },
@@ -115,13 +172,15 @@ const GRAPH_KINDS = {
   testnet: { label: 'Testnet', color: 'var(--graph-testnet)', r: 9 },
   node: { label: 'Node', color: 'var(--graph-node)', r: 6 },
   contract: { label: 'Contract', color: 'var(--graph-contract)', r: 8 },
+  contract_instance: { label: 'Real contract', color: 'var(--graph-contract)', r: 8 },
   instance: { label: 'Instance', color: 'var(--graph-instance)', r: 8 },
   skill: { label: 'Skill', color: 'var(--graph-skill)', r: 7 },
+  asset: { label: 'Asset', color: 'var(--graph-asset)', r: 9 },
 };
 const GRAPH_DEFAULT_STYLE = { label: 'Node', color: 'var(--gray)', r: 6 };
-const GRAPH_KIND_ORDER = ['goal', 'run', 'intent', 'agent', 'finding', 'fact', 'evidence', 'vector', 'contract', 'instance', 'testnet', 'node', 'skill'];
+const GRAPH_KIND_ORDER = ['goal', 'run', 'intent', 'agent', 'finding', 'fact', 'evidence', 'vector', 'asset', 'contract', 'contract_instance', 'instance', 'testnet', 'node', 'skill'];
 
-const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report'];
+const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report', 'asset', 'retest'];
 
 const $ = (sel, root = document) => (root || document).querySelector(sel);
 const $$ = (sel, root = document) => Array.from((root || document).querySelectorAll(sel));
@@ -856,6 +915,1261 @@ function evidenceKindPill(kind) {
   return `<span class="ev-tile-kind ek-${esc(kind || 'file')}">${icon(m.icon)}${esc(m.label)}</span>`;
 }
 
+// ---- contract assets & retests (shared helpers) ---------------------------
+
+function assetKindMeta(kind) {
+  const k = String(kind || '').toLowerCase();
+  return ASSET_KIND_META[k] || { label: k || 'Asset', tone: 'gray', icon: 'box' };
+}
+function assetKindPill(kind) {
+  if (!kind) return '<span class="pill gray asset-kind-pill">asset</span>';
+  const k = String(kind).toLowerCase();
+  const m = assetKindMeta(k);
+  return pill(m.label, m.tone, { iconName: m.icon, cls: `asset-kind-pill kind-${esc(k)}` });
+}
+function assetSourceMeta(source) {
+  const s = String(source || '').toLowerCase();
+  return ASSET_SOURCE_META[s] || { label: s || 'unknown', tone: 'gray' };
+}
+function assetSourcePill(source) {
+  if (!source) return '';
+  const m = assetSourceMeta(source);
+  return `<span class="pill ${m.tone} asset-source-pill" title="Version source: ${esc(m.label)}">${esc(m.label)}</span>`;
+}
+function findingAssetRolePill(role) {
+  const r = String(role || 'related').toLowerCase();
+  const m = FINDING_ASSET_ROLE_META[r] || { label: r || 'related', tone: 'gray' };
+  return `<span class="pill ${m.tone} finding-role-pill">${esc(m.label)}</span>`;
+}
+function retestModeMeta(mode) {
+  const m = String(mode || 'fix').toLowerCase();
+  return RETEST_MODE_META[m] || { label: m || 'retest', tone: 'gray', icon: 'refresh' };
+}
+function retestModePill(mode) {
+  const m = retestModeMeta(mode);
+  return pill(m.label, m.tone, { iconName: m.icon, cls: 'retest-mode-pill' });
+}
+function retestStatusPill(status) {
+  const s = String(status || 'pending').toLowerCase();
+  const m = RETEST_STATUS_META[s] || { label: s || 'unknown', tone: 'gray' };
+  return statusPill(s, m);
+}
+function retestVerdictMeta(verdict) {
+  const v = String(verdict || '').toLowerCase();
+  return RETEST_VERDICT_META[v] || { label: v || 'pending', tone: 'gray', icon: 'clock' };
+}
+function retestVerdictPill(verdict) {
+  if (!verdict) return '';
+  const m = retestVerdictMeta(verdict);
+  return pill(m.label, m.tone, { iconName: m.icon, cls: `retest-verdict-pill verdict-${esc(String(verdict).toLowerCase())}` });
+}
+function isRetestActive(r) {
+  return !!r && (r.status === 'pending' || r.status === 'running');
+}
+function retestListSig(list) {
+  return safeArray(list).map((r) => [r && r.id, r && r.status, r && r.verdict, r && r.summary, r && r.error, r && r.finished_at, r && r.agent_id].join(':')).join('|');
+}
+function graphRelationLabel(rel) {
+  const k = String(rel || '').toLowerCase();
+  return ASSET_RELATION_LABELS[k] || (k || 'rel');
+}
+function parseTagsInput(value) {
+  return String(value || '').split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+}
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const i = s.indexOf(',');
+      resolve(i >= 0 ? s.slice(i + 1) : s);
+    };
+    reader.onerror = () => reject(new Error('Could not read the selected file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+// One shared asset index (`GET /api/assets`) so finding/run/asset lists can map
+// asset ids to names/kinds without a request per row. Failures are tolerated:
+// the API may be unavailable while the backend is still starting.
+const assetIndex = { at: 0, items: [], byId: new Map(), pending: null };
+function setAssetIndex(items) {
+  const list = safeArray(items).filter((a) => a && a.id);
+  assetIndex.items = list;
+  assetIndex.byId = new Map(list.map((a) => [a.id, a]));
+  assetIndex.at = Date.now();
+  return assetIndex;
+}
+async function loadAssetIndex(force = false) {
+  if (!force && assetIndex.at && Date.now() - assetIndex.at < 15000) return assetIndex;
+  if (assetIndex.pending && !force) return assetIndex.pending;
+  const p = (async () => {
+    try {
+      const res = await api.get('/api/assets');
+      setAssetIndex(safeArray(res && res.assets ? res.assets : res));
+    } catch { /* tolerate missing assets API */ }
+    return assetIndex;
+  })();
+  assetIndex.pending = p;
+  try { return await p; } finally { if (assetIndex.pending === p) assetIndex.pending = null; }
+}
+function invalidateAssetIndex() { assetIndex.at = 0; }
+function assetFor(id) { return assetIndex.byId.get(String(id || '')) || null; }
+
+function assetChipHTML(ref, { link = true, cls = '', title = '' } = {}) {
+  let a = null;
+  let id = '';
+  if (typeof ref === 'string') { id = ref.trim(); a = assetFor(id); }
+  else if (ref && typeof ref === 'object') { a = ref; id = String(ref.id || '').trim(); }
+  if (!id) return '';
+  const name = a ? (a.name || id) : shortId(id, 16);
+  const kind = a && a.kind ? String(a.kind).toLowerCase() : '';
+  const km = kind ? assetKindMeta(kind) : null;
+  const tip = title || (a ? `${name}${km ? ' · ' + km.label : ''}` : `Asset ${id}`);
+  const inner = `${km ? `<span class="ac-dot kind-${esc(kind)}" aria-hidden="true"></span>` : ''}<span class="ac-name">${esc(name)}</span>${km ? `<span class="ac-kind">${esc(km.label)}</span>` : ''}`;
+  const classes = `asset-chip${kind ? ` is-kind-${esc(kind)}` : ''}${a ? '' : ' is-missing'}${cls ? ` ${esc(cls)}` : ''}`;
+  if (link) return `<a class="${classes}" href="#/assets/${enc(id)}" title="${esc(tip)}">${inner}</a>`;
+  return `<span class="${classes}" title="${esc(tip)}">${inner}</span>`;
+}
+function assetChipsForIds(ids, opts = {}) {
+  const list = safeArray(ids).map((x) => String(x || '').trim()).filter(Boolean);
+  if (!list.length) return '';
+  return `<span class="asset-chips">${list.map((id) => assetChipHTML(id, opts)).join('')}</span>`;
+}
+
+// Retest card shared by the finding-detail panel and the asset-detail page.
+function retestCardHTML(r, { showFinding = false, showAsset = false, showCancel = true, showTranscript = true, cls = '' } = {}) {
+  if (!r || typeof r !== 'object') return '';
+  const id = String(r.id || '');
+  const mode = String(r.mode || 'fix');
+  const status = String(r.status || 'pending');
+  const verdict = r.verdict ? String(r.verdict) : '';
+  const active = isRetestActive(r);
+  const finding = r.finding && typeof r.finding === 'object' ? r.finding : null;
+  const asset = r.asset && typeof r.asset === 'object' && r.asset.id ? r.asset : (r.asset_id ? assetFor(r.asset_id) : null);
+  const version = r.version && typeof r.version === 'object' && r.version.id ? r.version : null;
+  const deployment = r.deployment && typeof r.deployment === 'object' && r.deployment.id ? r.deployment : null;
+  const findingId = (finding && finding.id) || r.finding_id || '';
+  const assetId = (asset && asset.id) || r.asset_id || '';
+  const targetParts = [];
+  if (showFinding && findingId) {
+    const label = finding ? `${finding.code || shortId(finding.id, 12)}${finding.title ? ' — ' + truncate(finding.title, 48) : ''}` : shortId(findingId, 16);
+    targetParts.push(`<a href="#/findings/${enc(findingId)}" title="Open finding">${icon('shield')} ${esc(label)}</a>`);
+  }
+  if ((showAsset || !showFinding) && assetId) {
+    targetParts.push(`<a href="#/assets/${enc(assetId)}" title="Open asset">${icon('layers')} ${esc((asset && asset.name) || shortId(assetId, 16))}</a>`);
+  }
+  if (version) targetParts.push(`<span class="retest-target">${assetSourcePill(version.source)} <span class="mono" title="${esc(version.id)}">${esc(version.label || version.id)}</span></span>`);
+  if (r.testnet_id) targetParts.push(`<a href="#/testnet" title="Test network">${icon('network')} testnet ${esc(shortId(r.testnet_id, 14))}</a>`);
+  if (r.instance_id) targetParts.push(`<span class="mono" title="${esc(r.instance_id)}">${icon('box')} instance ${esc(shortId(r.instance_id, 14))}</span>`);
+  if (deployment && deployment.contract_key) targetParts.push(`<span class="mono" title="${esc(deployment.contract_key)}">${icon('key')} ${esc(shortId(deployment.contract_key, 16))}</span>`);
+  else if (r.deployment_id) targetParts.push(`<span class="mono" title="${esc(r.deployment_id)}">${icon('layers')} deployment ${esc(shortId(r.deployment_id, 16))}</span>`);
+  const evIds = safeArray(r.evidence_ids).filter(Boolean);
+  const hasSnapshot = (r.before && typeof r.before === 'object' && Object.keys(r.before).length) || (r.after && typeof r.after === 'object' && Object.keys(r.after).length);
+  const canTranscript = !!(r.agent_id || (r.transcript && r.transcript.available) || mode !== 'fix');
+  const times = [];
+  if (r.created_at) times.push(`created ${timeAgo(r.created_at)}`);
+  if (r.started_at) times.push(`started ${timeAgo(r.started_at)}`);
+  if (r.finished_at) times.push(`finished ${timeAgo(r.finished_at)}`);
+  return `<article class="retest-card status-${esc(status)}${verdict ? ` verdict-${esc(verdict)}` : ''}${cls ? ` ${esc(cls)}` : ''}" data-retest-id="${esc(id)}">
+    <div class="retest-head">
+      ${retestModePill(mode)} ${retestStatusPill(status)} ${verdict ? retestVerdictPill(verdict) : ''}${active ? `<span class="retest-live">${spinner()}<span>${status === 'pending' ? 'queued' : 'running'}</span></span>` : ''}
+      <span class="spacer"></span>
+      <span class="retest-id mono" title="${esc(id)}">${esc(shortId(id, 20))}</span>
+      ${copyBtn(id, 'Copy retest id')}
+    </div>
+    ${targetParts.length ? `<div class="retest-meta">${targetParts.join('<span class="sep">·</span>')}</div>` : ''}
+    ${r.summary ? `<p class="retest-summary">${esc(r.summary)}</p>` : (active ? `<p class="retest-summary dim">${status === 'pending' ? 'Waiting for the retest runner to pick this up…' : 'Retest in progress — results are recorded when the oracle/agent finishes.'}</p>` : '')}
+    ${r.notes ? `<p class="retest-notes"><span class="retest-k">Notes</span> ${esc(r.notes)}</p>` : ''}
+    ${r.negative_control ? `<div class="retest-kv"><span class="retest-k">${icon('shield')} Negative control</span><span class="retest-v">${esc(r.negative_control)}</span></div>` : ''}
+    ${evIds.length ? `<div class="retest-evidence"><span class="retest-k">${icon('archive')} Evidence</span><span class="retest-ev-links">${evIds.map((e) => `<a href="#/evidence/${enc(e)}" class="mono" title="${esc(e)}">${esc(shortId(e, 16))}</a>`).join(' ')}</span></div>` : ''}
+    ${r.error ? `<div class="alert alert-error retest-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Retest error</span>${esc(r.error)}</div></div>` : ''}
+    ${hasSnapshot ? `<details class="detail-json retest-json"><summary>${icon('chevron-right')} Retest snapshot (before / after)</summary><pre class="code">${esc(truncate(safeJson({ before: r.before, after: r.after }), 9000))}</pre></details>` : ''}
+    <div class="retest-foot">
+      <span class="retest-times" title="${esc(fmtDateTime(r.finished_at || r.created_at || '', true))}">${icon('clock')} ${esc(times.join(' · ') || '—')}${r.created_by ? ` · by ${esc(r.created_by)}` : ''}</span>
+      <span class="spacer"></span>
+      ${active && showCancel ? `<button class="btn btn-xs btn-danger-ghost" type="button" data-retest-cancel="${esc(id)}">${icon('stop')} Cancel</button>` : ''}
+      ${showTranscript && canTranscript ? `<button class="btn btn-xs btn-secondary" type="button" data-retest-transcript="${esc(id)}" data-retest-mode="${esc(mode)}">${icon('terminal')} Transcript</button>` : ''}
+    </div>
+  </article>`;
+}
+
+// ---- clean-room transcript rendering (bounded, reuses conversation styles) --
+
+function retestTranscriptMessages(transcript) {
+  if (Array.isArray(transcript)) return transcript;
+  const o = asObject(transcript);
+  if (Array.isArray(o.messages)) return o.messages;
+  if (o.transcript && typeof o.transcript === 'object') {
+    const inner = asObject(o.transcript);
+    if (Array.isArray(inner.messages)) return inner.messages;
+  }
+  return [];
+}
+
+function retestToolResultHTML(resultMsg) {
+  const raw = contentToText(resultMsg && resultMsg.content);
+  if (!raw.trim()) return '<div class="conv-note dim">Empty result.</div>';
+  const LIMIT = 8000;
+  let pretty = raw;
+  try {
+    const v = JSON.parse(raw);
+    if (v && typeof v === 'object') pretty = safeJson(v);
+  } catch { /* keep raw text */ }
+  const shown = truncate(pretty, LIMIT);
+  return `<pre class="conv-pre">${esc(shown)}</pre>${raw.length > LIMIT ? `<div class="conv-note dim">Showing first ${fmtNum(LIMIT)} of ${fmtNum(raw.length)} chars — open Raw JSON for more.</div>` : ''}`;
+}
+
+function retestToolCallHTML(tc, resultMsg) {
+  const fn = (tc && tc.function) || {};
+  const name = fn.name || 'tool';
+  const shortName = toolShortName(name);
+  const parsed = parseCallArgs(fn.arguments);
+  const display = parsed.display || '';
+  const reason = parsed.reason || '';
+  const label = display || reason || parsed.description || '';
+  let argsTxt = '';
+  if (parsed.object && parsed.rest && Object.keys(parsed.rest).length) argsTxt = safeJson(parsed.rest);
+  else if (!parsed.object && parsed.raw) argsTxt = parsed.raw;
+  const errText = resultMsg ? toolResultErrorText(resultMsg.content) : '';
+  return `<details class="conv-call${errText ? ' conv-call--error' : ''}">
+    <summary>
+      <span class="conv-call-ic">${icon(toolIconName(name))}</span>
+      <span class="conv-tool mono" title="${esc(name)}">${esc(shortName)}</span>
+      ${label ? `<span class="conv-call-label" title="${esc(label)}">${esc(truncate(label, 130))}</span>` : ''}
+      ${display && reason ? `<span class="conv-call-reason" title="${esc(reason)}">${esc(truncate(reason, 70))}</span>` : ''}
+      <span class="spacer"></span>
+      ${resultMsg ? pill(errText ? 'error' : 'ok', errText ? 'red' : 'green', { dot: true }) : pill('no result', 'gray')}
+      <span class="conv-chev">${icon('chevron-right')}</span>
+    </summary>
+    <div class="conv-call-body">
+      ${display ? `<div class="conv-callout conv-callout--display"><b>Display</b><span>${esc(display)}</span></div>` : ''}
+      ${reason ? `<div class="conv-callout"><b>Reason</b><span>${esc(reason)}</span></div>` : ''}
+      <div class="conv-section"><div class="conv-section-title">${icon('code')} Arguments</div>${argsTxt ? `<pre class="conv-pre">${esc(truncate(argsTxt, 8000))}</pre>` : '<div class="conv-note dim">No arguments.</div>'}</div>
+      ${errText ? `<div class="conv-callout conv-callout--error">${icon('alert')}<b>Error</b><span>${esc(errText)}</span></div>` : ''}
+      <div class="conv-section"><div class="conv-section-title">${icon('terminal')} Result</div>${resultMsg ? retestToolResultHTML(resultMsg) : '<div class="conv-note dim">No tool result was recorded.</div>'}</div>
+    </div>
+  </details>`;
+}
+
+function retestTranscriptHTML(transcript) {
+  const messages = retestTranscriptMessages(transcript);
+  if (!messages.length) {
+    const raw = typeof transcript === 'string' ? transcript : safeJson(transcript);
+    return `<div class="retest-transcript-empty">${icon('terminal')}<div><b>No structured messages.</b><div class="dim">Showing raw transcript data (bounded).</div></div></div><pre class="conv-pre">${esc(truncate(raw || 'null', 16000))}</pre>`;
+  }
+  const callIds = new Set();
+  for (const m of messages) if (m && m.role === 'assistant') for (const tc of safeArray(m.tool_calls)) { if (tc && tc.id && tc.function) callIds.add(tc.id); }
+  const resultById = new Map();
+  for (const m of messages) if (m && m.role === 'tool' && m.tool_call_id && callIds.has(m.tool_call_id)) resultById.set(m.tool_call_id, m);
+  const parts = [];
+  let toolCount = 0;
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const role = String(m.role || '');
+    if (role === 'user') {
+      const content = contentToText(m.content);
+      if (!content.trim()) continue;
+      const long = content.length > 1400 || content.split('\n').length > 18;
+      if (long) {
+        const preview = truncate(content.replace(/\s+/g, ' ').trim(), 140);
+        parts.push(`<details class="conv-user conv-user--long">
+          <summary><span class="conv-role conv-role--user">USER</span><span class="conv-user-tag">prompt</span><span class="conv-user-preview">${esc(preview)}</span><span class="spacer"></span><span class="conv-call-meta">${fmtNum(content.length)} chars</span><span class="conv-chev">${icon('chevron-right')}</span></summary>
+          <div class="conv-user-body md conv-user-md">${renderMarkdown(truncate(content, 60000))}</div>
+        </details>`);
+      } else {
+        parts.push(`<div class="conv-user conv-user--short"><div class="conv-user-head"><span class="conv-role conv-role--user">USER</span><span class="conv-user-tag">message</span><span class="spacer"></span><span class="conv-call-meta">${fmtNum(content.length)} chars</span></div><div class="conv-user-body md conv-user-md">${renderMarkdown(content)}</div></div>`);
+      }
+      continue;
+    }
+    if (role === 'assistant') {
+      const content = contentToText(m.content);
+      const reasoning = reasoningFromMessage(m);
+      const calls = safeArray(m.tool_calls).filter((tc) => tc && tc.function);
+      const blocks = [];
+      if (content.trim()) blocks.push(`<div class="md conv-assistant-md">${renderMarkdown(truncate(content, 60000))}</div>`);
+      if (reasoning.trim()) blocks.push(`<details class="conv-reason"><summary>${icon('spark')}<span>Reasoning</span><span class="conv-call-meta">${fmtNum(reasoning.length)} chars</span><span class="spacer"></span><span class="conv-chev">${icon('chevron-right')}</span></summary><div class="conv-reason-body md conv-reason-md">${renderMarkdown(truncate(reasoning, 30000))}</div></details>`);
+      if (calls.length) {
+        toolCount += calls.length;
+        blocks.push(`<div class="conv-tools">${calls.map((tc) => retestToolCallHTML(tc, resultById.get(tc.id))).join('')}</div>`);
+      }
+      if (!blocks.length) continue;
+      parts.push(`<div class="conv-msg conv-msg--assistant"><div class="conv-msg-head"><span class="conv-role">ASSISTANT</span></div>${blocks.join('')}</div>`);
+      continue;
+    }
+    if (role === 'tool') {
+      if (m.tool_call_id && callIds.has(m.tool_call_id)) continue;
+      const errText = toolResultErrorText(m.content);
+      parts.push(`<details class="conv-call conv-call--orphan${errText ? ' conv-call--error' : ''}">
+        <summary><span class="conv-call-ic">${icon('terminal')}</span><span class="conv-call-label conv-call-label--tool mono">tool result</span>${m.tool_call_id ? `<span class="conv-tool mono">${esc(shortId(m.tool_call_id, 18))}</span>` : ''}<span class="spacer"></span>${pill(errText ? 'error' : 'ok', errText ? 'red' : 'green', { dot: true })}<span class="conv-chev">${icon('chevron-right')}</span></summary>
+        <div class="conv-call-body"><div class="conv-section"><div class="conv-section-title">${icon('terminal')} Result</div>${retestToolResultHTML(m)}</div></div>
+      </details>`);
+      continue;
+    }
+  }
+  const partial = contentToText(asObject(transcript).partial);
+  if (partial.trim()) parts.push(`<div class="conv-msg conv-msg--assistant conv-msg--streaming"><div class="conv-msg-head"><span class="conv-role">ASSISTANT</span><span class="conv-stream"><span class="conv-stream-dot"></span>streaming</span></div><div class="md conv-assistant-md">${renderMarkdown(truncate(partial, 20000))}</div></div>`);
+  if (!parts.length) return `<div class="transcript-empty">${icon('cpu')}<span>No messages were recorded for this agent.</span></div>`;
+  return `<div class="retest-transcript-meta-row"><span>${fmtNum(messages.length)} message${messages.length === 1 ? '' : 's'}</span>${toolCount ? `<span>· ${fmtNum(toolCount)} tool call${toolCount === 1 ? '' : 's'}</span>` : ''}</div>${parts.join('')}`;
+}
+
+// ---- contract assets & retests: pages, modals, actions --------------------
+
+function assetNameOf(a) { return (a && (a.name || a.id)) || 'asset'; }
+
+function assetCardHTML(a) {
+  const id = String(a.id || '');
+  const counts = asObject(a.counts);
+  const latest = a.latest_version && typeof a.latest_version === 'object' ? a.latest_version : null;
+  const num = (key) => Number(counts[key] ?? 0) || 0;
+  return `<article class="asset-card reveal kind-${esc(String(a.kind || '').toLowerCase())}">
+    <div class="asset-card-top">
+      ${assetKindPill(a.kind)}
+      <a class="asset-card-name" href="#/assets/${enc(id)}">${esc(a.name || id)}</a>
+      <span class="spacer"></span>
+      <button class="icon-btn" type="button" data-copy="${esc(id)}" title="Copy asset id" aria-label="Copy asset id">${icon('copy')}</button>
+    </div>
+    ${a.description ? `<p class="asset-card-desc">${esc(truncate(a.description, 230))}</p>` : ''}
+    <div class="asset-card-stats">
+      <span title="Versions">${icon('layers')} ${num('versions')} version${num('versions') === 1 ? '' : 's'}</span>
+      <span title="Deployments">${icon('network')} ${num('deployments')} deployment${num('deployments') === 1 ? '' : 's'}</span>
+      <span title="Linked findings">${icon('shield')} ${num('findings')} finding${num('findings') === 1 ? '' : 's'}</span>
+      <span title="Retests">${icon('refresh')} ${num('retests')} retest${num('retests') === 1 ? '' : 's'}</span>
+    </div>
+    ${latest ? `<div class="asset-card-latest">${assetSourcePill(latest.source)} <span class="mono" title="${esc(latest.id || '')}">${esc(latest.label || latest.id || 'version')}</span></div>` : '<div class="asset-card-latest dim">No versions yet</div>'}
+    ${safeArray(a.tags).length ? `<div class="cluster asset-card-tags">${safeArray(a.tags).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>` : ''}
+    <div class="asset-card-foot">
+      <a class="btn btn-xs btn-secondary" href="#/assets/${enc(id)}">${icon('layers')} Open</a>
+      <button class="btn btn-xs btn-ghost" type="button" data-asset-import="${esc(id)}">${icon('network')} Import to lab</button>
+      <button class="btn btn-xs btn-ghost" type="button" data-asset-capture="${esc(id)}">${icon('globe')} Capture real</button>
+    </div>
+  </article>`;
+}
+
+function openRegisterAssetModal(onDone) {
+  openModal({
+    kicker: 'CONTRACT ASSETS',
+    title: 'Register a contract asset',
+    subtitle: 'Assets are contract-type entities (app, utility or blob) with versions, deployments and findings. Preset Calliope/Radica assets are seeded at boot; register custom ones here.',
+    body: `<form id="asset-register-form" class="stack-sm" novalidate>
+      <div class="form-grid">
+        <div class="field"><label class="field-label" for="ar-name">Name <span class="req">*</span></label><input class="input" id="ar-name" type="text" placeholder="e.g. Calliope board (custom)" required autocomplete="off"></div>
+        <div class="field"><label class="field-label" for="ar-kind">Kind <span class="req">*</span></label><select class="select" id="ar-kind"><option value="app">app — user-facing contract</option><option value="utility" selected>utility — board, thread, feed, log</option><option value="blob">blob — content-addressed blob / media</option></select></div>
+      </div>
+      <div class="field"><label class="field-label" for="ar-desc">Description</label><textarea class="textarea" id="ar-desc" rows="2" placeholder="What does this contract do?"></textarea></div>
+      <div class="field"><label class="field-label" for="ar-tags">Tags <span class="field-optional">optional</span></label><input class="input" id="ar-tags" type="text" placeholder="comma separated, e.g. calliope, board"><p class="hint">Tags are searchable and shown as chips.</p></div>
+      <div id="ar-error" hidden></div>
+    </form>`,
+    footer: `<span class="foot-note">${icon('info')} You can add versions, capture real-world state and link findings from the asset page.</span><button class="btn btn-secondary" type="button" data-ar-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="asset-register-form" id="ar-submit">${icon('plus')} Register asset</button>`,
+    onMount: (m) => {
+      const errBox = m.el.querySelector('#ar-error');
+      const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not register asset</span>${esc(msg)}</div></div>`; };
+      m.el.querySelector('[data-ar-cancel]').addEventListener('click', () => m.close());
+      m.el.querySelector('#asset-register-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errBox.hidden = true;
+        const name = m.el.querySelector('#ar-name').value.trim();
+        if (!name) { showErr('A name is required.'); return; }
+        const body = { name, kind: m.el.querySelector('#ar-kind').value, tags: parseTagsInput(m.el.querySelector('#ar-tags').value) };
+        const desc = m.el.querySelector('#ar-desc').value.trim();
+        if (desc) body.description = desc;
+        await withBusy(m.el.querySelector('#ar-submit'), 'Registering…', async () => {
+          try {
+            const asset = await api.post('/api/assets', body);
+            invalidateAssetIndex();
+            toast({ type: 'success', title: 'Asset registered', message: `${asset.name || name} (${asset.kind || body.kind}) — ${asset.id || ''}` });
+            m.close();
+            if (typeof onDone === 'function') onDone(asset);
+          } catch (err) { showErr(err.message || 'Could not register the asset.'); }
+        });
+      });
+    },
+  });
+}
+
+function openAssetCaptureModal({ assetId = '', onDone = null } = {}) {
+  Promise.all([
+    api.get('/api/assets').catch(() => ({ assets: [] })),
+    api.get('/api/contracts').catch(() => []),
+  ]).then(([assetsRes, contracts]) => {
+    const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+    const presets = safeArray(contracts).filter((c) => c && c.id);
+    const fixedAsset = !!assetId;
+    const modal = openModal({
+      kicker: 'REAL-WORLD CAPTURE',
+      title: 'Capture a real-world contract',
+      subtitle: 'Read-only: fetches the contract WASM, parameters and state from a Freenet node with a WS Get (never a mutation; the live node on :7509 is only read). You can also upload a WASM/params/state manually instead of fetching.',
+      size: 'lg',
+      body: `<form id="asset-capture-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ac-asset">Asset</label><select class="select" id="ac-asset"${fixedAsset ? ' disabled' : ''}>
+            ${assets.map((a) => `<option value="${esc(a.id)}"${a.id === assetId ? ' selected' : ''}>${esc(a.name || a.id)} · ${esc(a.kind || 'asset')}</option>`).join('')}
+            ${fixedAsset ? '' : '<option value="__new__">＋ New asset…</option>'}
+          </select><p class="hint">The captured version and real deployment are added to this asset.</p></div>
+          <div class="field" id="ac-new-asset-fields" hidden>
+            <label class="field-label">New asset name &amp; kind</label>
+            <div class="cluster"><input class="input" id="ac-new-name" type="text" placeholder="Asset name" autocomplete="off" style="flex:1 1 150px"><select class="select" id="ac-new-kind" style="flex:0 1 130px"><option value="app">app</option><option value="utility" selected>utility</option><option value="blob">blob</option></select></div>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label">Capture source</label>
+          <div class="segmented" role="radiogroup" aria-label="Capture source">
+            <label class="seg-opt"><input type="radio" name="ac-mode" value="fetch" checked><span>${icon('globe')} Fetch from node (read-only GET)</span></label>
+            <label class="seg-opt"><input type="radio" name="ac-mode" value="manual"><span>${icon('upload')} Manual upload</span></label>
+          </div>
+        </div>
+        <div id="ac-fetch-fields" class="stack-sm">
+          <div class="field"><label class="field-label" for="ac-key">Contract instance id / key <span class="req">*</span></label><input class="input mono" id="ac-key" type="text" placeholder="e.g. DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH" autocomplete="off" spellcheck="false"><p class="hint">Base58 contract instance id or contract key (code hash + params).</p></div>
+          <div class="field"><label class="field-label" for="ac-node">Node WS command URL</label><input class="input mono" id="ac-node" type="text" value="ws://127.0.0.1:7509/v1/contract/command" spellcheck="false"><p class="hint">Read-only GET only. Never point capture at a node you do not control for mutation — capture performs no writes.</p></div>
+        </div>
+        <div id="ac-manual-fields" class="stack-sm" hidden>
+          <div class="form-grid">
+            <div class="field"><label class="field-label" for="ac-wasm-file">WASM file</label><input class="input" id="ac-wasm-file" type="file" accept=".wasm,application/wasm"><p class="hint">Or pick an existing contract artifact below.</p></div>
+            <div class="field"><label class="field-label" for="ac-artifact">Existing artifact <span class="field-optional">optional</span></label><select class="select" id="ac-artifact"><option value="">— none —</option>${presets.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)} · ${esc(c.kind || 'contract')}</option>`).join('')}</select></div>
+          </div>
+          <div class="field"><label class="field-label" for="ac-params">Parameters hex <span class="field-optional">optional</span></label><input class="input mono" id="ac-params" type="text" placeholder="hex-encoded params (e.g. 32-byte verifying key)" autocomplete="off" spellcheck="false"></div>
+          <div class="field"><label class="field-label" for="ac-state">State hex <span class="field-optional">optional</span></label><textarea class="textarea mono" id="ac-state" rows="2" placeholder="hex-encoded state bytes" spellcheck="false"></textarea></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ac-label">Version label <span class="field-optional">optional</span></label><input class="input" id="ac-label" type="text" placeholder="e.g. live capture 2026-12-26" autocomplete="off"></div>
+          <div class="field"><label class="field-label" for="ac-notes">Notes <span class="field-optional">optional</span></label><input class="input" id="ac-notes" type="text" placeholder="provenance / purpose" autocomplete="off"></div>
+        </div>
+        <div id="ac-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('lock')} Capture is GET-only: no PUT, UPDATE or DELETE is sent to the node.</span><button class="btn btn-secondary" type="button" data-ac-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="asset-capture-form" id="ac-submit">${icon('globe')} Capture</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#ac-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Capture failed</span>${esc(msg)}</div></div>`; };
+        const assetSel = m.el.querySelector('#ac-asset');
+        const newFields = m.el.querySelector('#ac-new-asset-fields');
+        const syncAsset = () => { newFields.hidden = assetSel.value !== '__new__'; };
+        assetSel.addEventListener('change', syncAsset);
+        syncAsset();
+        const syncMode = () => {
+          const mode = (m.el.querySelector('input[name="ac-mode"]:checked') || {}).value || 'fetch';
+          m.el.querySelector('#ac-fetch-fields').hidden = mode !== 'fetch';
+          m.el.querySelector('#ac-manual-fields').hidden = mode !== 'manual';
+        };
+        m.el.querySelectorAll('input[name="ac-mode"]').forEach((r) => r.addEventListener('change', syncMode));
+        syncMode();
+        m.el.querySelector('[data-ac-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#asset-capture-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const mode = (m.el.querySelector('input[name="ac-mode"]:checked') || {}).value || 'fetch';
+          const body = {};
+          if (assetSel.value === '__new__') {
+            const name = m.el.querySelector('#ac-new-name').value.trim();
+            if (!name) { showErr('A name is required for the new asset.'); return; }
+            body.name = name;
+            body.kind = m.el.querySelector('#ac-new-kind').value;
+          } else if (assetSel.value) {
+            body.asset_id = assetSel.value;
+          }
+          if (mode === 'fetch') {
+            const key = m.el.querySelector('#ac-key').value.trim();
+            if (!key) { showErr('Contract instance id / key is required for a node fetch.'); return; }
+            body.contract_key = key;
+            const node = m.el.querySelector('#ac-node').value.trim();
+            if (node) body.node_url = node;
+          } else {
+            const file = m.el.querySelector('#ac-wasm-file').files && m.el.querySelector('#ac-wasm-file').files[0];
+            if (file) {
+              try { body.wasm_base64 = await fileToBase64(file); } catch { showErr('Could not read the WASM file.'); return; }
+            } else if (m.el.querySelector('#ac-artifact').value) {
+              body.artifact_id = m.el.querySelector('#ac-artifact').value;
+            } else {
+              showErr('Manual upload needs a WASM file or an existing artifact.');
+              return;
+            }
+            const params = m.el.querySelector('#ac-params').value.trim();
+            const stateHex = m.el.querySelector('#ac-state').value.replace(/\s+/g, '');
+            if (params) body.params_hex = params;
+            if (stateHex) body.state_hex = stateHex;
+          }
+          const label = m.el.querySelector('#ac-label').value.trim();
+          const notes = m.el.querySelector('#ac-notes').value.trim();
+          if (label) body.label = label;
+          if (notes) body.notes = notes;
+          await withBusy(m.el.querySelector('#ac-submit'), 'Capturing…', async () => {
+            try {
+              const res = await api.post('/api/assets/capture', body);
+              const ver = (res && res.version) || {};
+              const dep = (res && res.deployment) || {};
+              const verif = asObject(res && res.verification);
+              const keyMatch = verif.key_match === true ? ' · key verified' : (verif.key_match === false ? ' · key mismatch warning' : '');
+              invalidateAssetIndex();
+              toast({ type: 'success', title: 'Real-world contract captured', message: `${ver.source || 'captured'} version ${ver.id ? shortId(ver.id, 14) : ''} · deployment ${dep.id ? shortId(dep.id, 14) : ''}${keyMatch}`, timeout: 6500 });
+              m.close();
+              if (typeof onDone === 'function') onDone(res);
+            } catch (err) { showErr(err.message || 'Could not capture the contract.'); }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare capture form', message: err.message || 'Unknown error' }));
+}
+
+function openAssetImportModal({ assetId = '', versionId = '', deploymentId = '', onDone = null } = {}) {
+  Promise.all([
+    api.get('/api/assets').catch(() => ({ assets: [] })),
+    api.get('/api/testnets').catch(() => []),
+  ]).then(async ([assetsRes, tns]) => {
+    const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+    const testnets = safeArray(tns).filter((t) => t && t.id);
+    const running = testnets.filter((t) => t.status === 'running');
+    let detail = null;
+    async function loadDetail(id) {
+      if (!id) { detail = null; return; }
+      try { detail = await api.get(`/api/assets/${enc(id)}`); } catch { detail = null; }
+    }
+    if (assetId) await loadDetail(assetId);
+    const modal = openModal({
+      kicker: 'IMPORT TO LAB TESTNET',
+      title: 'Import an asset version into a lab testnet',
+      subtitle: 'The version is registered as a contract artifact and imported onto every node of a lab testnet (a fresh 1-gateway + 2-peer testnet by default). A lab deployment is recorded. The live node on :7509 is never touched.',
+      size: 'lg',
+      body: `<form id="asset-import-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ai-asset">Asset <span class="req">*</span></label><select class="select" id="ai-asset"><option value="">Select an asset…</option>${assets.map((a) => `<option value="${esc(a.id)}"${a.id === assetId ? ' selected' : ''}>${esc(a.name || a.id)} · ${esc(a.kind || 'asset')}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="ai-target">Version / deployment <span class="req">*</span></label><select class="select" id="ai-target" disabled><option value="">Pick an asset first…</option></select></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ai-testnet">Lab testnet</label><select class="select" id="ai-testnet"><option value="">Create a fresh lab testnet (1 gateway + 2 peers)</option>${running.map((t) => `<option value="${esc(t.id)}">${esc(t.name || t.id)} · running · ${safeArray(t.nodes).length} node(s)</option>`).join('')}</select><p class="hint">Only running lab testnets are listed. At most 3 lab testnets may run at once (agent/asset limit).</p></div>
+          <div class="field"><label class="field-label" for="ai-name">Instance name <span class="field-optional">optional</span></label><input class="input" id="ai-name" type="text" placeholder="e.g. retest fixed version" autocomplete="off"></div>
+        </div>
+        <div id="ai-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Importing takes a few seconds (contract PUT on every node).</span><button class="btn btn-secondary" type="button" data-ai-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="asset-import-form" id="ai-submit">${icon('network')} Import to lab testnet</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#ai-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Import failed</span>${esc(msg)}</div></div>`; };
+        const assetSel = m.el.querySelector('#ai-asset');
+        const targetSel = m.el.querySelector('#ai-target');
+        const fillTargets = (prefV, prefD) => {
+          if (!detail) { targetSel.disabled = true; targetSel.innerHTML = '<option value="">Pick an asset first…</option>'; return; }
+          const versions = safeArray(detail.versions);
+          const deps = safeArray(detail.deployments);
+          const opts = [];
+          for (const v of versions) opts.push(`<option value="v:${esc(v.id)}"${prefV === v.id ? ' selected' : ''}>version · ${esc(v.label || v.id)} · ${esc(v.source || '')}${v.artifact_id ? ' · ' + esc(v.artifact_id) : ''}</option>`);
+          for (const d of deps) opts.push(`<option value="d:${esc(d.id)}"${prefD === d.id ? ' selected' : ''}>deployment · ${esc(d.environment || '')} · ${esc(d.contract_key || d.instance_id || d.id)}</option>`);
+          targetSel.disabled = !opts.length;
+          targetSel.innerHTML = opts.length ? opts.join('') : '<option value="">No versions/deployments — add a version first</option>';
+        };
+        assetSel.addEventListener('change', async () => {
+          await loadDetail(assetSel.value);
+          fillTargets(versionId, deploymentId);
+        });
+        fillTargets(versionId, deploymentId);
+        const initialTarget = versionId ? `v:${versionId}` : (deploymentId ? `d:${deploymentId}` : '');
+        if (initialTarget && Array.from(targetSel.options).some((o) => o.value === initialTarget)) targetSel.value = initialTarget;
+        m.el.querySelector('[data-ai-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#asset-import-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const aid = assetSel.value;
+          const tv = targetSel.value;
+          if (!aid) { showErr('Select an asset.'); return; }
+          if (!tv) { showErr('Select a version or deployment to import.'); return; }
+          const body = { all_nodes: true };
+          if (tv.startsWith('v:')) body.version_id = tv.slice(2); else body.deployment_id = tv.slice(2);
+          const tn = m.el.querySelector('#ai-testnet').value;
+          if (tn) { body.testnet_id = tn; body.create_testnet = false; } else { body.create_testnet = true; }
+          const nm = m.el.querySelector('#ai-name').value.trim();
+          if (nm) body.name = nm;
+          await withBusy(m.el.querySelector('#ai-submit'), 'Importing…', async () => {
+            try {
+              const res = await api.post(`/api/assets/${enc(aid)}/import`, body);
+              const tnId = (res && res.testnet && res.testnet.id) || '';
+              const instId = (res && res.instance && res.instance.id) || '';
+              const depId = (res && res.deployment && res.deployment.id) || '';
+              invalidateAssetIndex();
+              toast({ type: 'success', title: 'Imported to lab testnet', message: `testnet ${tnId ? shortId(tnId, 14) : '—'} · instance ${instId ? shortId(instId, 14) : '—'} · deployment ${depId ? shortId(depId, 14) : '—'}`, timeout: 6500 });
+              m.close();
+              if (typeof onDone === 'function') onDone(res);
+            } catch (err) { showErr(err.message || 'Could not import the asset version.'); }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare import form', message: err.message || 'Unknown error' }));
+}
+
+function openAddVersionModal(asset, onDone) {
+  Promise.all([api.get('/api/contracts').catch(() => [])]).then(([contracts]) => {
+    const presets = safeArray(contracts).filter((c) => c && c.id);
+    openModal({
+      kicker: 'ASSET VERSION',
+      title: `Add a version to ${assetNameOf(asset)}`,
+      subtitle: 'A version is a concrete contract build: WASM or a reference to an existing artifact/preset, plus parameters and default state. Sources: preset, lab, reconstructed, real_world, fixed, uploaded.',
+      size: 'lg',
+      body: `<form id="av-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="av-label">Label</label><input class="input" id="av-label" type="text" placeholder="e.g. reference fix (eviction guard)" autocomplete="off"></div>
+          <div class="field"><label class="field-label" for="av-source">Source</label><select class="select" id="av-source">${ASSET_SOURCES.map((s) => `<option value="${s}"${s === 'fixed' ? ' selected' : ''}>${esc(assetSourceMeta(s).label)} (${esc(s)})</option>`).join('')}</select></div>
+        </div>
+        <div class="field"><label class="field-label" for="av-artifact">Artifact / preset <span class="field-optional">optional</span></label><select class="select" id="av-artifact"><option value="">— upload a WASM file below —</option>${presets.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)} · ${esc(c.kind || 'contract')}</option>`).join('')}</select><p class="hint">Reuse an already-imported artifact (presets are listed), or upload a WASM file instead.</p></div>
+        <div class="field"><label class="field-label" for="av-wasm">WASM file <span class="field-optional">optional</span></label><input class="input" id="av-wasm" type="file" accept=".wasm,application/wasm"><p class="hint">Provide either the artifact/preset or a WASM file. Max 16 MiB.</p></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="av-params">Parameters hex <span class="field-optional">optional</span></label><input class="input mono" id="av-params" type="text" placeholder="hex-encoded params" autocomplete="off" spellcheck="false"></div>
+          <div class="field"><label class="field-label" for="av-state">Default state hex <span class="field-optional">optional</span></label><input class="input mono" id="av-state" type="text" placeholder="hex-encoded state (optional)" autocomplete="off" spellcheck="false"><p class="hint">Large states may be pasted in full; empty uses the artifact default.</p></div>
+        </div>
+        <div class="field"><label class="field-label" for="av-notes">Notes <span class="field-optional">optional</span></label><textarea class="textarea" id="av-notes" rows="2" placeholder="provenance, patch description, commit…"></textarea></div>
+        <div id="av-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Versions are content-addressed: identical code/params are deduplicated.</span><button class="btn btn-secondary" type="button" data-av-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="av-form" id="av-submit">${icon('upload')} Add version</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#av-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not add the version</span>${esc(msg)}</div></div>`; };
+        m.el.querySelector('[data-av-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#av-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const body = { source: m.el.querySelector('#av-source').value };
+          const label = m.el.querySelector('#av-label').value.trim();
+          if (label) body.label = label;
+          const art = m.el.querySelector('#av-artifact').value;
+          const file = m.el.querySelector('#av-wasm').files && m.el.querySelector('#av-wasm').files[0];
+          if (file) {
+            try { body.wasm_base64 = await fileToBase64(file); } catch { showErr('Could not read the WASM file.'); return; }
+          } else if (art) {
+            body.artifact_id = art;
+          } else {
+            showErr('Provide a WASM file or choose an artifact/preset.');
+            return;
+          }
+          const params = m.el.querySelector('#av-params').value.trim();
+          const stateHex = m.el.querySelector('#av-state').value.trim();
+          if (params) body.params_hex = params;
+          if (stateHex) body.state_hex = stateHex;
+          const notes = m.el.querySelector('#av-notes').value.trim();
+          if (notes) body.notes = notes;
+          await withBusy(m.el.querySelector('#av-submit'), 'Adding…', async () => {
+            try {
+              const ver = await api.post(`/api/assets/${enc(asset.id)}/versions`, body);
+              invalidateAssetIndex();
+              toast({ type: 'success', title: 'Version added', message: `${ver.label || ver.id || 'version'} · ${ver.source || body.source}` });
+              m.close();
+              if (typeof onDone === 'function') onDone(ver);
+            } catch (err) { showErr(err.message || 'Could not add the version.'); }
+          });
+        });
+      },
+    });
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare version form', message: err.message || 'Unknown error' }));
+}
+
+function openAssetLinkModal(asset, others, onDone) {
+  const candidates = safeArray(others).filter((a) => a && a.id && a.id !== asset.id);
+  openModal({
+    kicker: 'ASSET RELATION',
+    title: `Link ${assetNameOf(asset)} to another asset`,
+    subtitle: 'Typed relations describe how contracts work together: app → uses → utility → references → blob; depends_on, part_of and related cover the rest.',
+    body: `<form id="al-form" class="stack-sm" novalidate>
+      <div class="form-grid">
+        <div class="field"><label class="field-label" for="al-to">Target asset <span class="req">*</span></label><select class="select" id="al-to"><option value="">Select an asset…</option>${candidates.map((a) => `<option value="${esc(a.id)}">${esc(a.name || a.id)} · ${esc(a.kind || 'asset')}</option>`).join('')}</select></div>
+        <div class="field"><label class="field-label" for="al-rel">Relation</label><select class="select" id="al-rel">${ASSET_RELATIONS.map((r) => `<option value="${r.value}">${esc(r.label)} — ${esc(r.hint)}</option>`).join('')}</select></div>
+      </div>
+      <div class="field"><label class="field-label" for="al-note">Note <span class="field-optional">optional</span></label><input class="input" id="al-note" type="text" placeholder="why they are related" autocomplete="off"></div>
+      <div id="al-error" hidden></div>
+    </form>`,
+    footer: `<button class="btn btn-secondary" type="button" data-al-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="al-form" id="al-submit">${icon('link')} Add relation</button>`,
+    onMount: (m) => {
+      const errBox = m.el.querySelector('#al-error');
+      const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not add relation</span>${esc(msg)}</div></div>`; };
+      m.el.querySelector('[data-al-cancel]').addEventListener('click', () => m.close());
+      m.el.querySelector('#al-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errBox.hidden = true;
+        const to = m.el.querySelector('#al-to').value;
+        if (!to) { showErr('Select a target asset.'); return; }
+        const body = { to_asset_id: to, relation: m.el.querySelector('#al-rel').value };
+        const note = m.el.querySelector('#al-note').value.trim();
+        if (note) body.note = note;
+        await withBusy(m.el.querySelector('#al-submit'), 'Linking…', async () => {
+          try {
+            await api.post(`/api/assets/${enc(asset.id)}/links`, body);
+            invalidateAssetIndex();
+            toast({ type: 'success', title: 'Relation added', message: `${assetNameOf(asset)} ${body.relation} ${(candidates.find((a) => a.id === to) || {}).name || to}` });
+            m.close();
+            if (typeof onDone === 'function') onDone();
+          } catch (err) { showErr(err.message || 'Could not add the relation.'); }
+        });
+      });
+    },
+  });
+}
+
+function openAssetLinkFindingModal(asset, onDone) {
+  Promise.all([
+    api.get('/api/findings').catch(() => []),
+    api.get(`/api/assets/${enc(asset.id)}`).catch(() => null),
+  ]).then(([findingsRes, detail]) => {
+    const findings = safeArray(findingsRes);
+    const versions = safeArray(detail && detail.versions);
+    openModal({
+      kicker: 'FINDING LINK',
+      title: `Link a finding to ${assetNameOf(asset)}`,
+      subtitle: 'Mark whether a finding affects this asset version (affected), was fixed by it (fixed), or is merely related.',
+      body: `<form id="alf-form" class="stack-sm" novalidate>
+        <div class="field"><label class="field-label" for="alf-finding">Finding <span class="req">*</span></label><select class="select" id="alf-finding"><option value="">Select a finding…</option>${findings.map((f) => `<option value="${esc(f.id)}">${esc((f.code ? f.code + ' · ' : '') + truncate(f.title || f.id, 80))} · ${esc(f.status || '')}</option>`).join('')}</select></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="alf-role">Role</label><select class="select" id="alf-role">${FINDING_ASSET_ROLES.map((r) => `<option value="${r}">${esc(FINDING_ASSET_ROLE_META[r].label)} (${esc(r)})</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="alf-version">Version <span class="field-optional">optional</span></label><select class="select" id="alf-version"><option value="">— any / unspecified —</option>${versions.map((v) => `<option value="${esc(v.id)}">${esc(v.label || v.id)} · ${esc(v.source || '')}</option>`).join('')}</select></div>
+        </div>
+        <div id="alf-error" hidden></div>
+      </form>`,
+      footer: `<button class="btn btn-secondary" type="button" data-alf-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="alf-form" id="alf-submit">${icon('link')} Link finding</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#alf-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not link finding</span>${esc(msg)}</div></div>`; };
+        m.el.querySelector('[data-alf-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#alf-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const fid = m.el.querySelector('#alf-finding').value;
+          if (!fid) { showErr('Select a finding.'); return; }
+          const body = { finding_id: fid, role: m.el.querySelector('#alf-role').value };
+          const vid = m.el.querySelector('#alf-version').value;
+          if (vid) body.version_id = vid;
+          await withBusy(m.el.querySelector('#alf-submit'), 'Linking…', async () => {
+            try {
+              await api.post(`/api/assets/${enc(asset.id)}/findings`, body);
+              invalidateAssetIndex();
+              toast({ type: 'success', title: 'Finding linked', message: `${fid} → ${assetNameOf(asset)} (${body.role})` });
+              m.close();
+              if (typeof onDone === 'function') onDone();
+            } catch (err) { showErr(err.message || 'Could not link the finding.'); }
+          });
+        });
+      },
+    });
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare link form', message: err.message || 'Unknown error' }));
+}
+
+function openRetestFixModal(finding, findingAssets, onDone) {
+  Promise.all([
+    api.get('/api/assets').catch(() => ({ assets: [] })),
+    api.get('/api/testnets').catch(() => []),
+    loadAssetIndex().catch(() => ({})),
+  ]).then(async ([assetsRes, tns]) => {
+    const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+    const runningTns = safeArray(tns).filter((t) => t && t.id && t.status === 'running');
+    const linkedIds = new Set();
+    for (const l of safeArray(findingAssets)) { const aid = (l.link && l.link.asset_id) || (l.asset && l.asset.id); if (aid) linkedIds.add(aid); }
+    for (const aid of safeArray(finding.asset_ids)) linkedIds.add(aid);
+    // Fetch details for linked assets so their versions/deployments can be offered first.
+    const linkedDetails = [];
+    for (const aid of linkedIds) {
+      try { linkedDetails.push(await api.get(`/api/assets/${enc(aid)}`)); } catch { /* skip */ }
+    }
+    const targetOptions = [];
+    for (const d of linkedDetails) {
+      const a = d.asset || { id: '', name: '' };
+      for (const v of safeArray(d.versions)) targetOptions.push({ value: `version_id:${v.id}`, label: `version · ${a.name || a.id} · ${v.label || v.id} · ${v.source || ''}`, group: 'Linked to this finding' });
+      for (const dep of safeArray(d.deployments)) targetOptions.push({ value: `deployment_id:${dep.id}`, label: `deployment · ${a.name || a.id} · ${dep.environment || ''} · ${dep.contract_key || dep.instance_id || dep.id}`, group: 'Linked to this finding' });
+    }
+    const optGroups = (groupName, opts) => opts.length ? `<optgroup label="${esc(groupName)}">${opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')}</optgroup>` : '';
+    const linkedSet = new Set(targetOptions.map((o) => o.value));
+    const otherOpts = [];
+    for (const a of assets) {
+      if (linkedIds.has(a.id)) continue;
+      const idPart = a.id;
+      otherOpts.push({ value: `asset_id:${idPart}`, label: `asset · ${a.name || a.id} · ${a.kind || 'asset'}` });
+    }
+    openModal({
+      kicker: 'FIX / REGRESSION RETEST',
+      title: `Retest ${finding.code || shortId(finding.id, 14)} against a version`,
+      subtitle: 'The oracle vector of this finding is re-run against a fresh lab instance of the chosen asset version. Pick a fixed/uploaded/real-world version to verify a fix, or the affected version to reproduce. The verdict is applied to the finding.',
+      size: 'lg',
+      body: `<form id="rf-form" class="stack-sm" novalidate>
+        <div class="field"><label class="field-label" for="rf-target">Target version / deployment <span class="req">*</span></label><select class="select" id="rf-target">
+          ${linkedDetails.length ? optGroups('Linked to this finding', targetOptions) : ''}
+          ${targetOptions.length ? '' : '<option value="">No linked assets — choose an asset below</option>'}
+          ${optGroups('Other assets (uses default version)', otherOpts)}
+        </select><p class="hint">A fresh lab testnet + instance is created for the retest unless you pick an existing running lab testnet below. The finding's affected version is used when no linked asset has a version.</p></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="rf-testnet">Lab testnet <span class="field-optional">optional</span></label><select class="select" id="rf-testnet"><option value="">Create a fresh lab testnet (default)</option>${runningTns.map((t) => `<option value="${esc(t.id)}">${esc(t.name || t.id)} · running</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="rf-notes">Notes <span class="field-optional">optional</span></label><input class="input" id="rf-notes" type="text" placeholder="e.g. verify the eviction-guard fix" autocomplete="off"></div>
+        </div>
+        <div id="rf-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Fix retests run the finding's oracle on a fresh lab instance; the live node is never touched.</span><button class="btn btn-secondary" type="button" data-rf-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="rf-form" id="rf-submit">${icon('check')} Start fix retest</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#rf-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not start the retest</span>${esc(msg)}</div></div>`; };
+        m.el.querySelector('[data-rf-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#rf-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const tv = m.el.querySelector('#rf-target').value;
+          if (!tv) { showErr('Select a target version, deployment or asset.'); return; }
+          const body = { mode: 'fix' };
+          const idx = tv.indexOf(':');
+          body[tv.slice(0, idx)] = tv.slice(idx + 1);
+          const tn = m.el.querySelector('#rf-testnet').value;
+          if (tn) body.testnet_id = tn;
+          const notes = m.el.querySelector('#rf-notes').value.trim();
+          if (notes) body.notes = notes;
+          await withBusy(m.el.querySelector('#rf-submit'), 'Starting…', async () => {
+            try {
+              const res = await api.post(`/api/findings/${enc(finding.id)}/retests`, body);
+              const r = (res && res.retest) || res || {};
+              toast({ type: 'success', title: res && res.created === false ? 'Active retest reused' : 'Fix retest started', message: `retest ${r.id ? shortId(r.id, 16) : ''} · ${r.mode || 'fix'} · ${r.status || 'pending'}`, timeout: 6000 });
+              m.close();
+              if (typeof onDone === 'function') onDone(r);
+            } catch (err) { showErr(err.message || 'Could not start the retest.'); }
+          });
+        });
+      },
+    });
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare retest form', message: err.message || 'Unknown error' }));
+}
+
+function openFindingLinkAssetModal(finding, onDone) {
+  Promise.all([
+    api.get('/api/assets').catch(() => ({ assets: [] })),
+    api.get('/api/findings/' + enc(finding.id)).catch(() => null),
+  ]).then(([assetsRes, fdRes]) => {
+    const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+    const linked = new Set(safeArray(fdRes && fdRes.assets).map((l) => (l.link && l.link.asset_id) || (l.asset && l.asset.id)).filter(Boolean));
+    const candidates = assets.filter((a) => !linked.has(a.id));
+    openModal({
+      kicker: 'LINK CONTRACT ASSET',
+      title: 'Link an asset to this finding',
+      subtitle: 'Choose the contract asset this finding affects (or that fixes it) and optionally the specific version/deployment.',
+      body: `<form id="fla-form" class="stack-sm" novalidate>
+        <div class="field"><label class="field-label" for="fla-asset">Asset <span class="req">*</span></label><select class="select" id="fla-asset"><option value="">Select an asset…</option>${candidates.map((a) => `<option value="${esc(a.id)}">${esc(a.name || a.id)} · ${esc(a.kind || 'asset')}</option>`).join('')}</select>${candidates.length ? '' : '<p class="hint">Every registered asset is already linked to this finding (or none exist yet).</p>'}</div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="fla-role">Role</label><select class="select" id="fla-role">${FINDING_ASSET_ROLES.map((r) => `<option value="${r}">${esc(FINDING_ASSET_ROLE_META[r].label)} (${esc(r)})</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="fla-version">Version <span class="field-optional">optional</span></label><select class="select" id="fla-version"><option value="">— any / unspecified —</option></select></div>
+        </div>
+        <div id="fla-error" hidden></div>
+      </form>`,
+      footer: `<button class="btn btn-secondary" type="button" data-fla-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="fla-form" id="fla-submit">${icon('link')} Link asset</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#fla-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not link asset</span>${esc(msg)}</div></div>`; };
+        const assetSel = m.el.querySelector('#fla-asset');
+        const verSel = m.el.querySelector('#fla-version');
+        async function loadVersions() {
+          verSel.innerHTML = '<option value="">— any / unspecified —</option>';
+          if (!assetSel.value) return;
+          try {
+            const d = await api.get(`/api/assets/${enc(assetSel.value)}`);
+            verSel.innerHTML += safeArray(d && d.versions).map((v) => `<option value="${esc(v.id)}">${esc(v.label || v.id)} · ${esc(v.source || '')}</option>`).join('');
+          } catch { /* ignore */ }
+        }
+        assetSel.addEventListener('change', loadVersions);
+        m.el.querySelector('[data-fla-cancel]').addEventListener('click', () => m.close());
+        m.el.querySelector('#fla-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const aid = assetSel.value;
+          if (!aid) { showErr('Select an asset.'); return; }
+          const body = { finding_id: finding.id, role: m.el.querySelector('#fla-role').value };
+          if (verSel.value) body.version_id = verSel.value;
+          await withBusy(m.el.querySelector('#fla-submit'), 'Linking…', async () => {
+            try {
+              await api.post(`/api/assets/${enc(aid)}/findings`, body);
+              invalidateAssetIndex();
+              refreshShell();
+              toast({ type: 'success', title: 'Asset linked', message: `${finding.code || shortId(finding.id, 12)} → ${(assetFor(aid) || {}).name || aid} (${body.role})` });
+              m.close();
+              if (typeof onDone === 'function') onDone();
+            } catch (err) { showErr(err.message || 'Could not link the asset.'); }
+          });
+        });
+      },
+    });
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare link form', message: err.message || 'Unknown error' }));
+}
+
+async function startCleanRoomRetest(finding, onDone) {
+  const ok = await confirmDialog({
+    kicker: 'CLEAN-ROOM RETEST',
+    title: 'Start an independent clean-room retest?',
+    message: 'A restricted loophole-retester agent is spawned for this finding. It sees only the retest context (prepared lab target, target vector, evidence and rules) — never this finding\'s title, summary, severity or report. It must reproduce or refute the issue on a fresh lab instance, run a negative/baseline control and record its own verdict (reproduced, fixed or inconclusive). The verdict is applied to this finding.',
+    confirmLabel: 'Start clean-room retest',
+    cancelLabel: 'Cancel',
+    note: 'This may take a few minutes and uses the configured LLM.',
+  });
+  if (!ok) return;
+  try {
+    const res = await api.post(`/api/findings/${enc(finding.id)}/retests`, { mode: 'clean_room' });
+    const r = (res && res.retest) || res || {};
+    toast({ type: 'success', title: res && res.created === false ? 'Active clean-room retest reused' : 'Clean-room retest started', message: `retest ${r.id ? shortId(r.id, 16) : ''} · ${r.mode || 'clean_room'} · ${r.status || 'pending'}`, timeout: 6000 });
+    if (typeof onDone === 'function') onDone(r);
+  } catch (err) {
+    toast({ type: 'error', title: 'Could not start clean-room retest', message: err.message || 'Unknown error' });
+  }
+}
+
+function openRetestTranscriptModal(retestId) {
+  const modal = openModal({
+    kicker: 'CLEAN-ROOM TRANSCRIPT',
+    title: 'Retester agent transcript',
+    subtitle: `Transcript of the restricted retester agent for retest ${retestId}. Tool calls and results are shown as they were recorded; the prompt names no finding details.`,
+    size: 'xl',
+    body: `<div id="rt-body"><div class="sk sk-panel" style="height:160px"></div></div>`,
+    footer: `<span class="foot-note">${icon('lock')} Clean-room: the agent works only from retest_context.</span><button class="btn btn-secondary" type="button" data-rt-close>Close</button>`,
+    onMount: async (m) => {
+      const bodyEl = m.el.querySelector('#rt-body');
+      m.el.querySelector('[data-rt-close]').addEventListener('click', () => m.close());
+      try {
+        const res = await api.get(`/api/retests/${enc(retestId)}/transcript`);
+        if (!res || res.available === false || res.transcript == null) {
+          bodyEl.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('terminal')}</div><div class="empty-title">No transcript available yet</div><p class="empty-text">${esc((res && (res.error || res.note)) || 'The retester agent has not produced messages yet (or the sidecar hub is unavailable). Try again when the retest is running or completed.')}</p></div>`;
+          return;
+        }
+        bodyEl.innerHTML = `<div class="retest-transcript-meta-row">${icon('cpu')} agent ${esc(shortId(res.agent_id || '', 16))} · retest ${esc(shortId(res.retest_id || retestId, 16))}</div>${retestTranscriptHTML(res.transcript)}`;
+      } catch (err) {
+        bodyEl.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not load transcript</span>${esc(err.message || 'Unknown error')}</div></div>`;
+      }
+    },
+  });
+  return modal;
+}
+
+async function pageAssets(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const filters = {
+    q: state.route.query.q || '',
+    kind: ASSET_KINDS.includes(state.route.query.kind) ? state.route.query.kind : 'all',
+  };
+  let all = [];
+
+  view.innerHTML = `${pageHead({
+    kicker: 'CONTRACT ASSETS',
+    title: 'Contract assets',
+    sub: 'Contract-type assets (app, utility, blob) with versions, deployments, relations and linked findings & retests. Real-world contracts are captured read-only from a node or uploaded manually; any version can be imported into a lab testnet and retested.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="assets-refresh-btn">${icon('refresh')} Refresh</button><button class="btn btn-sm btn-secondary" type="button" id="assets-capture-btn">${icon('globe')} Capture real</button><button class="btn btn-sm btn-primary" type="button" id="assets-register-btn">${icon('plus')} Register asset</button>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="filter-search">${icon('search')}<input class="input" id="assets-search" type="search" placeholder="Search name, id, description, tag…" aria-label="Search assets" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+    <span class="spacer" style="flex:1"></span>
+    <span class="result-count" id="assets-count" aria-live="polite">loading…</span>
+  </div>
+  <div class="chips-scroll reveal" id="assets-kind-chips" style="margin-bottom:14px" role="group" aria-label="Filter by asset kind"></div>
+  <div id="assets-body"><div class="asset-card-grid">${Array.from({ length: 6 }, () => '<div class="sk" style="height:190px;border-radius:14px"></div>').join('')}</div></div>`;
+
+  const searchInput = q('#assets-search');
+  const chipsEl = q('#assets-kind-chips');
+  const bodyEl = q('#assets-body');
+  const countEl = q('#assets-count');
+
+  function renderChips() {
+    const counts = {};
+    for (const a of all) counts[a.kind] = (counts[a.kind] || 0) + 1;
+    const chips = [{ key: 'all', label: 'All assets', count: all.length, icon: 'layers' }].concat(ASSET_KINDS.map((k) => ({ key: k, label: assetKindMeta(k).label, count: counts[k] || 0, icon: assetKindMeta(k).icon })));
+    chipsEl.innerHTML = chips.map((c) => `<button class="chip${filters.kind === c.key ? ' is-active' : ''}" type="button" data-asset-kind="${c.key}" aria-pressed="${filters.kind === c.key}">${icon(c.icon)}<span>${esc(c.label)}</span><span class="chip-count">${c.count}</span></button>`).join('');
+  }
+
+  function renderBody() {
+    const needle = filters.q.trim().toLowerCase();
+    const items = all.filter((a) => {
+      if (filters.kind !== 'all' && a.kind !== filters.kind) return false;
+      if (!needle) return true;
+      const hay = [a.id, a.name, a.kind, a.description, ...safeArray(a.tags)].join(' ').toLowerCase();
+      return needle.split(/\s+/).every((part) => hay.includes(part));
+    }).sort((a, b) => ASSET_KINDS.indexOf(a.kind) - ASSET_KINDS.indexOf(b.kind) || String(a.name || '').localeCompare(String(b.name || '')));
+    countEl.textContent = `${items.length} of ${all.length} asset${all.length === 1 ? '' : 's'}`;
+    if (!all.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'layers', title: 'No contract assets registered', text: 'Register an asset or capture a real-world contract to start tracking versions, deployments and findings.', actions: [{ label: 'Register asset', icon: 'plus', attrs: 'data-assets-empty-register' }, { label: 'Capture real contract', variant: 'btn-secondary', icon: 'globe', attrs: 'data-assets-empty-capture' }] })}</div>`;
+      return;
+    }
+    if (!items.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No assets match these filters', text: 'Try another kind, clear the search, or show all assets.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-assets-clear' }], inline: true })}</div>`;
+      return;
+    }
+    bodyEl.innerHTML = `<div class="asset-card-grid reveal">${items.map(assetCardHTML).join('')}</div>`;
+  }
+
+  async function load() {
+    try {
+      const res = await api.get('/api/assets');
+      if (!isCurrent(token)) return;
+      all = safeArray(res && res.assets ? res.assets : res);
+      setAssetIndex(all);
+      renderChips();
+      renderBody();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      all = [];
+      bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load contract assets', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(bodyEl, () => load());
+      countEl.textContent = '—';
+    }
+  }
+
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderBody(); }, 120));
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-asset-kind]');
+    if (!btn) return;
+    filters.kind = btn.getAttribute('data-asset-kind') || 'all';
+    renderChips(); renderBody();
+  });
+  q('#assets-refresh-btn').addEventListener('click', async (e) => { const b = e.currentTarget; await withBusy(b, 'Refreshing…', () => load()); });
+  q('#assets-register-btn').addEventListener('click', () => openRegisterAssetModal(() => load()));
+  q('#assets-capture-btn').addEventListener('click', () => openAssetCaptureModal({ onDone: () => load() }));
+  const clearFilters = () => { filters.q = ''; filters.kind = 'all'; searchInput.value = ''; renderChips(); renderBody(); };
+  bodyEl.addEventListener('click', (e) => {
+    const imp = e.target.closest('[data-asset-import]');
+    if (imp) { openAssetImportModal({ assetId: imp.getAttribute('data-asset-import'), onDone: () => load() }); return; }
+    const cap = e.target.closest('[data-asset-capture]');
+    if (cap) { openAssetCaptureModal({ assetId: cap.getAttribute('data-asset-capture'), onDone: () => load() }); return; }
+    if (e.target.closest('[data-assets-clear]')) { clearFilters(); return; }
+    if (e.target.closest('[data-assets-empty-register]')) { openRegisterAssetModal(() => load()); return; }
+    if (e.target.closest('[data-assets-empty-capture]')) { openAssetCaptureModal({ onDone: () => load() }); return; }
+  });
+  state.pageEventHandler = (ev) => {
+    if (ev && ['asset', 'finding', 'retest'].includes(ev.kind)) {
+      if (ev.kind === 'asset' || ev.kind === 'retest') invalidateAssetIndex();
+      debouncedReload();
+    }
+  };
+  const debouncedReload = debounce(() => { if (isCurrent(token)) load().catch(() => {}); }, 700);
+  onLeave(() => debouncedReload.cancel());
+  await load();
+}
+
+async function pageAssetDetail(view, token, assetId) {
+  const q = (sel) => view.querySelector(sel);
+  if (!assetId) { view.innerHTML = `<div class="panel">${errorState(new Error('No asset id in the URL'), { title: 'Missing asset id', retry: false })}</div>`; return; }
+  view.innerHTML = `${backLink('#/assets', 'All assets')}<div class="sk sk-panel" style="height:170px;margin-bottom:14px;border-radius:18px"></div><div class="sk sk-tall"></div>`;
+
+  let detail = null;
+  let retests = [];
+  let allAssets = [];
+  let loadSeq = 0;
+
+  async function fetchDetail() {
+    const d = await api.get(`/api/assets/${enc(assetId)}`);
+    if (!d || !d.asset || !d.asset.id) throw new ApiError('Asset not found', 404, `/api/assets/${assetId}`);
+    let rv = [];
+    try {
+      const res = await api.get(`/api/retests?asset_id=${enc(assetId)}&limit=50`);
+      rv = safeArray(res && res.retests ? res.retests : res);
+    } catch { rv = []; }
+    let list = [];
+    try { const res = await api.get('/api/assets'); list = safeArray(res && res.assets ? res.assets : res); } catch { list = []; }
+    return { detail: d, retests: rv, assets: list };
+  }
+
+  function renderAssetPage() {
+    if (!detail || !detail.asset) return;
+    const a = detail.asset;
+    const versions = safeArray(detail.versions);
+    const deployments = safeArray(detail.deployments);
+    const relations = safeArray(detail.relations);
+    const findings = safeArray(detail.findings);
+    const counts = asObject(detail.counts);
+    const relById = new Map(allAssets.map((x) => [x.id, x]));
+    const relName = (id) => { const x = relById.get(id); return x ? `${x.name || id}` : shortId(id, 16); };
+    const outgoing = relations.filter((r) => r.from_asset_id === a.id);
+    const incoming = relations.filter((r) => r.to_asset_id === a.id && r.from_asset_id !== a.id);
+    const relationRow = (r) => {
+      const out = r.from_asset_id === a.id;
+      const otherId = out ? r.to_asset_id : r.from_asset_id;
+      return `<div class="rel-row">
+        <span class="rel-dir">${out ? 'out' : 'in'}</span>
+        <a class="rel-name" href="#/assets/${enc(otherId)}">${esc(relName(otherId))}</a>
+        <span class="rel-tag">${esc(graphRelationLabel(r.relation))}</span>
+        ${r.note ? `<span class="rel-note dim">${esc(r.note)}</span>` : ''}
+        <span class="spacer"></span>
+        <button class="icon-btn" type="button" data-relation-remove="${esc(r.id || '')}" title="Remove relation" aria-label="Remove relation">${icon('trash')}</button>
+      </div>`;
+    };
+    const versionRow = (v) => `<tr>
+      <td><div class="cell-main">${esc(v.label || v.id)}</div><div class="cell-sub mono">${esc(v.id)} ${copyBtn(v.id, 'Copy version id')}</div></td>
+      <td>${assetSourcePill(v.source)}</td>
+      <td>${v.artifact_id ? `<span class="mono" style="font-size:10.5px">${esc(v.artifact_id)}</span>` : `<span class="dim">—</span>`}</td>
+      <td><div class="mono" style="font-size:10px" title="${esc(v.code_hash_hex || '')}">${esc(shortId(v.code_hash_hex || v.code_hash_b58 || '', 16) || '—')}</div>${v.params_hex ? `<div class="cell-sub mono" title="${esc(v.params_hex)}">params ${esc(shortId(v.params_hex, 16))}</div>` : ''}</td>
+      <td><span class="nowrap dim" style="font-size:10px" title="${esc(fmtDateTime(v.created_at, true))}">${esc(timeAgo(v.created_at))}</span></td>
+      <td><div class="row-actions"><button class="btn btn-xs btn-secondary" type="button" data-version-import="${esc(v.id)}">${icon('network')} Import</button></div></td>
+    </tr>`;
+    const deploymentRow = (d) => {
+      const isReal = String(d.environment || '').toLowerCase() === 'real';
+      return `<tr>
+        <td>${pill(isReal ? 'real world' : 'lab', isReal ? 'blue' : 'cyan', { iconName: isReal ? 'globe' : 'server' })}</td>
+        <td>${isReal
+          ? `<div class="mono" style="font-size:10.5px">${esc(d.contract_key || '—')}</div><div class="cell-sub">${d.node_url ? esc(d.node_url) : ''}</div>`
+          : `<div class="cluster" style="gap:5px">${d.testnet_id ? `<a class="tag" href="#/testnet" title="${esc(d.testnet_id)}">testnet ${esc(shortId(d.testnet_id, 10))}</a>` : ''}${d.instance_id ? `<span class="tag" title="${esc(d.instance_id)}">instance ${esc(shortId(d.instance_id, 10))}</span>` : ''}</div>`}</td>
+        <td>${d.version_id ? `<span class="mono" style="font-size:10px" title="${esc(d.version_id)}">${esc(shortId(d.version_id, 14))}</span>` : '<span class="dim">—</span>'}</td>
+        <td><div class="mono" style="font-size:10px" title="${esc(d.state_hash || '')}">${esc(shortId(d.state_hash || '', 14) || '—')}</div>${d.state_len != null ? `<div class="cell-sub">${esc(fmtBytes(Number(d.state_len) || 0))}</div>` : ''}</td>
+        <td><span class="nowrap dim" style="font-size:10px" title="${esc(fmtDateTime(d.created_at, true))}">${esc(timeAgo(d.created_at))}</span></td>
+      </tr>`;
+    };
+
+    view.innerHTML = `${backLink('#/assets', 'All assets')}
+      <article class="paper reveal">
+        <section class="panel fd-head">
+          <div class="fd-title-row">
+            <div class="fd-title-main">
+              <div class="kicker">${icon('layers')} Contract asset ${a.kind ? `· ${esc(assetKindMeta(a.kind).label)}` : ''}</div>
+              <h1 class="fd-title">${assetKindPill(a.kind)} ${esc(a.name || a.id)}</h1>
+              <div class="fd-meta">
+                <span class="meta-item">${icon('hash')} <span class="mono">${esc(a.id)}</span> ${copyBtn(a.id, 'Copy asset id')}</span>
+                <span class="meta-item">${icon('clock')} updated ${esc(timeAgo(a.updated_at || a.created_at))}</span>
+                ${safeArray(a.tags).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
+              </div>
+              ${a.description ? `<p class="fd-summary">${esc(a.description)}</p>` : ''}
+            </div>
+            <div class="fd-actions asset-actions">
+              <button class="btn btn-sm btn-primary" type="button" data-asset-add-version>${icon('upload')} Add version</button>
+              <button class="btn btn-sm btn-secondary" type="button" data-asset-detail-import>${icon('network')} Import to lab</button>
+              <button class="btn btn-sm btn-secondary" type="button" data-asset-detail-capture>${icon('globe')} Capture real</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" data-asset-delete>${icon('trash')} Delete</button>
+            </div>
+          </div>
+          <div class="asset-detail-stats">
+            <span class="run-stat"><span class="run-stat-val">${fmtNum(versions.length)}</span><span class="run-stat-label">Versions</span></span>
+            <span class="run-stat"><span class="run-stat-val">${fmtNum(deployments.length)}</span><span class="run-stat-label">Deployments</span></span>
+            <span class="run-stat"><span class="run-stat-val">${fmtNum(findings.length)}</span><span class="run-stat-label">Findings</span></span>
+            <span class="run-stat"><span class="run-stat-val">${fmtNum(retests.length)}</span><span class="run-stat-label">Retests</span></span>
+            <span class="run-stat"><span class="run-stat-val">${fmtNum(relations.length)}</span><span class="run-stat-label">Relations</span></span>
+          </div>
+        </section>
+        <div class="fd-grid" style="margin-top:14px">
+          <div class="fd-main">
+            <section class="panel" id="asset-versions">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Builds</div><div class="panel-title">Versions <span class="muted" style="font-weight:500;font-size:12px">· ${versions.length}</span></div><div class="panel-sub">Each version is a concrete WASM/params/state build: preset, lab, reconstructed, real_world capture, fixed or uploaded. Import any version into a lab testnet to test or retest it.</div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" data-asset-add-version>${icon('plus')} Add version</button></div></div>
+              ${versions.length ? `<div class="table-wrap"><table class="data asset-table"><thead><tr><th>Version</th><th>Source</th><th>Artifact</th><th>Code hash / params</th><th>Created</th><th></th></tr></thead><tbody>${versions.map(versionRow).join('')}</tbody></table></div>` : emptyState({ iconName: 'layers', title: 'No versions yet', text: 'Add a version from a preset/artifact or upload a WASM file to make this asset testable.', actions: [{ label: 'Add version', icon: 'plus', attrs: 'data-asset-add-version' }], inline: true })}
+            </section>
+            <section class="panel" id="asset-deployments">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('server')} Where it runs</div><div class="panel-title">Deployments <span class="muted" style="font-weight:500;font-size:12px">· ${deployments.length}</span></div><div class="panel-sub">Lab deployments are testnet instances created by imports/retests; real deployments are read-only captures of contracts running on a node.</div></div></div>
+              ${deployments.length ? `<div class="table-wrap"><table class="data asset-table"><thead><tr><th>Environment</th><th>Target</th><th>Version</th><th>State</th><th>Created</th></tr></thead><tbody>${deployments.map(deploymentRow).join('')}</tbody></table></div>` : emptyState({ iconName: 'server', title: 'No deployments yet', text: 'Import a version into a lab testnet or capture a real-world contract to record a deployment.', actions: [{ label: 'Import to lab', icon: 'network', attrs: 'data-asset-detail-import' }], inline: true })}
+            </section>
+            <section class="panel" id="asset-findings">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Linked findings</div><div class="panel-title">Findings on this asset <span class="muted" style="font-weight:500;font-size:12px">· ${findings.length}</span></div><div class="panel-sub">Findings are linked as affected, fixed (the retested fixed version) or related — with an optional version.</div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" data-asset-link-finding>${icon('link')} Link finding</button></div></div>
+              ${findings.length ? `<div class="asset-links-list">${findings.map((f) => `<div class="asset-link-row">
+                <a href="#/findings/${enc(f.finding_id || f.id)}" class="asset-link-main">${sevBadge(f.severity)} ${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''} <span class="asset-link-title">${esc(f.title || f.finding_id || f.id)}</span></a>
+                <span class="asset-link-meta">${findingAssetRolePill(f.role)} ${findingStatusPill(f.status)}${f.version_id ? ` <span class="mono dim" style="font-size:10px" title="${esc(f.version_id)}">version ${esc(shortId(f.version_id, 12))}</span>` : ''}</span>
+                <button class="icon-btn" type="button" data-finding-unlink="${esc(f.finding_id || f.id)}" title="Unlink finding" aria-label="Unlink finding">${icon('x')}</button>
+              </div>`).join('')}</div>` : emptyState({ iconName: 'shield', title: 'No findings linked yet', text: 'Link a finding to mark this asset as affected or fixed, or let retests link it automatically.', actions: [{ label: 'Link finding', icon: 'link', attrs: 'data-asset-link-finding' }], inline: true })}
+            </section>
+            <section class="panel" id="asset-retests">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('refresh')} Retests</div><div class="panel-title">Retest history <span class="muted" style="font-weight:500;font-size:12px">· ${retests.length}</span></div><div class="panel-sub">Clean-room re-verifications and fix/regression retests that targeted this asset. Open the finding to start a new retest.</div></div></div>
+              ${retests.length ? `<div class="retest-list">${retests.map((r) => retestCardHTML(r, { showFinding: true, showTranscript: true })).join('')}</div>` : emptyState({ iconName: 'refresh', title: 'No retests for this asset yet', text: 'Retests are started from a finding (clean-room or fix) or automatically for confirmed findings when clean_room_retest is enabled.', inline: true })}
+            </section>
+          </div>
+          <div class="fd-side">
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('link')} Relations</div><div class="panel-title">Asset graph <span class="muted" style="font-weight:500;font-size:12px">· ${relations.length}</span></div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" data-asset-link-rel>${icon('plus')} Link asset</button></div></div>
+              ${relations.length ? `<div class="rel-list">${outgoing.map(relationRow).join('')}${incoming.map(relationRow).join('')}</div>` : '<p class="muted" style="font-size:12px">No relations yet. Link the app/utility/blob contracts that work together.</p>'}
+              <p class="hint" style="margin-top:8px">Relations are also projected onto the <a href="#/graph">evidence graph</a>.</p>
+            </section>
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('clock')} Provenance</div><div class="panel-title">Identity</div></div></div>
+              <div class="prov-kv kv">
+                <div class="kv-row"><span class="kv-key">Asset ID</span><span class="kv-val mono">${esc(a.id)} ${copyBtn(a.id, 'Copy asset id')}</span></div>
+                <div class="kv-row"><span class="kv-key">Kind</span><span class="kv-val">${assetKindPill(a.kind)}</span></div>
+                <div class="kv-row"><span class="kv-key">Created</span><span class="kv-val">${esc(fmtDateTime(a.created_at, true))}</span></div>
+                <div class="kv-row"><span class="kv-key">Updated</span><span class="kv-val">${esc(fmtDateTime(a.updated_at || a.created_at, true))}</span></div>
+              </div>
+              <div class="cluster" style="margin-top:12px">
+                <a class="btn btn-xs btn-secondary" href="#/findings">${icon('shield')} All findings</a>
+                <a class="btn btn-xs btn-ghost" href="#/graph">${icon('graph')} Graph</a>
+              </div>
+            </section>
+          </div>
+        </div>
+      </article>`;
+
+    // ---- bindings ----
+    view.querySelectorAll('[data-asset-add-version]').forEach((b) => b.addEventListener('click', () => openAddVersionModal(a, () => reload())));
+    view.querySelectorAll('[data-asset-detail-import]').forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); openAssetImportModal({ assetId: a.id, onDone: () => reload() }); }));
+    view.querySelector('[data-asset-detail-capture]')?.addEventListener('click', () => openAssetCaptureModal({ assetId: a.id, onDone: () => reload() }));
+    view.querySelector('[data-asset-link-rel]')?.addEventListener('click', () => openAssetLinkModal(a, allAssets, () => reload()));
+    view.querySelectorAll('[data-asset-link-finding]').forEach((b) => b.addEventListener('click', () => openAssetLinkFindingModal(a, () => reload())));
+    view.querySelector('[data-asset-delete]')?.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        kicker: 'DELETE ASSET',
+        title: `Delete ${assetNameOf(a)}?`,
+        message: 'Force-delete removes the asset, its versions (and stored WASM/state bytes), relations and finding links. Assets with lab/real deployments or retests cannot be deleted (history is kept).',
+        confirmLabel: 'Delete asset',
+        cancelLabel: 'Keep asset',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const res = await api.del(`/api/assets/${enc(a.id)}?force=1`);
+        invalidateAssetIndex();
+        toast({ type: 'success', title: 'Asset deleted', message: res && res.deleted ? `${res.deleted} asset, ${res.versions_deleted || 0} version(s)` : 'Deleted' });
+        navigate('#/assets');
+      } catch (err) {
+        toast({ type: 'error', title: 'Could not delete asset', message: err.message || 'Unknown error', timeout: 8000 });
+      }
+    });
+    view.querySelector('#asset-retests')?.addEventListener('click', async (e) => {
+      const cancel = e.target.closest('[data-retest-cancel]');
+      if (cancel) {
+        const rid = cancel.getAttribute('data-retest-cancel');
+        const ok = await confirmDialog({ kicker: 'CANCEL RETEST', title: 'Cancel this retest?', message: 'The runner stops and records the retest as cancelled; the clean-room agent (if any) is cancelled.', confirmLabel: 'Cancel retest', cancelLabel: 'Keep running', danger: true });
+        if (!ok) return;
+        try { await api.post(`/api/retests/${enc(rid)}/cancel`, {}); toast({ type: 'success', title: 'Retest cancelled', message: shortId(rid, 16) }); reload(); } catch (err) { toast({ type: 'error', title: 'Could not cancel retest', message: err.message || 'Unknown error' }); }
+        return;
+      }
+      const tr = e.target.closest('[data-retest-transcript]');
+      if (tr) openRetestTranscriptModal(tr.getAttribute('data-retest-transcript'));
+    });
+    view.addEventListener('click', async (e) => {
+      const vi = e.target.closest('[data-version-import]');
+      if (vi) { openAssetImportModal({ assetId: a.id, versionId: vi.getAttribute('data-version-import'), onDone: () => reload() }); return; }
+      const rr = e.target.closest('[data-relation-remove]');
+      if (rr) {
+        const rid = rr.getAttribute('data-relation-remove');
+        if (!rid) return;
+        try { await api.del(`/api/assets/${enc(a.id)}/links/${enc(rid)}`); toast({ type: 'success', title: 'Relation removed' }); reload(); } catch (err) { toast({ type: 'error', title: 'Could not remove relation', message: err.message || 'Unknown error' }); }
+        return;
+      }
+      const fu = e.target.closest('[data-finding-unlink]');
+      if (fu) {
+        const fid = fu.getAttribute('data-finding-unlink');
+        const ok = await confirmDialog({ kicker: 'UNLINK FINDING', title: 'Unlink this finding from the asset?', message: 'The finding and its evidence are kept; only the asset link is removed.', confirmLabel: 'Unlink', cancelLabel: 'Keep link', danger: true });
+        if (!ok) return;
+        try { await api.del(`/api/assets/${enc(a.id)}/findings/${enc(fid)}`); invalidateAssetIndex(); toast({ type: 'success', title: 'Finding unlinked' }); reload(); } catch (err) { toast({ type: 'error', title: 'Could not unlink finding', message: err.message || 'Unknown error' }); }
+      }
+    });
+  }
+
+  async function reloadSilent() {
+    const seq = ++loadSeq;
+    try {
+      const res = await fetchDetail();
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      detail = res.detail; retests = res.retests; allAssets = res.assets;
+      setAssetIndex(allAssets);
+      renderAssetPage();
+    } catch { /* keep current view */ }
+  }
+  async function reload() {
+    try {
+      const res = await fetchDetail();
+      detail = res.detail; retests = res.retests; allAssets = res.assets;
+      setAssetIndex(allAssets);
+      renderAssetPage();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      view.innerHTML = `${backLink('#/assets', 'All assets')}<div class="panel">${errorState(err, { title: 'Could not load this asset', hint: 'It may have been removed, or the API server is still starting.' })}</div>`;
+      bindRetry(view, () => renderRoute());
+    }
+  }
+
+  state.pageEventHandler = (ev) => {
+    if (!ev) return;
+    if (ev.kind === 'asset' && ev.data && ev.data.id === assetId) reloadSoon();
+    else if (ev.kind === 'retest' || ev.kind === 'finding') reloadSoon();
+  };
+  const reloadSoon = debounce(() => { if (isCurrent(token)) reloadSilent(); }, 650);
+  const poll = setInterval(() => { if (retests.some(isRetestActive)) reloadSilent(); }, 3500);
+  onLeave(() => { clearInterval(poll); reloadSoon.cancel(); });
+
+  await reload();
+}
+
 function pageHead({ kicker = '', title = '', sub = '', actions = '', kickerClass = '' }) {
   return `<header class="page-head reveal">
     <div class="page-head-main">
@@ -1352,6 +2666,7 @@ function miniGraphSVG(nodes, edges, opts = {}) {
 const ROUTE_NAV = {
   dashboard: 'dashboard', testnet: 'testnet', contracts: 'contracts', vectors: 'vectors',
   runs: 'runs', run: 'runs', findings: 'findings', finding: 'findings',
+  assets: 'assets', asset: 'assets',
   evidence: 'evidence', evidenceView: 'evidence', graph: 'graph',
   skills: 'skills', skill: 'skills', reports: 'reports', report: 'reports', settings: 'settings',
 };
@@ -1377,6 +2692,7 @@ function parseRoute() {
   else if (head === 'contracts') name = 'contracts';
   else if (head === 'vectors') name = 'vectors';
   else if (head === 'findings') { name = second ? 'finding' : 'findings'; id = second; }
+  else if (head === 'assets') { name = second ? 'asset' : 'assets'; id = second; }
   else if (head === 'evidence') { name = second ? 'evidenceView' : 'evidence'; id = second; }
   else if (head === 'graph') name = 'graph';
   else if (head === 'skills') { name = second ? 'skill' : 'skills'; id = second; }
@@ -1422,6 +2738,8 @@ function crumbsFor(route) {
     case 'vectors': return [{ label: 'Attack lab' }];
     case 'findings': return [{ label: 'Findings' }];
     case 'finding': return [{ label: 'Findings', href: '#/findings' }, { label: id || 'finding' }];
+    case 'assets': return [{ label: 'Assets' }];
+    case 'asset': return [{ label: 'Assets', href: '#/assets' }, { label: id || 'asset' }];
     case 'evidence': case 'evidenceView': return [{ label: 'Evidence' }];
     case 'graph': return [{ label: 'Graph explorer' }];
     case 'skills': return [{ label: 'Skills library' }];
@@ -1441,6 +2759,8 @@ function titleFor(route) {
     case 'vectors': return 'Attack lab';
     case 'findings': return 'Findings';
     case 'finding': return 'Finding';
+    case 'assets': return 'Assets';
+    case 'asset': return 'Asset';
     case 'evidence': case 'evidenceView': return 'Evidence';
     case 'graph': return 'Graph explorer';
     case 'skills': return 'Skills library';
@@ -1508,6 +2828,8 @@ async function renderRoute() {
       case 'vectors': await pageVectors(view, token); break;
       case 'findings': await pageFindings(view, token); break;
       case 'finding': await pageFindingDetail(view, token, route.id); break;
+      case 'assets': await pageAssets(view, token); break;
+      case 'asset': await pageAssetDetail(view, token, route.id); break;
       case 'evidence': await pageEvidence(view, token, null); break;
       case 'evidenceView': await pageEvidence(view, token, route.id); break;
       case 'graph': await pageGraph(view, token); break;
@@ -1544,6 +2866,7 @@ const QUICK_LINKS = [
   { label: 'Agent runs', sub: 'Event-sourced planner / worker runs', href: '#/runs', icon: 'activity' },
   { label: 'Test network', sub: 'Spawn local nodes, import contracts, read logs', href: '#/testnet', icon: 'network' },
   { label: 'Findings', sub: 'Evidence-backed vulnerabilities', href: '#/findings', icon: 'shield' },
+  { label: 'Assets', sub: 'Contract assets — app / utility / blob, versions, deployments, findings & retests', href: '#/assets', icon: 'layers' },
   { label: 'Evidence', sub: 'Content-addressed request / response / state blobs', href: '#/evidence', icon: 'archive' },
   { label: 'Graph explorer', sub: 'Asset + exploration graph', href: '#/graph', icon: 'graph' },
   { label: 'Skills library', sub: 'Playbooks and tradecraft', href: '#/skills', icon: 'book' },
@@ -1602,7 +2925,7 @@ function renderSearchGroups(groups) {
     html += '</div>';
   }
   if (!html) html = `<div class="search-empty">No matches for “${esc(search.q)}”. Try a finding code (FDA-C-001), a vector id, a run goal or a keyword.</div>`;
-  html += `<div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span style="margin-left:auto">${esc(search.mode === 'links' ? 'quick jump' : 'findings · vectors · runs')}</span></div>`;
+  html += `<div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span style="margin-left:auto">${esc(search.mode === 'links' ? 'quick jump' : 'findings · vectors · runs · assets')}</span></div>`;
   pop.innerHTML = html;
   pop.hidden = false;
   search.index = search.items.length ? 0 : -1;
@@ -1637,12 +2960,14 @@ function showSearchLinks() {
 async function ensureSearchData(force = false) {
   const now = Date.now();
   if (!force && state.searchCache.at && now - state.searchCache.at < 20000) return state.searchCache;
-  const [findings, vectors, runs] = await Promise.all([
+  const [findings, vectors, runs, assetsRes] = await Promise.all([
     api.get('/api/findings').catch(() => []),
     api.get('/api/vectors').catch(() => []),
     api.get('/api/runs?limit=100').catch(() => []),
+    api.get('/api/assets').catch(() => ({ assets: [] })),
   ]);
-  state.searchCache = { at: Date.now(), findings: safeArray(findings), vectors: safeArray(vectors), runs: safeArray(runs) };
+  const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+  state.searchCache = { at: Date.now(), findings: safeArray(findings), vectors: safeArray(vectors), runs: safeArray(runs), assets };
   return state.searchCache;
 }
 
@@ -1671,8 +2996,22 @@ function buildSearchGroups(q, data) {
     r,
     s: score([r.id, r.goal, r.status, ...(r.vector_ids || [])]) + (r.goal && String(r.goal).toLowerCase().startsWith(needle) ? 10 : 0),
   })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || String(b.r.created_at || '').localeCompare(String(a.r.created_at || ''))).slice(0, 5);
+  const assets = safeArray(data.assets).map((a) => ({
+    a,
+    s: score([a.id, a.name, a.kind, a.description, ...(a.tags || [])]) + (a.name && String(a.name).toLowerCase().includes(needle) ? 12 : 0),
+  })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 5);
 
   return [
+    {
+      title: 'Contract assets',
+      items: assets.map(({ a }) => ({
+        icon: 'layers',
+        href: `#/assets/${enc(a.id)}`,
+        titleHtml: highlight(a.name || a.id, q),
+        subHtml: `${esc((ASSET_KIND_META[a.kind] || {}).label || a.kind || 'asset')} · ${esc(truncate(a.description || a.id, 72))}`,
+        tag: a.kind || 'asset',
+      })),
+    },
     {
       title: 'Findings',
       items: findings.map(({ f }) => ({
@@ -1718,7 +3057,7 @@ const onSearchInput = debounce(async () => {
   const fresh = state.searchCache.at && Date.now() - state.searchCache.at < 20000;
   if (!fresh) {
     const pop = $('#search-results');
-    if (pop) { pop.hidden = false; pop.innerHTML = `<div class="search-loading">${spinner()}<span>Searching findings, vectors and runs…</span></div>`; }
+    if (pop) { pop.hidden = false; pop.innerHTML = `<div class="search-loading">${spinner()}<span>Searching findings, vectors, runs and assets…</span></div>`; }
   }
   let data;
   try { data = await ensureSearchData(); } catch { data = { findings: [], vectors: [], runs: [] }; }
@@ -3813,9 +5152,12 @@ function openCreateRunModal(opts = {}) {
     api.get('/api/vectors').catch(() => []),
     api.get('/api/health').catch(() => null),
     api.get('/api/settings').catch(() => null),
-  ]).then(([tns, insts, vecs, health, settingsRes]) => {
+    api.get('/api/assets').catch(() => ({ assets: [] })),
+  ]).then(([tns, insts, vecs, health, settingsRes, assetsRes]) => {
     const testnets = safeArray(tns);
     const instances = safeArray(insts);
+    const scopeAssets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
+    const preScope = new Set(safeArray(opts.assetIds));
     const vectors = safeArray(vecs).slice().sort((a, b) => Number(!!b.implemented) - Number(!!a.implemented) || String(a.code || '').localeCompare(String(b.code || '')));
     const aset = (settingsRes && settingsRes.settings) || {};
     const budgetDefault = (v, fallback) => {
@@ -3870,6 +5212,11 @@ function openCreateRunModal(opts = {}) {
           <label class="field-label" for="run-goal">Goal <span class="req">*</span></label>
           <textarea class="textarea" id="run-goal" rows="2" placeholder="e.g. Prove the Calliope board equal-bump ordering flaw and capture evidence across replicas" required>${esc(defaultGoal)}</textarea>
           <p class="hint">Deterministic planning matches the goal text and selected vectors to catalog entries; LLM planning can propose custom intents. Selected vectors are always planned.</p>
+        </div>
+        <div class="field" style="margin-top:13px">
+          <label class="field-label">Contract asset scope <span class="field-optional">optional</span></label>
+          ${scopeAssets.length ? `<div class="asset-scope-list" id="run-asset-scope">${scopeAssets.map((a) => `<label class="asset-scope-opt" title="${esc(a.name || a.id)}"><input type="checkbox" name="run-asset" value="${esc(a.id)}"${preScope.has(a.id) ? ' checked' : ''}><span class="as-pill">${assetKindPill(a.kind)}</span><span class="as-name">${esc(a.name || a.id)}</span></label>`).join('')}</div>` : '<p class="hint">No contract assets registered yet — run unscoped, or register assets from the Assets page.</p>'}
+          <p class="hint">Optional. Scopes the run to these contract assets (<span class="mono">run_context.assets</span>, planner context, finding/retest links). Leave empty for the whole catalog.</p>
         </div>
         <div class="form-grid" style="margin-top:13px">
           <div class="field"><label class="field-label" for="run-testnet">Target testnet</label><select class="select" id="run-testnet">
@@ -4001,6 +5348,8 @@ function openCreateRunModal(opts = {}) {
             if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Vector runs need 1–16 worker agents.'); return; }
             body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
           }
+          const assetIds = Array.from(m.el.querySelectorAll('input[name="run-asset"]:checked')).map((i) => i.value).filter(Boolean);
+          if (assetIds.length) body.asset_ids = assetIds;
           if (tnSel.value) body.target_testnet_id = tnSel.value;
           if (instSel.value) body.target_instance_id = instSel.value;
           const submitBtn = m.el.querySelector('#run-submit');
@@ -4129,19 +5478,162 @@ function agentEventKindMeta(kind) {
   const m = MAP[k] || ['k-tool', k.toUpperCase().slice(0, 8)];
   return { tone: m[0], label: m[1] };
 }
+// ---- conversation / tool-call presentation helpers -------------------------
+
+const TOOL_ICON_NAMES = {
+  sandbox_exec: 'terminal', workspace_read: 'file', workspace_write: 'file', workspace_list: 'folder', workspace_delete: 'file',
+  vector_run: 'crosshair', vectors_list: 'crosshair', evidence_read: 'archive', evidence_list: 'archive',
+  record_fact: 'spark', facts_list: 'spark', propose_finding: 'shield', findings_list: 'shield', finding_get: 'shield',
+  skills_read: 'book', skills_list: 'book', run_context: 'info', intent_add: 'list', intent_list: 'list', intent_complete: 'check',
+  goal_add: 'flag', goal_list: 'flag', goal_prove: 'flag', goal_abandon: 'flag', goal_update: 'flag',
+  testnet_info: 'network', testnet_list: 'network', testnet_create: 'network', testnet_stop: 'network', testnet_resize: 'network',
+  testnet_smoke: 'network', testnet_logs: 'network', testnet_get: 'network', testnet_import: 'upload',
+  fetch_crate_source: 'database', crate_source_list: 'database',
+  retest_start: 'refresh', retest_list: 'refresh', retest_get: 'refresh', retest_cancel: 'refresh', retest_context: 'refresh', retest_record_result: 'refresh',
+  spawn_agent: 'cpu', agent_list: 'cpu', agent_status: 'cpu', inbox_send: 'inbox', inbox_list: 'inbox',
+  report_submit: 'file', report_get: 'file', asset_list: 'layers', asset_get: 'layers', asset_register: 'layers', asset_update: 'layers',
+  asset_version_add: 'layers', asset_link: 'link', asset_unlink: 'link', asset_capture_real: 'globe', asset_import: 'upload', asset_link_finding: 'shield',
+  send_message: 'send', steer: 'send', approval_request: 'shield', ask_operator: 'shield',
+};
+function toolShortName(name) {
+  const s = String(name ?? 'tool').trim() || 'tool';
+  return s.replace(/^(tools|control|mcp)\./, '').replace(/^mcp__/, '');
+}
+function toolIconName(name) {
+  const n = toolShortName(name).toLowerCase();
+  if (TOOL_ICON_NAMES[n]) return TOOL_ICON_NAMES[n];
+  if (n.includes('sandbox') || n.includes('exec') || n.includes('bash') || n.includes('shell') || n.includes('command')) return 'terminal';
+  if (n.includes('workspace') || n.includes('file')) return 'file';
+  if (n.includes('vector') || n.includes('attack')) return 'crosshair';
+  if (n.includes('finding')) return 'shield';
+  if (n.includes('fact')) return 'spark';
+  if (n.includes('skill')) return 'book';
+  if (n.includes('testnet')) return 'network';
+  if (n.includes('crate')) return 'database';
+  if (n.includes('evidence')) return 'archive';
+  if (n.includes('agent')) return 'cpu';
+  if (n.includes('goal')) return 'flag';
+  if (n.includes('intent')) return 'list';
+  if (n.includes('retest')) return 'refresh';
+  if (n.includes('asset')) return 'layers';
+  if (n.includes('report')) return 'file';
+  return 'zap';
+}
+function contentToText(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => {
+      if (typeof p === 'string') return p;
+      if (p && typeof p === 'object') return typeof p.text === 'string' ? p.text : (typeof p.content === 'string' ? p.content : '');
+      return '';
+    }).filter(Boolean).join('\n');
+  }
+  if (typeof content === 'object') return safeJson(content);
+  return String(content);
+}
+function reasoningFromMessage(m) {
+  if (!m || typeof m !== 'object') return '';
+  for (const k of ['reasoning_content', 'reasoning', 'thinking', 'reasoning_text']) {
+    const v = m[k];
+    if (typeof v === 'string' && v.trim()) return v;
+    if (v && typeof v === 'object') { const t = contentToText(v); if (t.trim()) return t; }
+  }
+  return '';
+}
+// Heuristic: only hand text to renderMarkdown when it clearly carries Markdown
+// structure; plain logs stay in <pre> so whitespace and alignment survive.
+function looksLikeMarkdown(text) {
+  const s = String(text ?? '');
+  if (!s.trim()) return false;
+  if (s.includes('```')) return true;
+  if (/(^|\n)\s{0,3}(#{1,6}\s|>\s)/.test(s)) return true;
+  if (/(^|\n)\s{0,3}[-*+]\s+\S/.test(s)) return true;
+  if (/(^|\n)\s{0,3}\d+[.)]\s+\S/.test(s)) return true;
+  if (/(^|\n)\s*\|?[^\n|]+\|[^\n]*\n\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*(\n|$)/.test(s)) return true;
+  if (/\*\*[^*\n]+\*\*/.test(s)) return true;
+  if (/\[[^\]\n]+\]\(https?:\/\//.test(s)) return true;
+  return false;
+}
+function strHash(value) {
+  const str = String(value ?? '');
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return `${(h >>> 0).toString(36)}:${str.length}`;
+}
+// Parse a tool call's `arguments` (JSON string from the hub transcript, or an
+// already-decoded object from `ToolCall.args`). `_display` / `_reason` are
+// pulled out as presentation metadata; `rest` is the real tool input.
+function parseCallArgs(rawArgs) {
+  let obj = null;
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) obj = rawArgs;
+  else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    try {
+      const v = JSON.parse(rawArgs);
+      if (v && typeof v === 'object' && !Array.isArray(v)) obj = v;
+    } catch { /* not JSON: treat as raw text */ }
+  }
+  const raw = typeof rawArgs === 'string' ? rawArgs : (rawArgs != null ? safeJson(rawArgs) : '');
+  if (obj) {
+    const display = typeof obj._display === 'string' ? obj._display.trim() : '';
+    const reason = typeof obj._reason === 'string' ? obj._reason.trim() : '';
+    const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+    const rest = { ...obj };
+    delete rest._display;
+    delete rest._reason;
+    return { object: obj, rest, display, reason, description, raw, parseError: false };
+  }
+  const pick = (key) => {
+    const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+    if (!m) return '';
+    try { return JSON.parse(`"${m[1]}"`).trim(); } catch { return m[1].trim(); }
+  };
+  return { object: null, rest: null, display: pick('_display'), reason: pick('_reason'), description: pick('description'), raw, parseError: !!raw.trim() };
+}
+// Best-effort error hint for a tool result payload.
+function toolResultErrorText(content) {
+  const raw = contentToText(content);
+  const t = raw.trim();
+  if (!t) return '';
+  if (/^error\b/i.test(t)) return t.length > 400 ? truncate(t, 400) : t;
+  try {
+    const v = JSON.parse(t);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      if (typeof v.error === 'string' && v.error.trim()) return v.error.trim();
+      if (v.is_error === true) return typeof v.message === 'string' && v.message ? v.message : 'Tool reported an error';
+      if (v.ok === false) return typeof v.message === 'string' && v.message ? v.message : (typeof v.error === 'string' && v.error ? v.error : 'Tool reported failure');
+    }
+  } catch { /* plain text */ }
+  return '';
+}
+function isNoisySandboxValue(key, val) {
+  if (val === undefined || val === null || val === '' || val === 'none') return true;
+  if (key === 'network' && String(val).toLowerCase() === 'none') return true;
+  if (key === 'egress' && val && typeof val === 'object' && !safeArray(val.events).length && !Number(val.allowed) && !Number(val.denied)) return true;
+  if (Array.isArray(val)) return val.length === 0;
+  if (typeof val === 'object') return Object.keys(val).length === 0;
+  return false;
+}
+
 function transcriptItemHTML(ev) {
   const km = agentEventKindMeta(ev.kind);
   const name = ev.agent_id || 'system';
   const data = ev.data;
   const hasData = data != null && !(typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length === 0);
+  const msg = ev.message || '';
+  const mdKinds = ['note', 'completed', 'plan', 'llm_done'];
+  const useMd = !!msg && mdKinds.includes(ev.kind) && msg.length <= 12000 && looksLikeMarkdown(msg);
+  const msgHtml = useMd
+    ? `<div class="ev-msg ev-md md">${renderMarkdown(msg)}</div>`
+    : `<span class="ev-msg">${esc(msg)}</span>`;
   return `<div class="ev" data-ev-id="${esc(ev.id ?? '')}">
     <span class="ev-time" title="${esc(fmtDateTime(ev.created_at, true))}">${esc(fmtClock(ev.created_at))}</span>
     <span class="ev-kind ${km.tone}" title="${esc(ev.kind || 'event')}">${esc(km.label)}</span>
-    <span class="ev-body">
+    <div class="ev-body">
       <span class="ev-top"><span class="ev-agent" data-agent-id="${esc(name)}">${esc(name)}</span></span>
-      <span class="ev-msg">${esc(ev.message || '')}</span>
+      ${msgHtml}
       ${hasData ? `<details class="ev-data"><summary>${icon('chevron-right')} data</summary><pre class="ev-pre">${esc(truncate(safeJson(data), 4000))}</pre></details>` : ''}
-    </span>
+    </div>
   </div>`;
 }
 
@@ -4164,15 +5656,20 @@ async function pageRunDetail(view, token, runId) {
     autoScroll: true, loading: false, refreshQueued: false, loadingPoll: false,
     terminal: false, syncTick: 0,
     tab: null, workspace: null, wsFile: null, wsContent: null, wsLoading: false,
+    // transcript: 'conversation' (hub messages) | 'events' (raw event log)
+    transcriptMode: null, transcriptModeTouched: false, transcripts: {}, convOpen: new Set(), convMore: new Set(),
+    convCalls: new Map(), convRenderSig: '',
   };
   let refreshTimer = null;
   let syncTimer = null;
+  let convTimer = null;
   let cleanupFns = [];
 
   function allAgentRows() {
     const legacy = safeArray(local.detail && local.detail.agents);
     const subnet = safeArray(local.detail && local.detail.subnet_agents).map((a) => ({
       id: a.agent_id, name: a.role || a.type || a.agent_id, role: a.role || 'agent',
+      shortLabel: shortId(a.agent_id, 8),
       status: a.status || 'idle', event_count: safeArray(local.detail && local.detail.events).filter((e) => e.agent_id === a.agent_id).length,
       parent_agent_id: a.parent_agent_id,
     }));
@@ -4181,6 +5678,262 @@ async function pageRunDetail(view, token, runId) {
   }
   function findAgent(id) { return allAgentRows().find((a) => a.id === id) || null; }
   function agentName(id) { const a = findAgent(id); return a ? (a.name || a.id) : (id || 'system'); }
+
+  // ---- structured conversation helpers (hub transcript per subnet agent) ----
+  function conversationCapable() {
+    return safeArray(local.detail && local.detail.subnet_agents).filter((a) => a && a.agent_id).length > 0;
+  }
+  function conversationAgents() {
+    return safeArray(local.detail && local.detail.subnet_agents).filter((a) => a && a.agent_id).map((a) => ({
+      id: a.agent_id, role: a.role || 'agent', type: a.type || '', name: a.role || a.type || a.agent_id,
+      shortLabel: shortId(a.agent_id, 8), status: a.status || 'idle', parent_agent_id: a.parent_agent_id || null,
+    }));
+  }
+  function conversationAgentId() {
+    const agents = conversationAgents();
+    if (!agents.length) return null;
+    if (local.activeAgent && local.activeAgent !== 'all' && agents.some((a) => a.id === local.activeAgent)) return local.activeAgent;
+    const planner = agents.find((a) => /planner/i.test(String(a.role || ''))) || null;
+    return (planner || agents[0]).id;
+  }
+  function conversationAgent() {
+    const id = conversationAgentId();
+    return conversationAgents().find((a) => a.id === id) || null;
+  }
+  function toolCallRecordMap() {
+    const map = new Map();
+    for (const rec of safeArray(local.detail && local.detail.tool_calls)) {
+      if (rec && rec.call_id) map.set(rec.call_id, rec);
+    }
+    return map;
+  }
+  function toolCallRecordIdMap() {
+    const map = new Map();
+    for (const rec of safeArray(local.detail && local.detail.tool_calls)) {
+      if (rec && rec.id) map.set(rec.id, rec);
+    }
+    return map;
+  }
+  // The hub transcript carries provider tool-call ids (`call_00_…`), while the
+  // workbench records its own call ids (`call_<hex>`) on `ToolCall`. Tool
+  // results that embed their own `call_id`/`tool_call_id` (e.g. sandbox_exec)
+  // let us still attach status, exit code, duration and evidence ids.
+  function toolResultRef(content) {
+    const raw = contentToText(content).trim();
+    if (!raw.startsWith('{')) return null;
+    let callId = '';
+    let toolCallId = '';
+    try {
+      const v = JSON.parse(raw);
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        callId = typeof v.call_id === 'string' ? v.call_id : '';
+        toolCallId = typeof v.tool_call_id === 'string' ? v.tool_call_id : '';
+      }
+    } catch { /* truncated JSON: best-effort regex below */ }
+    if (!callId) { const m = raw.match(/"call_id"\s*:\s*"([^"]+)"/); if (m) callId = m[1]; }
+    if (!toolCallId) { const m = raw.match(/"tool_call_id"\s*:\s*"([^"]+)"/); if (m) toolCallId = m[1]; }
+    return callId || toolCallId ? { callId, toolCallId } : null;
+  }
+  function resolveCallRecord(callId, resultMsg, recByCall, recById) {
+    if (callId && recByCall.has(callId)) return recByCall.get(callId);
+    if (resultMsg) {
+      const ref = toolResultRef(resultMsg.content);
+      if (ref) {
+        if (ref.callId && recByCall.has(ref.callId)) return recByCall.get(ref.callId);
+        if (ref.toolCallId && recById && recById.has(ref.toolCallId)) return recById.get(ref.toolCallId);
+      }
+    }
+    return null;
+  }
+  function transcriptSig(entry, agentId) {
+    const term = local.terminal ? 't' : 'a';
+    if (!entry) return `${agentId}|none|${term}`;
+    if (!entry.data) return `${agentId}|${entry.loading ? 'loading' : 'empty'}|${entry.error || ''}|${term}`;
+    const d = entry.data;
+    return [agentId, strHash(safeJson(safeArray(d.messages))), strHash(contentToText(d.partial)), d.phase || '', entry.error || '', term].join('|');
+  }
+  function conversationCallStatus(rec, resultMsg) {
+    const st = rec && rec.status ? String(rec.status) : '';
+    if (st === 'ok') {
+      if (rec && rec.exit_code != null && Number(rec.exit_code) !== 0) return { status: 'error', tone: 'red', label: 'error' };
+      return { status: 'ok', tone: 'green', label: 'ok' };
+    }
+    if (st === 'error') return { status: 'error', tone: 'red', label: 'error' };
+    if (st === 'denied') return { status: 'denied', tone: 'amber', label: 'denied' };
+    if (st === 'running') return { status: 'running', tone: 'cyan', label: 'running', pulse: true };
+    if (st === 'cancelled') return { status: 'cancelled', tone: 'gray', label: 'cancelled' };
+    if (st) return { status: st, tone: 'gray', label: st };
+    if (resultMsg) {
+      if (toolResultErrorText(resultMsg.content)) return { status: 'error', tone: 'red', label: 'error' };
+      return { status: 'ok', tone: 'green', label: 'ok' };
+    }
+    if (local.terminal) return { status: 'missing', tone: 'gray', label: 'no result' };
+    return { status: 'running', tone: 'cyan', label: 'running', pulse: true };
+  }
+
+  // Bounded tool output: JSON pretty-printed, Markdown rendered when it looks
+  // like Markdown, plain text in a scrollable <pre>. Larger payloads are cut
+  // to 4 KB with a "show more" button that re-renders the card body in place.
+  function convOutputHTML(content, key, showAll) {
+    const raw = contentToText(content);
+    if (!raw.trim()) return `<div class="conv-note dim">Empty result.</div>`;
+    const LIMIT = 4000;
+    const MAX_ALL = 120000;
+    const clipped = !showAll && raw.length > LIMIT;
+    const overCap = showAll && raw.length > MAX_ALL;
+    const shown = clipped ? raw.slice(0, LIMIT) : (overCap ? raw.slice(0, MAX_ALL) : raw);
+    let parsed = null;
+    let parseOk = false;
+    if (!clipped && !overCap) {
+      try { parsed = JSON.parse(raw); parseOk = true; } catch { parseOk = false; }
+    }
+    let body;
+    const jsonish = /^[{[]/.test(raw.trim());
+    if (parseOk && parsed !== null && typeof parsed === 'object') {
+      body = `<pre class="conv-pre conv-pre--json">${esc(safeJson(parsed))}</pre>`;
+    } else if (parseOk && typeof parsed === 'string' && looksLikeMarkdown(parsed)) {
+      body = `<div class="md conv-out-md conv-assistant-md">${renderMarkdown(parsed)}</div>`;
+    } else if (!parseOk && !clipped && !overCap && !jsonish && looksLikeMarkdown(raw)) {
+      body = `<div class="md conv-out-md conv-assistant-md">${renderMarkdown(raw)}</div>`;
+    } else {
+      body = `<pre class="conv-pre">${esc(shown)}</pre>`;
+    }
+    let tail = '';
+    if (clipped) {
+      tail = `<div class="conv-out-more"><button class="btn btn-xs btn-ghost conv-more" type="button" data-conv-more="${esc(key)}">${icon('chevron-down')} Show ${fmtNum(raw.length - LIMIT)} more chars</button><span class="dim">${fmtNum(raw.length)} chars total</span></div>`;
+    } else if (overCap) {
+      tail = `<div class="conv-out-more"><span class="dim">Showing first ${fmtNum(MAX_ALL)} of ${fmtNum(raw.length)} chars.</span></div>`;
+    }
+    return body + tail;
+  }
+
+  function conversationUserHTML(m, idx) {
+    const content = contentToText(m.content);
+    if (!content.trim()) return '';
+    const key = `user:${conversationAgentId() || ''}:${idx}`;
+    const open = local.convOpen.has(key);
+    const long = content.length > 480 || content.split('\n').length > 12;
+    const md = renderMarkdown(content);
+    if (long) {
+      const preview = truncate(content.replace(/\s+/g, ' ').trim(), 130);
+      return `<details class="conv-user conv-user--long" data-conv-key="${esc(key)}"${open ? ' open' : ''}>
+        <summary><span class="conv-role conv-role--user">USER</span><span class="conv-user-tag">prompt</span><span class="conv-user-preview">${esc(preview)}</span><span class="spacer"></span><span class="conv-call-meta">${fmtNum(content.length)} chars</span><span class="conv-chev">${icon('chevron-right')}</span></summary>
+        <div class="conv-user-body md conv-user-md">${md}</div>
+      </details>`;
+    }
+    return `<div class="conv-user conv-user--short"><div class="conv-user-head"><span class="conv-role conv-role--user">USER</span><span class="conv-user-tag">message</span><span class="spacer"></span><span class="conv-call-meta">${fmtNum(content.length)} chars</span></div><div class="conv-user-body md conv-user-md">${md}</div></div>`;
+  }
+
+  function conversationReasoningHTML(reasoning, idx) {
+    if (!reasoning || !reasoning.trim()) return '';
+    const key = `reason:${conversationAgentId() || ''}:${idx}`;
+    const open = local.convOpen.has(key);
+    return `<details class="conv-reason" data-conv-key="${esc(key)}"${open ? ' open' : ''}><summary>${icon('spark')}<span>Reasoning</span><span class="conv-call-meta">${fmtNum(reasoning.length)} chars</span><span class="spacer"></span><span class="conv-chev">${icon('chevron-right')}</span></summary><div class="conv-reason-body md conv-reason-md">${renderMarkdown(reasoning)}</div></details>`;
+  }
+
+  function conversationAssistantHTML(content, reasoning, idx, streaming = false) {
+    const head = [`<span class="conv-role">ASSISTANT</span>`];
+    if (streaming) head.push(`<span class="conv-stream"><span class="conv-stream-dot"></span>streaming</span>`);
+    return `<div class="conv-msg conv-msg--assistant${streaming ? ' conv-msg--streaming' : ''}">
+      <div class="conv-msg-head">${head.join('')}</div>
+      ${conversationReasoningHTML(reasoning, idx)}
+      ${content.trim() ? `<div class="md conv-assistant-md">${renderMarkdown(content)}</div>` : ''}
+    </div>`;
+  }
+
+  function conversationCallHTML(tc, recByCall, recById, resultById) {
+    const fn = tc.function || {};
+    const name = fn.name || 'tool';
+    const shortName = toolShortName(name);
+    const parsed = parseCallArgs(fn.arguments);
+    const res = resultById.get(tc.id) || null;
+    const rec = resolveCallRecord(tc.id, res && res.msg, recByCall, recById);
+    const st = conversationCallStatus(rec, res && res.msg);
+    const display = parsed.display || (rec && typeof rec.display === 'string' ? rec.display.trim() : '');
+    const reason = parsed.reason || '';
+    // Old runs have no `_display`; `_reason` is the intended label, and
+    // sandbox-style tools use a one-line `description` argument.
+    const label = display || reason || parsed.description || '';
+    const extraReason = display && reason ? truncate(reason, 80) : '';
+    const key = 'call:' + (tc.id || `idx-${shortName}`);
+    const open = local.convOpen.has(key);
+    local.convCalls.set(key, { kind: 'call', call: tc, rec, result: res ? res.msg : null, name });
+    const metaBits = [];
+    if (rec && rec.created_at) metaBits.push(fmtClock(rec.created_at));
+    if (rec && rec.duration_ms != null) metaBits.push(`${rec.duration_ms}ms`);
+    if (rec && rec.exit_code != null) metaBits.push(`exit ${rec.exit_code}`);
+    const toolChip = `<span class="conv-tool mono" title="${esc(name)}">${esc(shortName)}</span>`;
+    const labelHtml = label
+      ? `${toolChip}<span class="conv-call-label" title="${esc(label)}">${esc(label)}</span>${extraReason ? `<span class="conv-call-reason" title="${esc(reason)}">${esc(extraReason)}</span>` : ''}`
+      : `<span class="conv-call-label conv-call-label--tool mono" title="${esc(name)}">${esc(shortName)}</span>`;
+    return `<details class="conv-call conv-call--${esc(st.status)}" data-conv-key="${esc(key)}" data-call-id="${esc(tc.id || '')}" data-tool="${esc(name)}"${open ? ' open' : ''}>
+      <summary>
+        <span class="conv-call-ic">${icon(toolIconName(name))}</span>
+        ${labelHtml}
+        <span class="spacer"></span>
+        ${metaBits.length ? `<span class="conv-call-meta">${esc(metaBits.join(' · '))}</span>` : ''}
+        ${pill(st.label, st.tone, { dot: true, pulse: !!st.pulse })}
+        <span class="conv-chev">${icon('chevron-right')}</span>
+      </summary>
+      <div class="conv-call-body"${open ? ' data-filled="1"' : ''}>${open ? conversationCallBodyHTML(key) : ''}</div>
+    </details>`;
+  }
+
+  function conversationOrphanToolHTML(m, idx) {
+    const key = `msg:${conversationAgentId() || ''}:${idx}`;
+    const open = local.convOpen.has(key);
+    local.convCalls.set(key, { kind: 'orphan', result: m });
+    const st = conversationCallStatus(null, m);
+    return `<details class="conv-call conv-call--orphan conv-call--${esc(st.status)}" data-conv-key="${esc(key)}"${open ? ' open' : ''}>
+      <summary>
+        <span class="conv-call-ic">${icon('terminal')}</span>
+        <span class="conv-call-label conv-call-label--tool mono">tool result</span>
+        ${m.tool_call_id ? `<span class="conv-tool mono" title="${esc(m.tool_call_id)}">${esc(shortId(m.tool_call_id, 18))}</span>` : ''}
+        <span class="spacer"></span>
+        ${pill(st.label, st.tone, { dot: true, pulse: !!st.pulse })}
+        <span class="conv-chev">${icon('chevron-right')}</span>
+      </summary>
+      <div class="conv-call-body"${open ? ' data-filled="1"' : ''}>${open ? conversationCallBodyHTML(key) : ''}</div>
+    </details>`;
+  }
+
+  function conversationCallBodyHTML(key) {
+    const entry = local.convCalls.get(key);
+    if (!entry) return `<div class="conv-note dim">No details available.</div>`;
+    const showAll = local.convMore.has(key);
+    if (entry.kind === 'orphan') {
+      const errText = toolResultErrorText(entry.result && entry.result.content);
+      return `<div class="conv-section"><div class="conv-section-title">${icon('terminal')} Result${errText ? ' · error' : ''}</div>${errText ? `<div class="conv-callout conv-callout--error">${icon('alert')}<span>${esc(truncate(errText, 600))}</span></div>` : ''}${convOutputHTML(entry.result && entry.result.content, key, showAll)}</div>`;
+    }
+    const { call, rec, result, name } = entry;
+    const parsed = parseCallArgs(call.function && call.function.arguments);
+    const display = parsed.display || (rec && typeof rec.display === 'string' ? rec.display.trim() : '');
+    const reason = parsed.reason || '';
+    let argsTxt = '';
+    if (parsed.object && parsed.rest && Object.keys(parsed.rest).length) argsTxt = safeJson(parsed.rest);
+    else if (!parsed.object && parsed.raw) argsTxt = parsed.raw;
+    const errText = result ? toolResultErrorText(result.content) : '';
+    const recErr = rec && rec.error ? String(rec.error) : '';
+    const evIds = rec ? [rec.stdout_evidence_id, rec.stderr_evidence_id].filter(Boolean) : [];
+    const artIds = rec ? safeArray(rec.artifact_ids) : [];
+    const metaBits = [];
+    if (rec && rec.status) metaBits.push(`status ${rec.status}`);
+    if (rec && rec.exit_code != null) metaBits.push(`exit ${rec.exit_code}`);
+    if (rec && rec.duration_ms != null) metaBits.push(`${rec.duration_ms}ms`);
+    if (rec && rec.network && rec.network !== 'none') metaBits.push(`network ${rec.network}`);
+    if (rec && rec.cwd) metaBits.push(`cwd ${rec.cwd}`);
+    if (rec && rec.timed_out) metaBits.push('timed out');
+    if (rec && rec.truncated) metaBits.push('truncated');
+    if (rec && rec.created_at && rec.finished_at) metaBits.push(`${fmtClock(rec.created_at)} → ${fmtClock(rec.finished_at)}`);
+    return `
+      ${display ? `<div class="conv-callout conv-callout--display"><b>Display</b><span>${esc(display)}</span></div>` : ''}
+      ${reason ? `<div class="conv-callout"><b>Reason</b><span>${esc(reason)}</span></div>` : ''}
+      <div class="conv-section"><div class="conv-section-title">${icon('code')} Arguments${name ? ` <span class="conv-section-hint">${esc(toolShortName(name))}</span>` : ''}</div>${argsTxt ? `<pre class="conv-pre">${esc(truncate(argsTxt, 12000))}</pre>` : `<div class="conv-note dim">No arguments beyond the call label.</div>`}</div>
+      ${recErr ? `<div class="conv-callout conv-callout--error">${icon('alert')}<b>Error</b><span>${esc(truncate(recErr, 900))}</span></div>` : ''}
+      <div class="conv-section"><div class="conv-section-title">${icon('terminal')} Result${errText ? ' · error' : ''}${result ? '' : ' · pending'}</div>${!result ? `<div class="conv-note dim">${local.terminal ? 'No tool result was recorded for this call.' : 'Waiting for the tool result…'}</div>` : convOutputHTML(result.content, key, showAll)}</div>
+      ${(metaBits.length || evIds.length || artIds.length) ? `<div class="conv-meta-row">${metaBits.length ? `<span class="conv-call-meta">${esc(metaBits.join(' · '))}</span>` : ''}${evIds.length ? `<span class="conv-evidence">Evidence: ${evIds.map((e) => `<a href="#/evidence/${enc(e)}" class="mono">${esc(shortId(e, 16))}</a>`).join(', ')}</span>` : ''}${artIds.length ? `<span class="conv-evidence">${artIds.length} artifact${artIds.length === 1 ? '' : 's'}</span>` : ''}</div>` : ''}
+    `;
+  }
 
   async function fetchAll() {
     const [detail, evidence, graph] = await Promise.all([
@@ -4345,16 +6098,50 @@ async function pageRunDetail(view, token, runId) {
     el.innerHTML = `<div class="fact-list">${facts.map((f) => `<div class="fact-item"><div class="fact-text">${esc(f.text || '')}</div><div class="fact-meta">${f.source ? `<span class="fact-src">${esc(f.source)}</span>` : ''}${f.agent_id ? `<span>${esc(agentName(f.agent_id))}</span>` : ''}<span>${esc(timeAgo(f.created_at))}</span></div></div>`).join('')}</div>`;
   }
 
+  function renderTranscriptModes() {
+    const el = q('#run-transcript-mode');
+    if (!el || !local.detail) return;
+    const capable = conversationCapable();
+    if (!capable) local.transcriptMode = 'events';
+    if (local.transcriptMode !== 'conversation' && local.transcriptMode !== 'events') local.transcriptMode = capable ? 'conversation' : 'events';
+    const conv = local.transcriptMode === 'conversation';
+    const agentId = conversationAgentId();
+    const cached = agentId ? local.transcripts[agentId] : null;
+    const msgCount = cached && cached.data ? safeArray(cached.data.messages).length : null;
+    const eventCount = safeArray(local.detail.events).length;
+    el.innerHTML = `
+      <button class="transcript-mode${conv ? ' is-active' : ''}" type="button" role="tab" aria-selected="${conv}" data-transcript-mode="conversation"${capable ? '' : ' disabled title="Conversation is available for autonomous runs with a hub agent transcript"'}>${icon('cpu')}<span>Conversation</span>${conv && msgCount != null ? `<span class="transcript-mode-count">${fmtNum(msgCount)}</span>` : ''}</button>
+      <button class="transcript-mode${!conv ? ' is-active' : ''}" type="button" role="tab" aria-selected="${!conv}" data-transcript-mode="events">${icon('terminal')}<span>Events</span><span class="transcript-mode-count">${fmtNum(eventCount)}</span></button>`;
+    const sub = q('#run-transcript-sub');
+    if (sub) sub.textContent = capable
+      ? 'Conversation from the agent hub — Markdown, collapsed tool calls, live refresh.'
+      : 'Raw agent event log. Conversation is available for autonomous runs with a hub transcript.';
+  }
+
   function renderAgentTabs() {
     const el = q('#run-agent-tabs');
     if (!el || !local.detail) return;
-    const agents = allAgentRows();
+    renderTranscriptModes();
     const events = safeArray(local.detail.events);
-    if (local.activeAgent !== 'all' && !agents.some((a) => a.id === local.activeAgent)) local.activeAgent = 'all';
-    const tabs = [`<button class="agent-tab${local.activeAgent === 'all' ? ' is-active' : ''}" type="button" data-agent-tab="all" role="tab" aria-selected="${local.activeAgent === 'all'}"><span class="agent-role">ALL</span><span class="agent-name">Events</span><span class="agent-count">${events.length}</span></button>`];
+    const conv = local.transcriptMode === 'conversation' && conversationCapable();
+    const agents = conv ? conversationAgents() : allAgentRows();
+    if (!conv && local.activeAgent !== 'all' && !agents.some((a) => a.id === local.activeAgent)) local.activeAgent = 'all';
+    if (conv) {
+      const eff = conversationAgentId();
+      if (eff && (local.activeAgent === 'all' || !agents.some((a) => a.id === local.activeAgent))) local.activeAgent = eff;
+    }
+    const tabs = [];
+    if (!conv) {
+      tabs.push(`<button class="agent-tab${local.activeAgent === 'all' ? ' is-active' : ''}" type="button" data-agent-tab="all" role="tab" aria-selected="${local.activeAgent === 'all'}"><span class="agent-role">ALL</span><span class="agent-name">Events</span><span class="agent-count">${events.length}</span></button>`);
+    }
     for (const a of agents) {
-      const count = a.event_count != null ? Number(a.event_count) : events.filter((e) => e.agent_id === a.id).length;
-      tabs.push(`<button class="agent-tab${local.activeAgent === a.id ? ' is-active' : ''}" type="button" data-agent-tab="${esc(a.id)}" role="tab" aria-selected="${local.activeAgent === a.id}" title="${esc(`${a.role || 'agent'} · ${a.status || ''} · ${count} events`)}"><span class="agent-dot st-${esc(a.status || 'idle')}"></span><span class="agent-role">${esc(a.role || 'agent')}</span><span class="agent-name">${esc(a.name || a.id)}</span><span class="agent-count">${count}</span></button>`);
+      const evCount = a.event_count != null ? Number(a.event_count) : events.filter((e) => e.agent_id === a.id).length;
+      const cached = local.transcripts[a.id];
+      const msgCount = cached && cached.data ? safeArray(cached.data.messages).length : null;
+      const count = conv && msgCount != null ? msgCount : evCount;
+      const isActive = conv ? a.id === conversationAgentId() : local.activeAgent === a.id;
+      const countLabel = conv ? (msgCount != null ? `${msgCount} messages` : `${evCount} events`) : `${evCount} events`;
+      tabs.push(`<button class="agent-tab${isActive ? ' is-active' : ''}" type="button" data-agent-tab="${esc(a.id)}" role="tab" aria-selected="${isActive}" title="${esc(`${a.role || 'agent'} · ${a.status || ''} · ${a.id} · ${countLabel}`)}"><span class="agent-dot st-${esc(a.status || 'idle')}"></span><span class="agent-role">${esc(a.role || 'agent')}</span><span class="agent-name">${esc(a.shortLabel || a.name || a.id)}</span><span class="agent-count">${count}</span></button>`);
     }
     el.innerHTML = tabs.join('');
   }
@@ -4364,9 +6151,101 @@ async function pageRunDetail(view, token, runId) {
     return local.activeAgent === 'all' ? events : events.filter((e) => e.agent_id === local.activeAgent);
   }
 
+  function renderConversation(el) {
+    const agent = conversationAgent();
+    const agentId = agent ? agent.id : null;
+    const entry = agentId ? local.transcripts[agentId] : null;
+    const data = entry && entry.data;
+    const meta = q('#run-transcript-meta');
+    if (!agentId) {
+      local.convRenderSig = 'no-agent';
+      el.innerHTML = `<div class="transcript-empty">${icon('cpu')}<span>No hub agents are recorded for this run, so there is no structured conversation. Switch to Events for the raw log.</span></div>`;
+      if (meta) meta.textContent = 'no agent';
+      return;
+    }
+    const sig = transcriptSig(entry, agentId);
+    if (sig === local.convRenderSig) return;
+    local.convRenderSig = sig;
+    const prevScrollTop = el.scrollTop;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    const agentLabel = agent.role || agent.name || 'agent';
+    if (!data) {
+      if (entry && entry.error) {
+        el.innerHTML = `<div class="transcript-empty conv-error">${icon('alert')}<span class="conv-error-title">Could not load the conversation for ${esc(agentLabel)}</span><span class="dim">${esc(entry.error)}</span><div class="conv-error-actions"><button class="btn btn-xs btn-secondary" type="button" data-conv-retry>${icon('refresh')} Retry</button><button class="btn btn-xs btn-ghost" type="button" data-transcript-mode="events">${icon('terminal')} Show events</button></div></div>`;
+        if (meta) meta.textContent = `${agentLabel} · conversation unavailable`;
+      } else {
+        el.innerHTML = `<div class="transcript-empty">${spinner()}<span>Loading ${esc(agentLabel)} conversation…</span></div>`;
+        if (meta) meta.textContent = `${agentLabel} · loading…`;
+      }
+      return;
+    }
+    const messages = safeArray(data.messages);
+    const recByCall = toolCallRecordMap();
+    const recById = toolCallRecordIdMap();
+    const callIds = new Set();
+    for (const m of messages) {
+      if (m && m.role === 'assistant') for (const tc of safeArray(m.tool_calls)) { if (tc && tc.id && tc.function) callIds.add(tc.id); }
+    }
+    const resultById = new Map();
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (m && m.role === 'tool' && m.tool_call_id && callIds.has(m.tool_call_id)) resultById.set(m.tool_call_id, { msg: m, idx: i });
+    }
+    local.convCalls = new Map();
+    const parts = [];
+    let toolCount = 0;
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || typeof m !== 'object') continue;
+      if (m.role === 'user') {
+        const u = conversationUserHTML(m, i);
+        if (u) parts.push(u);
+        continue;
+      }
+      if (m.role === 'assistant') {
+        const content = contentToText(m.content);
+        const reasoning = reasoningFromMessage(m);
+        const calls = safeArray(m.tool_calls).filter((tc) => tc && tc.function);
+        if (content.trim() || reasoning.trim()) parts.push(conversationAssistantHTML(content, reasoning, i));
+        if (calls.length) {
+          toolCount += calls.length;
+          parts.push(`<div class="conv-tools">${calls.map((tc) => conversationCallHTML(tc, recByCall, recById, resultById)).join('')}</div>`);
+        }
+        continue;
+      }
+      if (m.role === 'tool') {
+        if (m.tool_call_id && callIds.has(m.tool_call_id)) continue; // paired with its call card
+        parts.push(conversationOrphanToolHTML(m, i));
+        continue;
+      }
+      // Unknown/system roles are not shown in the conversation view; the raw
+      // event log (Events) still carries everything the run recorded.
+    }
+    const partial = contentToText(data.partial);
+    if (partial.trim()) parts.push(conversationAssistantHTML(partial, '', -1, true));
+    let html = parts.join('');
+    if (entry.error) html = `<div class="conv-stale">${icon('alert')} Live refresh failed — showing the last loaded transcript. <span class="dim">${esc(entry.error)}</span></div>${html}`;
+    if (!html) html = `<div class="transcript-empty">${icon('cpu')}<span>No messages were recorded for ${esc(agentLabel)}${local.terminal ? '' : ' yet'}.</span></div>`;
+    el.innerHTML = html;
+    if (nearBottom || local.autoScroll) { el.scrollTop = el.scrollHeight; local.autoScroll = true; }
+    else { el.scrollTop = prevScrollTop; }
+    const bits = [`${messages.length} message${messages.length === 1 ? '' : 's'}`];
+    if (toolCount) bits.push(`${toolCount} tool call${toolCount === 1 ? '' : 's'}`);
+    bits.push(agentLabel);
+    if (data.phase) bits.push(`phase ${data.phase}`);
+    if (!local.terminal && partial.trim()) bits.push('streaming');
+    if (meta) meta.textContent = bits.join(' · ');
+    const jump = q('#run-jump-latest');
+    if (jump) jump.hidden = nearBottom || local.autoScroll || el.scrollHeight <= el.clientHeight + 4;
+  }
+
   function renderTranscript() {
     const el = q('#run-transcript');
     if (!el || !local.detail) return;
+    const conv = local.transcriptMode === 'conversation' && conversationCapable();
+    el.classList.toggle('is-conversation', conv);
+    if (conv) { renderConversation(el); return; }
+    local.convRenderSig = '';
     const events = transcriptEvents();
     if (!events.length) {
       el.innerHTML = `<div class="transcript-empty">${icon('terminal')}<span>${local.terminal ? 'No events were recorded for this view.' : 'Waiting for agent events — the planner emits its first event shortly.'}</span></div>`;
@@ -4380,6 +6259,33 @@ async function pageRunDetail(view, token, runId) {
     local.autoScroll = true;
     const jump = q('#run-jump-latest');
     if (jump) jump.hidden = true;
+  }
+
+  async function refreshConversation(force = false, minInterval = 600) {
+    if (local.transcriptMode !== 'conversation' || !conversationCapable()) return;
+    const agentId = conversationAgentId();
+    if (!agentId) return;
+    const prev = local.transcripts[agentId];
+    if (prev && prev.loading) return;
+    if (!force && prev && (prev.data || prev.error)) return;
+    if (force && prev && Date.now() - (prev.fetchedAt || 0) < minInterval) return;
+    local.transcripts[agentId] = { ...(prev || {}), loading: true, error: null, fetchedAt: Date.now() };
+    if (!prev || !prev.data) renderRunAgents();
+    try {
+      const data = await api.get(`/api/runs/${enc(runId)}/agents/${enc(agentId)}/transcript`);
+      if (!isCurrent(token)) return;
+      local.transcripts[agentId] = { data: data && typeof data === 'object' ? data : { messages: [] }, error: null, loading: false, fetchedAt: Date.now() };
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      local.transcripts[agentId] = { ...(prev || {}), loading: false, error: (err && err.message) || 'Could not load conversation', fetchedAt: Date.now() };
+    }
+    if (!isCurrent(token)) return;
+    if (local.transcriptMode === 'conversation') renderRunAgents();
+  }
+
+  function scheduleConversationRefresh(delay = 350) {
+    if (convTimer) return;
+    convTimer = setTimeout(() => { convTimer = null; refreshConversation(true).catch(() => {}); }, delay);
   }
 
   function renderRunAgents() {
@@ -4517,7 +6423,8 @@ async function pageRunDetail(view, token, runId) {
       renderRunTools();
       await loadWorkspace(false);
     } else if (tab === 'transcript') {
-      renderTranscript();
+      renderRunAgents();
+      if (local.transcriptMode === 'conversation') refreshConversation(!local.terminal).catch(() => {});
     }
   }
 
@@ -4533,18 +6440,50 @@ async function pageRunDetail(view, token, runId) {
     }
     const tone = (st) => st === 'ok' ? 'green' : st === 'denied' ? 'amber' : st === 'running' ? 'cyan' : st === 'cancelled' ? 'gray' : 'red';
     el.innerHTML = `<div class="run-tools-list">${calls.slice().reverse().map((t) => {
+      const parsed = parseCallArgs(t.args);
+      const display = (typeof t.display === 'string' && t.display.trim()) || parsed.display || '';
+      const reason = parsed.reason || '';
+      const label = display || reason || parsed.description || '';
       const sb = (t.sandbox && typeof t.sandbox === 'object') ? t.sandbox : {};
       const ev = [t.stdout_evidence_id, t.stderr_evidence_id].filter(Boolean);
-      const argsTxt = t.args && Object.keys(t.args || {}).length ? safeJson(t.args) : '';
-      const sbKeys = ['toolbox', 'mounts', 'network', 'relay_targets', 'egress', 'nix', 'freenet_src'];
+      const artifacts = safeArray(t.artifact_ids);
+      const rawArgs = typeof t.args === 'string' ? t.args : (t.args && typeof t.args === 'object' ? safeJson(t.args) : '');
+      const argsTxt = rawArgs && rawArgs.trim() && rawArgs.trim() !== '{}' && rawArgs.trim() !== 'null' ? rawArgs : '';
+      const excerpt = typeof t.result_excerpt === 'string' ? t.result_excerpt : '';
+      const errText = t.error ? String(t.error) : '';
+      const network = t.network && t.network !== 'none' ? String(t.network) : '';
+      const sbKeys = ['role', 'tool', 'toolbox', 'mounts', 'network', 'relay_targets', 'egress', 'nix', 'freenet_src', 'workspace', 'truncated'];
       const sbObj = {};
-      for (const k of sbKeys) if (sb[k] !== undefined && sb[k] !== null && sb[k] !== '') sbObj[k] = sb[k];
-      return `<details class="run-tool">
-        <summary>${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', tone(t.status), { dot: true })}<span class="mono dim" style="font-size:10px">${esc(shortId(t.subnet_agent_id || '', 12))}</span>${t.exit_code != null ? `<span class="dim" style="font-size:10.5px">exit ${esc(String(t.exit_code))}</span>` : ''}${t.duration_ms != null ? `<span class="dim" style="font-size:10.5px">${esc(String(t.duration_ms))}ms</span>` : ''}${t.network && t.network !== 'none' ? `<span class="dim" style="font-size:10.5px">${icon('globe')} ${esc(t.network)}</span>` : ''}${t.timed_out ? `<span class="dim" style="font-size:10.5px">${icon('clock')} timed out</span>` : ''}${t.truncated ? `<span class="dim" style="font-size:10.5px">truncated</span>` : ''}<span class="spacer" style="flex:1"></span><span class="dim" style="font-size:10px" title="${esc(fmtDateTime(t.created_at, true))}">${esc(timeAgo(t.created_at))}</span></summary>
+      for (const k of sbKeys) {
+        const v = sb[k];
+        if (v === undefined || v === null || v === '') continue;
+        if (isNoisySandboxValue(k, v)) continue;
+        sbObj[k] = v;
+      }
+      return `<details class="run-tool" data-tool="${esc(t.tool || '')}">
+        <summary>
+          <span class="run-tool-ic">${icon(toolIconName(t.tool))}</span>
+          ${pill(t.tool || 'tool', 'cyan')}
+          ${label ? `<span class="run-tool-label" title="${esc(label)}">${esc(truncate(label, 110))}</span>` : ''}
+          ${display && reason ? `<span class="run-tool-reason" title="${esc(reason)}">${esc(truncate(reason, 70))}</span>` : ''}
+          ${pill(t.status || '?', tone(t.status), { dot: true })}
+          <span class="mono dim" style="font-size:10px">${esc(shortId(t.subnet_agent_id || '', 12))}</span>
+          ${t.exit_code != null ? `<span class="dim" style="font-size:10.5px">exit ${esc(String(t.exit_code))}</span>` : ''}
+          ${t.duration_ms != null ? `<span class="dim" style="font-size:10.5px">${esc(String(t.duration_ms))}ms</span>` : ''}
+          ${network ? `<span class="dim" style="font-size:10.5px">${icon('globe')} ${esc(network)}</span>` : ''}
+          ${t.timed_out ? `<span class="dim" style="font-size:10.5px">${icon('clock')} timed out</span>` : ''}
+          ${t.truncated ? `<span class="dim" style="font-size:10.5px">truncated</span>` : ''}
+          <span class="spacer" style="flex:1"></span>
+          <span class="dim" style="font-size:10px" title="${esc(fmtDateTime(t.created_at, true))}">${esc(timeAgo(t.created_at))}</span>
+          <span class="conv-chev">${icon('chevron-right')}</span>
+        </summary>
         <div class="run-tool-body">
+          ${display ? `<div class="conv-callout conv-callout--display"><b>Display</b><span>${esc(display)}</span></div>` : ''}
+          ${reason ? `<div class="conv-callout"><b>Reason</b><span>${esc(reason)}</span></div>` : ''}
           ${argsTxt ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Arguments (redacted)</div><pre>${esc(truncate(argsTxt, 4000))}</pre></div>` : ''}
-          ${t.error ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Error</div><pre>${esc(truncate(String(t.error), 2000))}</pre></div>` : ''}
-          ${ev.length ? `<div class="dim" style="font-size:10.5px">Evidence: ${ev.map((e) => `<a href="#/evidence/${enc(e)}" class="mono">${esc(shortId(e, 14))}</a>`).join(', ')}${safeArray(t.artifact_ids).length ? ` · ${t.artifact_ids.length} artifact(s)` : ''}</div>` : ''}
+          ${excerpt ? `<div><div class="run-form-section-title" style="margin:0 0 4px">${icon('terminal')} Result excerpt</div><pre class="run-tool-excerpt">${esc(truncate(excerpt, 2600))}</pre></div>` : ''}
+          ${errText ? `<div><div class="run-form-section-title" style="margin:0 0 4px">${icon('alert')} Error</div><pre class="run-tool-error">${esc(truncate(errText, 2000))}</pre></div>` : ''}
+          ${ev.length || artifacts.length ? `<div class="dim" style="font-size:10.5px">${ev.length ? `Evidence: ${ev.map((e) => `<a href="#/evidence/${enc(e)}" class="mono">${esc(shortId(e, 14))}</a>`).join(', ')}` : ''}${ev.length && artifacts.length ? ' · ' : ''}${artifacts.length ? `${artifacts.length} artifact(s)` : ''}</div>` : ''}
           ${Object.keys(sbObj).length ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Sandbox metadata</div><pre>${esc(truncate(safeJson(sbObj), 3500))}</pre></div>` : ''}
         </div>
       </details>`;
@@ -4608,11 +6547,36 @@ async function pageRunDetail(view, token, runId) {
     if (isCurrent(token)) renderWorkspace();
   }
 
+  function renderRunScopedAssets() {
+    const panel = q('#run-assets-panel');
+    const el = q('#run-assets');
+    if (!panel || !el || !local.detail) return;
+    const run = local.detail.run || {};
+    const ids = safeArray(run.asset_ids).slice();
+    const assets = safeArray(local.detail.assets);
+    const list = assets.length ? assets : ids.map((id) => assetFor(id)).filter(Boolean);
+    panel.hidden = !ids.length && !assets.length;
+    if (panel.hidden) { el.innerHTML = ''; return; }
+    const seen = new Set();
+    const items = [];
+    for (const a of list) {
+      const id = (a && a.id) || '';
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      items.push(`<a class="run-scope-asset" href="#/assets/${enc(id || '')}" title="Open asset"><span class="rsa-kind">${a && a.kind ? assetKindPill(a.kind) : ''}</span><span class="rsa-name">${esc((a && (a.name || a.id)) || id || 'asset')}</span></a>`);
+    }
+    for (const id of ids) {
+      if (!seen.has(id)) items.push(`<a class="run-scope-asset" href="#/assets/${enc(id)}" title="Open asset"><span class="rsa-name mono">${esc(shortId(id, 18))}</span></a>`);
+    }
+    el.innerHTML = `<div class="run-scope-assets">${items.join('')}</div>`;
+  }
+
   function renderAll() {
     if (!local.detail) return;
     renderRunHead();
     renderRunStats();
     renderRunTabs();
+    renderRunScopedAssets();
     renderRunAutonomous();
     renderRunIntents();
     renderRunFindings();
@@ -4633,18 +6597,19 @@ async function pageRunDetail(view, token, runId) {
     const toolsPanel = `<section class="panel run-section reveal" id="run-tools-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Execution detail</div><div class="panel-title">Tool calls</div><div class="panel-sub">Every recorded agent tool invocation: arguments digest, status, exit code, duration, evidence ids and sandbox metadata. Newest first.</div></div><div class="panel-actions"><span class="result-count" id="run-tools-count"></span></div></div><div id="run-tools"></div></section>`;
     const wsPanel = `<section class="panel run-section reveal" id="run-workspace-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('folder')} Artifacts</div><div class="panel-title">Workspace</div><div class="panel-sub">Read-only view of the run's persistent workspace at <span class="mono">/workspace</span>.</div></div><div class="panel-actions"><span class="result-count" id="run-ws-count"></span><button class="btn btn-xs btn-ghost" type="button" data-ws-refresh>${icon('refresh')} Refresh</button></div></div><div id="run-workspace"></div></section>`;
     const transcriptPanel = `<section class="panel run-section run-agents reveal" id="run-agents-panel">
-            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div><div class="panel-sub">Events stream live; filter by agent to follow one planner or worker.</div></div><div class="panel-actions"><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
+            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div><div class="panel-sub" id="run-transcript-sub">Conversation from the agent hub — Markdown, collapsed tool calls, live refresh.</div></div><div class="panel-actions"><div class="transcript-modes" id="run-transcript-mode" role="tablist" aria-label="Transcript view"></div><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
             <div id="run-agent-tabs" class="agent-tabs" role="tablist" aria-label="Agents"></div>
             <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
             <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
           </section>`;
     const graphPanel = `<section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>`;
+    const assetsPanel = `<section class="panel run-section reveal" id="run-assets-panel" hidden><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Contract scope</div><div class="panel-title">Scoped assets</div><div class="panel-sub">Assets this run is scoped to: agents see their versions and deployments in run_context.assets and link findings/retests to them.</div></div><div class="panel-actions"><a class="view-all" href="#/assets">All assets ${icon('arrow-right')}</a></div></div><div id="run-assets"></div></section>`;
     view.innerHTML = `<div class="run-page">
       <div class="run-top">${backLink('#/runs', 'All runs')}<section class="panel run-head reveal" id="run-head"></section></div>
       <div class="run-stats" id="run-stats"></div>
       <div class="run-tabs" id="run-tabs" role="tablist" aria-label="Run sections"></div>
       <div class="run-tab-panels">
-        <div class="run-tab-panel" data-run-panel="overview">${autoPanel}${factsPanel}</div>
+        <div class="run-tab-panel" data-run-panel="overview">${assetsPanel}${autoPanel}${factsPanel}</div>
         <div class="run-tab-panel" data-run-panel="plan">${intentsPanel}</div>
         <div class="run-tab-panel" data-run-panel="findings">${findingsPanel}${evidencePanel}</div>
         <div class="run-tab-panel" data-run-panel="tools">${toolsPanel}${wsPanel}</div>
@@ -4670,6 +6635,12 @@ async function pageRunDetail(view, token, runId) {
     local.terminal = isTerminalStatus(next.run.status);
     if (!local.tab) local.tab = next.run && next.run.kind === 'autonomous' ? 'overview' : 'plan';
     if (!runTabs(next.run).some((t) => t.id === local.tab)) local.tab = runTabs(next.run)[0].id;
+    // Conversation is the default when the run has hub agents (autonomous runs);
+    // legacy/vector runs only have the raw event log. Runs start with no agents
+    // until the planner spawns them, so keep auto-selecting until the operator
+    // picks a view explicitly.
+    if (!local.transcriptModeTouched) local.transcriptMode = conversationCapable() ? 'conversation' : 'events';
+    if (local.transcriptMode === 'conversation' && !conversationCapable()) local.transcriptMode = 'events';
   }
 
   function scheduleRefresh(delay = 450) {
@@ -4693,6 +6664,7 @@ async function pageRunDetail(view, token, runId) {
         if (nearBottom || local.autoScroll) { t2.scrollTop = t2.scrollHeight; local.autoScroll = true; }
         else { local.autoScroll = false; const jump = q('#run-jump-latest'); if (jump) jump.hidden = false; }
       }
+      if (local.tab === 'transcript' && local.transcriptMode === 'conversation' && !local.terminal) refreshConversation(true).catch(() => {});
     } catch { /* keep the last good state on transient refresh errors */ } finally {
       local.loading = false;
       if (local.refreshQueued) { local.refreshQueued = false; scheduleRefresh(180); }
@@ -4700,6 +6672,7 @@ async function pageRunDetail(view, token, runId) {
   }
 
   function appendTranscriptEvent(ev) {
+    if (local.transcriptMode === 'conversation') return;
     const t = q('#run-transcript');
     if (!t) return;
     if (local.activeAgent !== 'all' && ev.agent_id !== local.activeAgent) return;
@@ -4733,7 +6706,11 @@ async function pageRunDetail(view, token, runId) {
       const agent = findAgent(ev.agent_id);
       if (agent) agent.event_count = (Number(agent.event_count) || 0) + 1;
       renderAgentTabs();
-      appendTranscriptEvent(ev);
+      if (local.transcriptMode === 'conversation') {
+        if (!local.terminal) scheduleConversationRefresh(300);
+      } else {
+        appendTranscriptEvent(ev);
+      }
       renderRunStats();
     }
     return true;
@@ -4761,6 +6738,9 @@ async function pageRunDetail(view, token, runId) {
     if (!local.detail) return;
     const rid = ev.run_id || (ev.data && ev.data.run_id) || null;
     if (rid && rid !== runId) return;
+    if (local.transcriptMode === 'conversation' && local.tab === 'transcript' && ['agent_event', 'tool_call', 'tool_result', 'agent', 'run'].includes(ev.kind)) {
+      scheduleConversationRefresh(ev.kind === 'run' ? 500 : 350);
+    }
     if (ev.kind === 'agent_event') {
       const ae = normalizeAgentEvent(ev.data);
       if (!ae) return;
@@ -4798,8 +6778,39 @@ async function pageRunDetail(view, token, runId) {
       const tab = e.target.closest('[data-agent-tab]');
       if (tab) {
         local.activeAgent = tab.getAttribute('data-agent-tab') || 'all';
-        renderAgentTabs();
-        renderTranscript();
+        local.autoScroll = true;
+        if (local.transcriptMode === 'conversation') {
+          const aid = conversationAgentId();
+          if (aid) local.activeAgent = aid;
+        }
+        renderRunAgents();
+        if (local.transcriptMode === 'conversation') refreshConversation(!local.terminal).catch(() => {});
+        return;
+      }
+      const modeBtn = e.target.closest('[data-transcript-mode]');
+      if (modeBtn) {
+        const mode = modeBtn.getAttribute('data-transcript-mode') || 'events';
+        if (modeBtn.disabled || mode === local.transcriptMode) return;
+        if (mode === 'conversation' && !conversationCapable()) return;
+        local.transcriptMode = mode;
+        local.transcriptModeTouched = true;
+        local.autoScroll = true;
+        if (mode === 'events') local.activeAgent = 'all';
+        else { const aid = conversationAgentId(); if (aid) local.activeAgent = aid; }
+        local.convRenderSig = '';
+        renderRunAgents();
+        if (mode === 'conversation') refreshConversation(!local.terminal).catch(() => {});
+        return;
+      }
+      if (e.target.closest('[data-conv-retry]')) { await refreshConversation(true, 0); return; }
+      const moreBtn = e.target.closest('[data-conv-more]');
+      if (moreBtn) {
+        const key = moreBtn.getAttribute('data-conv-more') || '';
+        if (!key) return;
+        local.convMore.add(key);
+        const details = moreBtn.closest('details[data-conv-key]');
+        const body = details ? details.querySelector(':scope > .conv-call-body') : null;
+        if (body) { body.innerHTML = conversationCallBodyHTML(key); body.setAttribute('data-filled', '1'); }
         return;
       }
       if (e.target.closest('#run-jump-latest')) {
@@ -4854,6 +6865,26 @@ async function pageRunDetail(view, token, runId) {
       if (action === 'report') { openReportModal({ runId: run.id, runGoal: run.goal }); }
     };
     pageEl.addEventListener('click', onClick);
+    // Lazy-fill expanded tool-call bodies and remember open cards across re-renders.
+    const onToggle = (e) => {
+      const d = e.target;
+      if (!d || d.tagName !== 'DETAILS' || !d.hasAttribute('data-conv-key')) return;
+      const key = d.getAttribute('data-conv-key') || '';
+      if (!key) return;
+      if (d.open) {
+        local.convOpen.add(key);
+        if (d.classList.contains('conv-call')) {
+          const body = d.querySelector(':scope > .conv-call-body');
+          if (body && body.getAttribute('data-filled') !== '1') {
+            body.innerHTML = conversationCallBodyHTML(key);
+            body.setAttribute('data-filled', '1');
+          }
+        }
+      } else {
+        local.convOpen.delete(key);
+      }
+    };
+    pageEl.addEventListener('toggle', onToggle, true);
     const t = q('#run-transcript');
     const onScroll = () => {
       if (!t) return;
@@ -4863,9 +6894,13 @@ async function pageRunDetail(view, token, runId) {
       if (jump) jump.hidden = near || t.scrollHeight <= t.clientHeight + 4;
     };
     if (t) t.addEventListener('scroll', onScroll, { passive: true });
-    const onVis = () => { if (!document.hidden && isCurrent(token) && !local.terminal) refresh(); };
+    const onVis = () => {
+      if (document.hidden || !isCurrent(token) || local.terminal) return;
+      refresh();
+      if (local.tab === 'transcript' && local.transcriptMode === 'conversation') refreshConversation(true).catch(() => {});
+    };
     document.addEventListener('visibilitychange', onVis);
-    cleanupFns.push(() => { pageEl.removeEventListener('click', onClick); if (t) t.removeEventListener('scroll', onScroll); document.removeEventListener('visibilitychange', onVis); });
+    cleanupFns.push(() => { pageEl.removeEventListener('click', onClick); pageEl.removeEventListener('toggle', onToggle, true); if (t) t.removeEventListener('scroll', onScroll); document.removeEventListener('visibilitychange', onVis); });
   }
 
   // ---- initial load ----
@@ -4883,6 +6918,7 @@ async function pageRunDetail(view, token, runId) {
   renderShell();
   renderAll();
   bindRunPage();
+  if (local.transcriptMode === 'conversation') refreshConversation(false).catch(() => {});
   state.pageEventHandler = onServerEvent;
 
   syncTimer = setInterval(async () => {
@@ -4892,10 +6928,12 @@ async function pageRunDetail(view, token, runId) {
     local.syncTick++;
     if (!state.sse.connected) await pollEvents();
     if (local.syncTick % 2 === 0 || !state.sse.connected) await refresh();
+    if (local.tab === 'transcript' && local.transcriptMode === 'conversation' && !local.terminal) refreshConversation(true).catch(() => {});
   }, 1700);
   onLeave(() => {
     if (syncTimer) clearInterval(syncTimer);
     if (refreshTimer) clearTimeout(refreshTimer);
+    if (convTimer) clearTimeout(convTimer);
     for (const fn of cleanupFns) { try { fn(); } catch { /* noop */ } }
     cleanupFns = [];
   });
@@ -4922,6 +6960,7 @@ function findingCardHTML(f, q) {
     <span class="fc-stripe" aria-hidden="true"></span>
     <span class="fc-body">
       <span class="fc-top">${sevBadge(f.severity)} ${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''} ${classChip(f.class)} ${findingStatusPill(f.status)}</span>
+      ${safeArray(f.asset_ids).length ? `<span class="fc-assets">${assetChipsForIds(f.asset_ids, { link: false })}</span>` : ''}
       <span class="fc-title">${highlight(f.title || f.id, q)}</span>
       <span class="fc-summary">${f.summary ? highlight(f.summary, q) : 'No summary recorded.'}</span>
       <span class="fc-foot">
@@ -4939,7 +6978,7 @@ function findingCardHTML(f, q) {
 function findingRowHTML(f, q) {
   return `<tr>
     <td>${sevBadge(f.severity)}</td>
-    <td><a class="t-title" href="#/findings/${enc(f.id)}">${highlight(f.title || f.id, q)}</a><div class="t-target">${esc(f.target || 'unknown target')}</div></td>
+    <td><a class="t-title" href="#/findings/${enc(f.id)}">${highlight(f.title || f.id, q)}</a><div class="t-target">${esc(f.target || 'unknown target')}</div>${safeArray(f.asset_ids).length ? `<div class="t-assets">${assetChipsForIds(f.asset_ids)}</div>` : ''}</td>
     <td>${f.code ? `<span class="t-code">${esc(f.code)}</span>` : '<span class="dim">—</span>'}</td>
     <td>${classChip(f.class)}</td>
     <td>${findingStatusPill(f.status)}</td>
@@ -5026,7 +7065,7 @@ async function pageFindings(view, token) {
 
   async function load() {
     try {
-      const findings = await api.get('/api/findings');
+      const [findings] = await Promise.all([api.get('/api/findings'), loadAssetIndex().catch(() => ({}))]);
       if (!isCurrent(token)) return;
       all = safeArray(findings);
       renderClassOptions();
@@ -5118,6 +7157,8 @@ async function pageFindingDetail(view, token, findingId) {
   let finding = null;
   let evidence = [];
   let relatedVector = null;
+  let findingAssets = [];
+  let retests = [];
   let loadSeq = 0;
 
   async function fetchFinding() {
@@ -5136,7 +7177,14 @@ async function pageFindingDetail(view, token, findingId) {
       const vecs = await api.get('/api/vectors').catch(() => []);
       vec = safeArray(vecs).find((v) => v.id === f.vector_id) || null;
     }
-    return { finding: f, evidence: ev, vector: vec };
+    let fassets = [];
+    let rts = [];
+    if (res && res.finding && typeof res.finding === 'object') {
+      fassets = safeArray(res.assets);
+      rts = safeArray(res.retests);
+    }
+    await loadAssetIndex().catch(() => ({}));
+    return { finding: f, evidence: ev, vector: vec, assets: fassets, retests: rts };
   }
 
   function renderFindingPage() {
@@ -5193,8 +7241,26 @@ async function pageFindingDetail(view, token, findingId) {
               <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence gallery</div><div class="panel-title">Evidence attached to this finding <span class="muted" style="font-weight:500;font-size:12px">· ${ev.length}</span></div><div class="panel-sub">Click Inspect to pretty-print requests/responses, view state hex or render images. Downloads are raw bytes.</div></div><div class="panel-actions"><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div>
               ${evidenceGalleryHTML(ev)}
             </section>
+            <section class="panel" id="fd-retests">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('refresh')} Verification</div><div class="panel-title">Retests <span class="muted" style="font-weight:500;font-size:12px">· ${retests.length}</span></div><div class="panel-sub">Clean-room re-verification (a restricted loophole-retester agent sees only the retest context) and fix/regression retests (the finding's oracle re-run against a chosen/fixed asset version in a fresh lab testnet). Verdicts update this finding.</div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" id="fd-retest-clean">${icon('lock')} Clean-room retest</button><button class="btn btn-xs btn-secondary" type="button" id="fd-retest-fix">${icon('check')} Fix retest</button></div></div>
+              ${retests.length ? `<div class="retest-list">${retests.map((r) => retestCardHTML(r, { showCancel: true, showTranscript: true })).join('')}</div>` : emptyState({ iconName: 'refresh', title: 'No retests yet', text: 'Start a clean-room retest for an independent re-verification, or a fix retest to re-run the oracle against a fixed/captured version. Auto clean-room retests can be enabled in Settings.', inline: true })}
+            </section>
           </div>
           <div class="fd-side">
+            <section class="panel" id="fd-assets">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Contract assets</div><div class="panel-title">Linked assets <span class="muted" style="font-weight:500;font-size:12px">· ${findingAssets.length || safeArray(f.asset_ids).length}</span></div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" id="fd-link-asset">${icon('link')} Link asset</button></div></div>
+              ${findingAssets.length ? `<div class="asset-links-list">${findingAssets.map((l) => {
+                const link = asObject(l.link);
+                const a = (l.asset && typeof l.asset === 'object' ? l.asset : null) || assetFor(link.asset_id) || null;
+                const aid = (a && a.id) || link.asset_id || '';
+                const v = l.version && typeof l.version === 'object' ? l.version : null;
+                return `<div class="asset-link-row">
+                  <span class="asset-link-main">${assetChipHTML(a || aid)} ${findingAssetRolePill(link.role)}</span>
+                  <span class="asset-link-meta">${v ? `${assetSourcePill(v.source)} <span class="mono" style="font-size:10px" title="${esc(v.id)}">${esc(v.label || v.id)}</span>` : (link.version_id ? `<span class="mono dim" style="font-size:10px" title="${esc(link.version_id)}">version ${esc(shortId(link.version_id, 12))}</span>` : '')}${link.deployment_id ? ` <span class="mono dim" style="font-size:10px" title="${esc(link.deployment_id)}">deployment ${esc(shortId(link.deployment_id, 12))}</span>` : ''}</span>
+                  <button class="icon-btn" type="button" data-fd-unlink-asset="${esc(aid)}" title="Unlink asset" aria-label="Unlink asset">${icon('x')}</button>
+                </div>`;
+              }).join('')}</div>` : (safeArray(f.asset_ids).length ? `<div class="cluster">${assetChipsForIds(f.asset_ids)}</div>` : emptyState({ iconName: 'layers', title: 'No assets linked', text: 'Link this finding to the contract asset/version it affects, or that fixes it.', actions: [{ label: 'Link asset', icon: 'link', attrs: 'data-fd-link-asset-inline' }], inline: true }))}
+            </section>
             <section class="panel">
               <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('clock')} Provenance</div><div class="panel-title">Timeline &amp; source</div></div></div>
               <div class="prov-timeline">
@@ -5254,7 +7320,46 @@ async function pageFindingDetail(view, token, findingId) {
       });
     }
     q('#fd-report-btn')?.addEventListener('click', () => openReportModal({ runId: f.run_id || '', runGoal: f.title || '' }));
+    // ---- retests + asset links ----
+    q('#fd-retest-clean')?.addEventListener('click', () => startCleanRoomRetest(finding, () => reloadFindingSoon()));
+    q('#fd-retest-fix')?.addEventListener('click', () => openRetestFixModal(finding, findingAssets, () => reloadFindingSoon()));
+    q('#fd-link-asset')?.addEventListener('click', () => openFindingLinkAssetModal(finding, () => reloadFindingSoon()));
+    q('#fd-assets')?.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-fd-link-asset-inline]')) { openFindingLinkAssetModal(finding, () => reloadFindingSoon()); return; }
+      const un = e.target.closest('[data-fd-unlink-asset]');
+      if (un) {
+        const aid = un.getAttribute('data-fd-unlink-asset');
+        if (!aid) return;
+        const ok = await confirmDialog({ kicker: 'UNLINK ASSET', title: 'Unlink this asset from the finding?', message: 'The asset, its versions and the finding are kept; only the link is removed.', confirmLabel: 'Unlink', cancelLabel: 'Keep link', danger: true });
+        if (!ok) return;
+        try { await api.del(`/api/assets/${enc(aid)}/findings/${enc(f.id)}`); invalidateAssetIndex(); refreshShell(); toast({ type: 'success', title: 'Asset unlinked' }); reloadFindingSoon(); } catch (err) { toast({ type: 'error', title: 'Could not unlink asset', message: err.message || 'Unknown error' }); }
+      }
+    });
+    q('#fd-retests')?.addEventListener('click', async (e) => {
+      const cancel = e.target.closest('[data-retest-cancel]');
+      if (cancel) {
+        const rid = cancel.getAttribute('data-retest-cancel');
+        const ok = await confirmDialog({ kicker: 'CANCEL RETEST', title: 'Cancel this retest?', message: 'The runner stops and records the retest as cancelled; the clean-room agent (if any) is cancelled.', confirmLabel: 'Cancel retest', cancelLabel: 'Keep running', danger: true });
+        if (!ok) return;
+        try { await api.post(`/api/retests/${enc(rid)}/cancel`, {}); toast({ type: 'success', title: 'Retest cancelled', message: shortId(rid, 16) }); reloadFindingSoon(); } catch (err) { toast({ type: 'error', title: 'Could not cancel retest', message: err.message || 'Unknown error' }); }
+        return;
+      }
+      const tr = e.target.closest('[data-retest-transcript]');
+      if (tr) openRetestTranscriptModal(tr.getAttribute('data-retest-transcript'));
+    });
   }
+
+  // Re-fetch finding + retests/assets and re-render without a full page navigation.
+  async function reloadFindingNow() {
+    try {
+      const res = await fetchFinding();
+      if (!isCurrent(token)) return;
+      finding = res.finding; evidence = res.evidence; relatedVector = res.vector;
+      findingAssets = res.assets || []; retests = res.retests || [];
+      renderFindingPage();
+    } catch { /* keep current view */ }
+  }
+  const reloadFindingSoon = debounce(() => { if (isCurrent(token)) reloadFindingNow(); }, 250);
 
   async function load() {
     const seq = ++loadSeq;
@@ -5262,6 +7367,7 @@ async function pageFindingDetail(view, token, findingId) {
       const res = await fetchFinding();
       if (seq !== loadSeq || !isCurrent(token)) return;
       finding = res.finding; evidence = res.evidence; relatedVector = res.vector;
+      findingAssets = res.assets || []; retests = res.retests || [];
       renderFindingPage();
     } catch (err) {
       if (!isCurrent(token)) return;
@@ -5276,14 +7382,17 @@ async function pageFindingDetail(view, token, findingId) {
       const res = await fetchFinding();
       if (!isCurrent(token)) return;
       finding = res.finding; evidence = res.evidence; relatedVector = res.vector;
+      findingAssets = res.assets || []; retests = res.retests || [];
       renderFindingPage();
     } catch { /* keep current view */ }
   }, 650);
   state.pageEventHandler = (ev) => {
     if (ev.kind === 'finding' && ev.data && ev.data.id === findingId) reloadSoon();
     else if (ev.kind === 'evidence' && finding && ev.run_id && finding.run_id && ev.run_id === finding.run_id) reloadSoon();
+    else if (ev.kind === 'retest' || ev.kind === 'asset') reloadSoon();
   };
-  onLeave(() => reloadSoon.cancel());
+  const retestPoll = setInterval(() => { if (retests.some(isRetestActive)) reloadSoon(); }, 3500);
+  onLeave(() => { clearInterval(retestPoll); reloadSoon.cancel(); reloadFindingSoon.cancel(); });
 
   await load();
 }
@@ -5462,6 +7571,7 @@ function graphNodeLinks(nd) {
   else if (kind === 'vector' && eid) links.push({ href: `#/vectors?q=${enc(eid)}`, label: 'Open vector', icon: 'crosshair' });
   else if (kind === 'skill' && eid) links.push({ href: `#/skills/${enc(eid)}`, label: 'Open skill', icon: 'book' });
   else if (kind === 'testnet') links.push({ href: '#/testnet', label: 'Test network', icon: 'network' });
+  else if (kind === 'asset' && eid) links.push({ href: `#/assets/${enc(eid)}`, label: 'Open asset', icon: 'layers' });
   else if (kind === 'contract' || kind === 'instance') links.push({ href: '#/contracts', label: 'Contracts', icon: 'box' });
   else if (kind === 'intent' || kind === 'goal') { const rid = data.run_id || nd.run_id || (kind === 'goal' ? eid : null); if (rid) links.push({ href: `#/runs/${enc(rid)}`, label: 'Open run', icon: 'activity' }); }
   return links;
@@ -6457,6 +8567,7 @@ async function pageReports(view, token, reportId) {
   await load();
 }
 
+// @@ASSET_UI_INSERT@@
 // ---------------------------------------------------------------------------
 // 6m. Settings
 // ---------------------------------------------------------------------------
@@ -6561,12 +8672,15 @@ async function pageSettings(view, token) {
             ${budgetField('set-agent-goals', 'Goals agent tokens', s.agent_goals_token_budget, 5000000, 'Goal decomposition agent token budget.')}
             ${budgetField('set-agent-planner', 'Planner agent tokens', s.agent_planner_token_budget, 20000000, 'Planner tree token budget — workers\' budgets are carved out of it by subagent-net.')}
             ${budgetField('set-agent-worker', 'Worker agent tokens', s.agent_worker_token_budget, 10000000, 'Per-worker token budget (carved down by the planner\'s remaining budget).')}
+            ${budgetField('set-agent-reverse', 'Reverse worker tokens', s.agent_reverse_token_budget, 10000000, 'Token budget for reverse-engineering workers (spawn_agent type="reverse"); carved from the planner tree like workers.')}
+            ${budgetField('set-agent-retester', 'Retester agent tokens', s.agent_retester_token_budget, 10000000, 'Token budget for clean-room retester agents spawned by the retest runner (tenant retest:<id>).')}
             ${budgetField('set-agent-children', 'Planner max children', s.agent_planner_max_children, 64, 'How many child workers the hub lets the planner hold at once. Default = default workers; unlimited = as many as the node allows.')}
             ${budgetField('set-run-tokens', 'Default run tokens', s.agent_default_token_budget, 20000000, 'Run-level token budget for new autonomous runs when the request omits it.')}
             ${budgetField('set-run-calls', 'Default max tool calls', s.agent_default_max_tool_calls, 1000, 'Executed workbench tool calls (denied policy calls not counted) before the run wraps up.')}
             ${budgetField('set-run-wall', 'Default max wall seconds', s.agent_default_max_wall_secs, 28800, 'Wall-clock cap for a new autonomous run (pause time counts).')}
             ${budgetField('set-run-rounds', 'Default max re-prompts', s.agent_default_max_rounds, 50, 'Bounded supervisor `continue` re-prompts when the planner idles with open goals. 0/unlimited = keep re-prompting while budgets allow.')}
             ${budgetField('set-run-agents', 'Default max agents', s.agent_default_max_agents, 64, 'Total agents incl. goals + planner (at least workers + 2).')}
+            <div class="field span-all"><label class="field-label" for="set-clean-room">Automatic clean-room retests</label><select class="select" id="set-clean-room">${CLEAN_ROOM_MODES.map((m) => `<option value="${esc(m.value)}"${String(s.clean_room_retest || 'off') === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select><p class="hint">When a finding becomes confirmed, the workbench can spawn the restricted clean-room retester automatically: high/critical only, all confirmed findings, or off (default). This is separate from the manual Clean-room / Fix retest buttons on a finding; the retester only sees the redacted retest context.</p></div>
           </div>
         </section>
         <section class="panel settings-section">
@@ -6706,6 +8820,9 @@ async function pageSettings(view, token) {
           agent_goals_token_budget: budgetVal('#set-agent-goals', 'Goals agent tokens', 5000000),
           agent_planner_token_budget: budgetVal('#set-agent-planner', 'Planner agent tokens', 20000000),
           agent_worker_token_budget: budgetVal('#set-agent-worker', 'Worker agent tokens', 10000000),
+          agent_reverse_token_budget: budgetVal('#set-agent-reverse', 'Reverse worker tokens', 10000000),
+          agent_retester_token_budget: budgetVal('#set-agent-retester', 'Retester agent tokens', 10000000),
+          clean_room_retest: q('#set-clean-room')?.value || 'off',
           agent_planner_max_children: budgetVal('#set-agent-children', 'Planner max children', 64),
           agent_default_token_budget: budgetVal('#set-run-tokens', 'Default run tokens', 20000000),
           agent_default_max_tool_calls: budgetVal('#set-run-calls', 'Default max tool calls', 1000),

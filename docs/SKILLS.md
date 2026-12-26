@@ -4,11 +4,15 @@ The skills library is the operator/agent playbook set for the workbench. It live
 directory per skill with a `SKILL.md` (YAML frontmatter + Markdown body), and is served by the running
 server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-loophole skills list|show`).
 
-Status at 2026-12-26: **25 skills** — 18 vector/host/recon/control skills covering every `skill:`
+Status at 2026-12-26: **30 skills** — 18 vector/host/recon/control skills covering every `skill:`
 referenced by `src/vectors.rs` (30 catalog vectors: 6 Calliope findings, 9 Radica findings, 9 host
 advisories, 6 negative controls; **21 executable** — all contract findings, the three Radica client-fold
 findings and the negative controls). The 9 host entries are catalog-only advisories (no executable
-host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 8 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents).
+host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 12 workflow/reverse-reference skills: the
+8 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents), the Calliope reverse
+bundle index `calliope-reverse`, `contract-reverse-engineering`, `rust-crate-sources` and
+`contract-assets-and-retests`. `calliope-reverse` also ships reference resources under
+`skills/calliope-reverse/resources/` (see [Calliope reverse bundle](#calliope-reverse-bundle)).
 
 ## Index
 
@@ -20,6 +24,7 @@ host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 8 workflow skills 
 | `calliope-board-order-divergence` | calliope | FDA-C-04 `calliope.board-equal-bump-order` | Equal-bump metadata is non-commutative and summary-blind → permanent split-brain. |
 | `calliope-board-metadata-spoof` | calliope | FDA-C-06 `calliope.board-metadata-spoof` | Unauthenticated `bump=2^40` metadata hijack and `replies=u32::MAX` freeze; no in-band restore. |
 | `calliope-thread-seq-freeze` | calliope | FDA-C-07 `calliope.thread-first-put-seq-freeze` | Fresh-install `seq=2^32` freezes normal appends; not reachable via update (N-03). |
+| `calliope-reverse` | calliope | — (`vector_ids: []`) | Calliope reverse playbook/index + reference bundle: four-contract architecture (web app, board/thread utility, blob), method, fixtures/scripts/keys/evidence, attack primitives, corrections, asset/retest registration. |
 | `calliope-board-pin-join` | control | FDA-N-02 `control.board-pin-join` | Negative control: pin merge is a commutative max-join on `(at_ms, pinned)`; pin replay disproven. |
 | `radica-handle-backdating` | radica | FDA-R-01 `radica.handle-backdate`; FDA-R-08 `radica.handles-fold-trust` | Four winning @handle cases (bootstrap `ts=1`, in-window `victim_ts-1`, equal-ts key grind, stale tie); Tier-2 fallback; FDA-R-08 executable fold-trust vector with a forged attestation (defense-in-depth, no remote bypass). |
 | `radica-future-dated-divergence` | radica | FDA-R-02 `radica.feed-future-divergence` | Future-dated non-owner comments accepted on first PUT, dropped on update; 500-comment cap lock; log class too. |
@@ -32,6 +37,7 @@ host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 8 workflow skills 
 | `radica-feed-legacy-profile` | control | FDA-R-04 `control.feed-legacy-profile` | Negative control: `enc_pub` is signed in `profile/v3`; historical `v2` rejected; stale doc comment. |
 | `freenet-host-trust` | host | FDA-H-01..H-09 (advisories, catalog-only) | Host write state machine, first-install asymmetry, StateAndDelta drop, coalescing, dedup/anti-entropy, update_validates, related state, init queue, ordering, web boundary. Documented as versioned advisories in `docs/ADVISORIES.md`; not executable findings. |
 | `freenet-contract-recon` | recon | FDA-N-01/N-03/N-04/N-05 | Contract identification, thread merge parity, update-seq control, blob immutability, web signature/version controls. |
+| `contract-reverse-engineering` | recon | — (`vector_ids: []`) | Generic Freenet contract reverse method for `loophole-reverse`: WASM inspection, host/stdlib/crate sources, reconstruct state/validate/update/signatures, lab probes, asset registration, read-only real capture, facts/oracle, retest fixtures. |
 | `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; resize a running network after creation (gateways/peers, instance state preserved); disk and port hygiene; never 7509. |
 | `freenet-contract-state-engineering` | workflow | — | Params/key derivations, canonical CBOR/JSON layouts, post ids, signatures, PoW, harnesses and manual updates. |
 | `freenet-vector-catalog` | workflow | — | Catalog map (30 vectors, 21 executable), classes/flags, coverage audit, how to add/change vectors and skills. |
@@ -40,6 +46,8 @@ host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 8 workflow skills 
 | `exploit-report-authoring` | workflow | — | Generate/review md/json/csv reports: scope, per-finding detail, evidence manifest, disproven leads, remediation. |
 | `mcp-and-api-driving` | workflow | — | REST/SSE/CLI and MCP JSON-RPC driving for external agents; tools, polling, safety, reload. |
 | `agent-toolbox` | workflow | — | Autonomous-run agents inside the bwrap sandbox: tool catalog, testnet relay, free allowlisted web egress, nix, read-only Freenet source at `/freenet-src` (`get_freenet_source_path`), evidence/fact/finding recording, budget and untrusted-data rules. |
+| `rust-crate-sources` | workflow | — (`vector_ids: []`) | `fetch_crate_source` / `crate_source_list` / read-only `/crate-src`; exact-vs-latest versions; common Freenet contract crates (`freenet-stdlib` 0.8.5, ciborium 0.2, ed25519-dalek 2, blake3, serde, byteorder); inspecting sources, comparing Cargo deps, serialization/signature notes, curl fallback. |
+| `contract-assets-and-retests` | workflow | — (`vector_ids: []`) | Asset kinds app/utility/blob, registering/versioning/linking, read-only `asset_capture_real` (never mutate 7509), `asset_import` to lab testnets, run/intent asset scope, clean-room vs fix retests (`retest_start`/`retest_context`/`retest_record_result`, verdicts + negative control), `_display`/`_reason`. |
 
 ### Vector-to-skill mapping (all 30 catalog entries; host rows are catalog-only advisories)
 
@@ -79,6 +87,35 @@ marked; `implemented` is the catalog flag, not a proof status.
 | FDA-N-05 | `control.web-signature` | `freenet-contract-recon` |
 | FDA-R-04 | `control.feed-legacy-profile` | `radica-feed-legacy-profile` |
 
+## Calliope reverse bundle
+
+`skills/calliope-reverse/` is both a skill and a reference bundle. The new skills/prompts from the
+contract-assets/retest/reverse workstream are:
+
+| Item | Role | Notes |
+|---|---|---|
+| `skills/calliope-reverse/SKILL.md` | calliope index/method | Frontmatter `vector_ids: []`; links the 7 Calliope vector/control skills and the recon/workflow skills. |
+| `skills/calliope-reverse/resources/` | reference files | 117 files, ~3.0 MB: `findings.md` (FINDINGS verbatim), `analysis-{context,parity,lead-probes}.md`, `reconstructed/{calliope-board,calliope-thread,freepic-blob,web-container}/lib.rs` + `Cargo-deps.md`, `analysis/reports/*` (+ README marking superseded sections), `attack-primitives.md`, `fixtures.md`, `evidence-manifest.md`, `keys/*` (disposable research test keys + pubkeys), `scripts/*` (sandbox-adapted probe scripts + `b3cli-bin`), `harness/{harness.mjs,cbor.py}`, `fixtures/{wasm,states,web,app.js,setup-sandbox.sh}`, `evidence/` (selected results, `HASHES.txt`, 52 node logs). |
+| `skills/contract-reverse-engineering/SKILL.md` | recon | Generic method for the `loophole-reverse` worker (WASM/host/crate sources → reconstruct → probe → assets → facts/oracle → retest fixtures). |
+| `skills/rust-crate-sources/SKILL.md` | workflow | `fetch_crate_source`/`crate_source_list`, `/crate-src`, pinned versions and curl fallback. |
+| `skills/contract-assets-and-retests/SKILL.md` | workflow | Asset/version/relation/deployment model, read-only capture, lab import, clean-room vs fix retests, verdicts/negative control, `_display`/`_reason`. |
+| `prompts/agent/reverse.md` | system prompt | `loophole-reverse` (mixture `reverse`), HCL embeds it; default budget 3M tokens. |
+| `prompts/agent/retester.md` | system prompt | `loophole-retester` (mixture `retester`), clean-room rules; default budget 2M tokens. |
+
+Source material and the bundle were verified by re-running the adapted direct-WASM probes:
+`resources/fixtures/setup-sandbox.sh` + `scripts/probe_{board,thread}.py` reproduce 155 board + 131
+thread evidence files and the expected state/delta/summary hashes (`findings.md`/`evidence-manifest.md`).
+All bundled files are under the per-resource 512 KiB read limit and the 400-file listing limit;
+the 12 MB evidence dump, node state CBORs, WASM disassembly and `app.pretty.js` remain on the host.
+See `docs/plans/calliope-reverse-material.md` for the source→bundle map and limitations.
+
+**Fixture correction:** the real Calliope web-container verifying key is
+`ba30a13e9e726f313d4f43e9a55dc53845bd9a9247eaa9695bd89089da22bebeb` (`target-contract/params.bin`,
+blake3 `56806a4c…`). `assets/states/calliope_web.params` originally held the probe key `a10b01cf…d85c`;
+it was corrected to the real key (commit `668f5eb`) and the bundle's `fixtures/states/calliope_web.params`
+matches it, so `preset-calliope-web` / the web control validate. The host-only
+`target-contract/web_pub_params.bin` still holds the stale probe key.
+
 ## Frontmatter and loader specification
 
 Each file is `skills/<name>/SKILL.md` and begins with a YAML frontmatter block delimited by `---` lines
@@ -107,14 +144,15 @@ Required keys (all skills in this library have exactly these seven, plus no othe
 | `description` | string | One-line "Invoke this skill when …" trigger; quote it as a YAML scalar because it may contain `:`/`—`. |
 | `category` | string | One of `calliope`, `radica`, `host`, `recon`, `control`, `workflow`. |
 | `tags` | list of strings | Lowercase kebab tags, YAML flow list (`[a, b]`). |
-| `vector_ids` | list of strings | Catalog vector ids covered; YAML flow list (`[id]` or `[]` for workflow skills). Must exist in `src/vectors.rs`. |
+| `vector_ids` | list of strings | Catalog vector ids covered; YAML flow list (`[id]` or `[]` for non-vector/workflow/reference skills). Must exist in `src/vectors.rs`. |
 | `version` | string | Quoted semantic version (`"1.0.0"`, `"1.1.0"`). |
 | `updated_at` | string | `YYYY-MM-DD`; all current skills use `2026-12-26`. |
 
 Loader mapping to `SkillInfo` (`src/model.rs`): `id = name`; `title` = text of the first Markdown `# `
 heading after the frontmatter (fallback: `name`); `description`, `category`, `tags`, `vector_ids`,
 `version`, `updated_at` from frontmatter; `path = skills/<name>/SKILL.md`; `body` = the Markdown body
-(frontmatter stripped). `GET /api/skills` omits `body`; `GET /api/skills/:id` includes it.
+(frontmatter stripped); `resources` = reference files under the skill directory (rule 5 below).
+`GET /api/skills` omits `body`; `GET /api/skills/:id` includes it.
 
 Parsing rules as implemented in `src/skills.rs` (tolerant, no YAML dependency):
 
@@ -132,8 +170,14 @@ Parsing rules as implemented in `src/skills.rs` (tolerant, no YAML dependency):
 4. A missing file/dir is ignored; malformed values are tolerated rather than rejecting the skill. The
    loader does not itself cross-check `vector_ids` against `src/vectors.rs` — the catalog/coverage checks
    in the validation snippet below do that.
-5. Directories without `SKILL.md` are ignored; nested files (e.g. `reference.md`) are optional future
-   additions and are not indexed today.
+5. Directories without `SKILL.md` are ignored. Any other regular file under a skill directory (e.g.
+   `resources/**`) is listed in `SkillInfo.resources` as `SkillResourceInfo {path, size, kind}` (relative
+   path, size, `text|markdown|rust|wasm|binary`), unless the skill exceeds `SKILL_RESOURCE_MAX_FILES`
+   (400) or the file exceeds `SKILL_RESOURCE_MAX_BYTES` (512 KiB, truncated on read). Reference files are
+   served by `skills_read(skill_id, resource?)` / `skill_resource(skill_id, path)`,
+   `GET /api/skills/:id/resources/:path`; text is returned as UTF-8, binary as base64. They are **not**
+   executed. This is what backs the `calliope-reverse` bundle; the loader does not recurse into
+   directories without `SKILL.md`.
 6. After editing any skill file, reload with `POST /api/skills/reload`; verify with
    `GET /api/skills/<name>` (body present) and `freenet-loophole skills list` (reads the local data dir).
 
@@ -150,6 +194,10 @@ or "design risk" explicitly.
 
 Workflow skills are end-to-end operator guides: when to use, preconditions/safety, step-by-step
 commands/API/CLI, expected outputs and failure handling, evidence checklist, pitfalls, related skills.
+Reverse/workflow reference skills (`calliope-reverse`, `contract-reverse-engineering`,
+`rust-crate-sources`, `contract-assets-and-retests`) follow the same structure with `vector_ids: []`;
+they are allowed to be longer because detailed artifacts live in `skills/calliope-reverse/resources/`
+instead of the SKILL.md body. Quote exact paths/hashes/findings; mark superseded material explicitly.
 
 ## How to add or change a skill
 
@@ -160,6 +208,9 @@ commands/API/CLI, expected outputs and failure handling, evidence checklist, pit
 3. **Create the directory and file** `skills/<name>/SKILL.md` with the seven frontmatter keys
    (`name` = directory, `updated_at: 2026-12-26`, current `version`). Keep `description` quoted and
    single-line.
+   For reference material, add files under the skill directory (e.g. `resources/…`); any file except
+   `SKILL.md` is listed as a resource. Keep each file under 512 KiB and the total under 400 files; do not
+   put private production keys or live target secrets in a bundle.
 4. **Write the body** in the conventions above. Cite exact paths/functions (`func 81`, `func 103`,
    `shared/handles.js planHandleAttestations`, `log-contract/src/lib.rs merge_at`, etc.) and cite evidence
    case names so a reader can re-run them.
@@ -199,10 +250,11 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
 
 ## Current gaps and thin evidence areas
 
-- **Calliope C-07 / control N-03:** confirmed only via direct `validate_state` + fresh PUT on a private
-  node (Low severity); no automated runner (`implemented: false`). Host first-install asymmetry is the
-  enabler. (The lesson is now executed as a generic host-gap check; the C-07 vector itself stays
-  catalog-only.)
+- **Calliope C-07 / control N-03:** C-07 is now an executable vector
+  (`calliope.thread-first-put-seq-freeze`, `implemented: true`); the fresh-install `seq=2^32` freeze is
+  proven on real WASM + a private node, while N-03 (`control.thread-update-seq`) confirms it is **not**
+  reachable via update on an existing thread. Host first-install asymmetry is the enabler. The finding
+  remains Low severity and fresh-install only; do not report an update-path install.
 - **Calliope C-03:** fresh-install only; clean nodes already hosting the real state reject forged incoming
   tombstones. Do not overstate.
 - **Calliope C-01/C-02/C-04/C-06:** proven on real WASM + private nodes; severities in the catalog vs
@@ -239,6 +291,10 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
   tables/hashes; if a hard cap is required, move the "Expected" evidence lists into
   `skills/<name>/reference.md` (optional nested references are allowed by the loader spec) and keep the
   SKILL.md narrative under 900. No required section is missing.
+  The four reverse-reference skills are intentionally longer (the Calliope index is ~3.9k words; the
+  generic reverse method ~2.3k) and point to `skills/calliope-reverse/resources/` (findings, reconstructed
+  sources, reports, fixtures, evidence, scripts) rather than embedding the artifact dump. Those resources
+  are listed/served separately and are not part of any prompt.
 - **Live-node incident disclosure:** `research/radica/FINDINGS.md` records that an early `fdev` PUT without
   `--port` published one inert empty feed contract to 7509; all other work used private ports
   (7531/7535/7536). Do not repeat that mistake; always pass `--port` and prefer the workbench testnet.
@@ -251,9 +307,28 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
   `docs/ARCHITECTURE.md`; the research scripts and evidence are verified. Full end-to-end execution of the
   workbench API depends on `src/freenet/**`, `src/attacks/**`, `src/skills.rs`, `src/report.rs` and the
   server wiring landing; check `/api/health` and `GET /api/skills` after a build.
+- **Reverse/asset/retest surface:** the `calliope-reverse` bundle and the adapted scripts are verified
+  (direct probes reproduce the evidence hashes); the generic `contract-reverse-engineering`,
+  `rust-crate-sources` and `contract-assets-and-retests` skills describe the new tools
+  (`fetch_crate_source`/`crate_source_list`, `asset_*`, `testnet_*`, `retest_*`, `skill_resource`) as
+  specified in `docs/plans/contract-assets-retest-and-agent-tools.md`. Tool availability is role-scoped
+  (reverse/worker/planner/operator vs the restricted clean-room retester); verify the live schema via
+  `skills_list`/tool output and `docs/API.md` when a build differs. The live node `:7509` remains
+  read-only capture (`asset_capture_real`) and is never mutated. **Testnet scope:** `sandbox_exec`
+  (network `lab`) and `vector_run` reach the run's target testnet (`run_context.testnet`,
+  `/workspace/testnet.json`); `testnet_create` creates additional isolated lab testnets for
+  `testnet_import`/`asset_import`/`testnet_smoke`/`testnet_logs` and retest fixtures, not new sandbox
+  targets. The clean-room retester's run target is set to the prepared retest testnet/instance, so
+  `retest_context` reports the reachable target.
+- **Calliope web fixture:** `assets/states/calliope_web.params` was corrected (commit `668f5eb`) from the
+  probe key `a10b01cf…` to the verified real key `ba30a13e…`; the bundle copy matches. The host-only
+  `target-contract/web_pub_params.bin` still holds the stale probe key — don't use it. `preset-calliope-web`
+  and `control.web-signature` now validate with the corrected fixture.
 
 ## Related docs
 
 `docs/API.md` (HTTP/SSE/MCP), `docs/ARCHITECTURE.md` (domain model, skills loader, evidence), `src/vectors.rs`
 (catalog), `src/model.rs` (`VectorDef`/`SkillInfo`), `research/calliope/FINDINGS.md`,
-`research/radica/FINDINGS.md`, `research/host/FINDINGS.md`.
+`research/radica/FINDINGS.md`, `research/host/FINDINGS.md`,
+`docs/plans/contract-assets-retest-and-agent-tools.md`, `docs/plans/calliope-reverse-material.md`,
+`prompts/agent/{reverse,retester}.md`.

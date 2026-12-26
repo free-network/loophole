@@ -1,0 +1,13 @@
+CMD: fdev --port 7535 execute put --code /home/maciej/freenet-rev/target-contract/site/contracts/calliope_thread.wasm --parameters /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_put_seq2pow32_fresh.params.bin contract --state /home/maciej/freenet-rev/freenet-artex/research/calliope/private/work/th_put_seq2pow32_fresh.state.cbor
+EXIT: 0
+--- STDOUT ---
+Publishing contract BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg
+  2026-12-26T11:03:58.582165Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg
+    at crates/fdev/src/commands.rs:311
+
+  2026-12-26T11:03:58.596310Z  INFO fdev::commands: Contract published successfully, response_key: BZkZHsbqDjAR1ib2KLKBgWhtrdxJmNPzRgbyeZSPUPsg
+    at crates/fdev/src/commands.rs:321
+
+
+--- STDERR ---
+
