@@ -510,6 +510,12 @@ pub struct ToolCall {
     pub sandbox: Value,
     #[serde(default)]
     pub error: Option<String>,
+    /// Optional one-line display label (`_display` tool argument), shown in the UI/transcript.
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Short excerpt of the tool's result/output for the collapsed tool-call card.
+    #[serde(default)]
+    pub result_excerpt: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub finished_at: Option<String>,
