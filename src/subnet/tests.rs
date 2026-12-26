@@ -1,0 +1,2476 @@
+//! Subnet integration tests.
+//!
+//! * hook HTTP policy + approvals route tests (no sidecar; test router);
+//! * real `subnet dev` sidecar health/types/HCL acceptance (gated on the
+//!   binary + python3 being present; skipped otherwise);
+//! * full mock-LLM supervisor loop: goals → planner → workers → policy
+//!   allow/deny/ask + operator approval → vector oracle finding → goal_prove
+//!   → Completed, against the real sidecar + real hook endpoint + mock MCP
+//!   fixture (`tests/subnet/mock_mcp.py`);
+//! * pause/resume/cancel with a slow mock LLM;
+//! * v1 restart recovery (active run with no sidecar agents → failed);
+//! * fork copying goals/constraints/facts/workspace.
+//!
+//! Commands:
+//!   RUSTC_WRAPPER= cargo test --lib subnet::tests
+//!   RUSTC_WRAPPER= cargo test --lib subnet::tests::autonomous_supervisor_full_loop -- --nocapture
+//! Tests requiring the real sidecar skip cleanly when `target/subnet-vendor/debug/subnet`
+//! or `python3` is missing.
+
+use super::*;
+use crate::config::{manifest_dir, which, Config};
+use crate::model::*;
+use crate::state::AppState;
+use axum::extract::State as AxState;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedMutexGuard;
+
+// ---------------------------------------------------------------------------
+// Test harness helpers
+// ---------------------------------------------------------------------------
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Serialize the heavy tests that launch the real sidecar (memory + env vars).
+async fn integration_lock() -> OwnedMutexGuard<()> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+        .lock_owned()
+        .await
+}
+
+fn subnet_bin_path() -> PathBuf {
+    std::env::var("SUBNET_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| manifest_dir().join("target/subnet-vendor/debug/subnet"))
+}
+
+fn have_python3() -> bool {
+    which("python3").is_some()
+}
+
+fn have_subnet() -> bool {
+    subnet_bin_path().is_file()
+}
+
+fn skip(reason: &str) -> bool {
+    eprintln!("SKIP: {reason}");
+    true
+}
+
+fn temp_config(tag: &str, llm_base_url: &str) -> (Config, PathBuf) {
+    let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lp-subnet-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::from_env();
+    cfg.data_dir = dir.clone();
+    cfg.assets_dir = manifest_dir().join("assets");
+    cfg.skills_dir = manifest_dir().join("skills");
+    cfg.prompts_dir = manifest_dir().join("prompts/agent");
+    cfg.subnet_dir = dir.join("subnet");
+    cfg.toolbox_dir = manifest_dir().join("nix/toolbox/result");
+    cfg.freenet_src_dir = manifest_dir().join("data/freenet-source");
+    cfg.subnet_bin = subnet_bin_path().display().to_string();
+    cfg.agent_mcp_token = "test-agent-mcp-token".into();
+    cfg.agent_hook_token = "test-agent-hook-token".into();
+    cfg.llm_api_key = "test-llm-key".into();
+    cfg.llm_model = "mock-model".into();
+    cfg.llm_base_url = llm_base_url.to_string();
+    cfg.default_workers = 2;
+    let port = sidecar::free_port().unwrap();
+    cfg.bind = format!("127.0.0.1:{port}");
+    (cfg, dir)
+}
+
+fn test_hcl_options(state: &AppState) -> HclOptions {
+    let mut opts = HclOptions::from_state(state);
+    let py = which("python3").unwrap_or_else(|| "python3".to_string());
+    let script = manifest_dir()
+        .join("tests/subnet/mock_mcp.py")
+        .display()
+        .to_string();
+    opts.mcp_command_control = Some(vec![
+        py.clone(),
+        script.clone(),
+        "--role".into(),
+        "control".into(),
+    ]);
+    opts.mcp_command_tools = Some(vec![py, script, "--role".into(), "tools".into()]);
+    // The fixture forwards tools/call to the test-only workbench endpoint
+    // `/api/agent/tool` (same body shape as the real stdio bridge).
+    opts.mcp_env_extra.insert(
+        "LOOPHOLE_MOCK_TOOL_URL".into(),
+        format!("{}/api/agent/tool", state.config.workbench_url()),
+    );
+    opts
+}
+
+async fn serve_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+async fn serve_at(addr: &str, app: Router) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    })
+}
+
+/// Poll until `f` returns true or the timeout elapses; returns whether it became true.
+async fn wait_until<F, Fut>(timeout: Duration, mut f: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if f().await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn seed_testnet_and_instance(state: &AppState, net_id: &str, inst_id: &str) {
+    let now = now_iso();
+    state
+        .db
+        .save_testnet(&Testnet {
+            id: net_id.into(),
+            name: "testnet".into(),
+            status: TestnetStatus::Running,
+            gateways: 1,
+            peers: 1,
+            binary: "freenet".into(),
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_instance(&ContractInstance {
+            id: inst_id.into(),
+            artifact_id: "art_mock".into(),
+            testnet_id: net_id.into(),
+            name: "mock-instance".into(),
+            kind: "lab".into(),
+            instance_id_b58: "mockInstanceB58".into(),
+            code_hash_hex: "00".into(),
+            params_hex: "".into(),
+            created_at: now,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Pre-tool hook HTTP route + approvals route (no sidecar)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pre_tool_hook_http_policy_and_approvals_routes() {
+    let (cfg, dir) = temp_config("hookhttp", "http://127.0.0.1:1/v1");
+    let state = AppState::new(cfg).unwrap();
+    let (url, handle) = serve_router(crate::subnet::http::router().with_state(state.clone())).await;
+
+    // Seed an autonomous run, planner + worker, a vector and an instance outside scope.
+    seed_testnet_and_instance(&state, "tn_hook", "inst_hook");
+    seed_testnet_and_instance(&state, "tn_other", "inst_other");
+    let run = Run {
+        id: "run_hook".into(),
+        goal: "hook goal".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        subnet_tenant: Some("run_hook".into()),
+        target_testnet_id: Some("tn_hook".into()),
+        network_default: Some("lab+web".into()),
+        allow_nix: false,
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    let planner = "11111111-1111-1111-1111-111111111111";
+    let worker = "22222222-2222-2222-2222-222222222222";
+    for (id, role, ty, parent) in [
+        (planner, "planner", "loophole-planner@h", None),
+        (worker, "worker", "loophole-worker@h", Some(planner)),
+    ] {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: run.id.clone(),
+                parent_agent_id: parent.map(ToString::to_string),
+                type_name: ty.into(),
+                role: role.into(),
+                status: "tools".into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let client = state.http.clone();
+    let hook_url = format!("{url}/api/agent-hooks/pre-tool");
+    let call = |agent: &str, ty: &str, tool: &str, args: Value, call_id: &str| {
+        json!({
+            "hook": "loophole-policy",
+            "point": "pre_tool",
+            "agent": {"id": agent, "type": ty, "tenant": "run_hook"},
+            "input": {"tool": tool, "args": args, "call_id": call_id, "reason": "test"},
+        })
+    };
+
+    // Missing/wrong bearer token -> 401.
+    let r = client.post(&hook_url).json(&call(planner, "loophole-planner@h", "control.goal_list", json!({}), "c0")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = client
+        .post(&hook_url)
+        .bearer_auth("wrong")
+        .json(&call(planner, "loophole-planner@h", "control.goal_list", json!({}), "c0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let post = |body: Value| {
+        let client = client.clone();
+        let hook_url = hook_url.clone();
+        async move {
+            let r = client
+                .post(&hook_url)
+                .bearer_auth("test-agent-hook-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "hook endpoint should answer 200 with an outcome");
+            r.json::<Value>().await.unwrap()
+        }
+    };
+
+    // Planner control tool allowed.
+    let out = post(call(planner, "loophole-planner@h", "control.goal_list", json!({}), "c1")).await;
+    assert_eq!(out["decision"], "allow", "{out}");
+
+    // Worker control tool denied by role.
+    let out = post(call(worker, "loophole-worker@h", "control.goal_add", json!({"title": "x"}), "c2")).await;
+    assert_eq!(out["decision"], "deny", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("goals/planner"), "{out}");
+
+    // Worker sandbox_exec direct network denied + audited.
+    let out = post(call(
+        worker,
+        "loophole-worker@h",
+        "tools.sandbox_exec",
+        json!({"command": "curl http://x", "network": "direct"}),
+        "c3",
+    ))
+    .await;
+    assert_eq!(out["decision"], "deny", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("direct"), "{out}");
+    // Denied approval + denied tool call rows were recorded.
+    let approvals = state.db.list_approvals(&run.id).unwrap();
+    let denied = approvals.iter().find(|a| a.call_id.as_deref() == Some("c3")).expect("deny audited");
+    assert_eq!(denied.status, ApprovalStatus::Denied);
+    assert_eq!(denied.decided_by.as_deref(), Some("policy"));
+    assert_eq!(denied.tool.as_deref(), Some("tools.sandbox_exec"));
+    let tc = state.db.find_tool_call(&run.id, "c3").unwrap().expect("denied tool call audited");
+    assert_eq!(tc.status, ToolCallStatus::Denied);
+    assert_eq!(tc.subnet_agent_id, worker);
+
+    // Egress allowlist expansion -> ask, pending approval row created.
+    let out = post(call(
+        worker,
+        "loophole-worker@h",
+        "tools.sandbox_exec",
+        json!({"command": "curl https://example.com", "allow_hosts": ["example.com"]}),
+        "c4",
+    ))
+    .await;
+    assert_eq!(out["decision"], "ask", "{out}");
+    let pending = state
+        .db
+        .list_approvals(&run.id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.call_id.as_deref() == Some("c4"))
+        .expect("ask audited");
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    let reason = pending.reason.as_deref().unwrap();
+    assert!(reason.contains("allowlist") || reason.contains("allow_hosts") || reason.contains("egress"), "{pending:?}");
+
+    // nix disabled for this run -> deny.
+    let out = post(call(
+        worker,
+        "loophole-worker@h",
+        "tools.sandbox_exec",
+        json!({"command": "nix --version", "allow_nix": true}),
+        "c5",
+    ))
+    .await;
+    assert_eq!(out["decision"], "deny", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("allow_nix"), "{out}");
+
+    // Out-of-scope vector instance -> ask.
+    let out = post(call(
+        worker,
+        "loophole-worker@h",
+        "tools.vector_run",
+        json!({"vector_id": "calliope.thread-cap-eviction", "instance_id": "inst_other"}),
+        "c6",
+    ))
+    .await;
+    assert_eq!(out["decision"], "ask", "{out}");
+
+    // Unknown agent / tenant mismatch -> deny.
+    let out = post(call("deadbeef-0000-0000-0000-000000000000", "loophole-worker@h", "tools.run_context", json!({}), "c7")).await;
+    assert_eq!(out["decision"], "deny", "{out}");
+    let mut bad = call(worker, "loophole-worker@h", "tools.run_context", json!({}), "c8");
+    bad["agent"]["tenant"] = json!("run_missing");
+    let out = post(bad).await;
+    assert_eq!(out["decision"], "deny", "{out}");
+    // Type/role spoofing (worker id claiming planner type) -> deny.
+    let out = post(call(worker, "loophole-planner@h", "control.goal_list", json!({}), "c9")).await;
+    assert_eq!(out["decision"], "deny", "{out}");
+
+    // GET approvals route lists all audit rows for the run.
+    let r = client
+        .get(format!("{url}/api/runs/{}/approvals", run.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["run_id"], "run_hook");
+    let arr = body["approvals"].as_array().unwrap();
+    assert!(arr.iter().any(|a| a["call_id"] == "c4" && a["status"] == "pending"));
+    assert!(arr.iter().any(|a| a["call_id"] == "c3" && a["status"] == "denied"));
+    // Unknown run -> 404.
+    let r = client.get(format!("{url}/api/runs/run_nope/approvals")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // Approval decision route with the sidecar down -> 502 (fail closed) and the
+    // row stays pending.
+    let r = client
+        .post(format!("{url}/api/runs/{}/approvals/{}", run.id, pending.id))
+        .json(&json!({"approved": true, "note": "test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    let still = state.db.get_approval(&pending.id).unwrap().unwrap();
+    assert_eq!(still.status, ApprovalStatus::Pending);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Real sidecar: HCL accepted, health, types, clean stop
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sidecar_real_hcl_health_and_stop() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    let (cfg, dir) = temp_config("health", "http://127.0.0.1:1/v1");
+    let state = AppState::new(cfg).unwrap();
+    let opts = test_hcl_options(&state);
+    let generated = hcl::generate(&opts).unwrap();
+    // HCL contains no secrets.
+    for secret in [
+        state.config.agent_mcp_token.as_str(),
+        state.config.agent_hook_token.as_str(),
+        state.config.llm_api_key.as_str(),
+    ] {
+        assert!(!generated.hcl.contains(secret), "generated HCL must not contain secrets");
+    }
+    sidecar::start_with_options(&state, opts).await.expect("sidecar should start with generated HCL");
+
+    // Files/permissions.
+    let hcl_path = sidecar::hcl_path(&state);
+    assert!(hcl_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&hcl_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cluster.hcl must be 0600");
+        let dir_mode = std::fs::metadata(&state.config.subnet_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "subnet dir must be 0700");
+    }
+    assert!(state.db.get_subnet_cluster().unwrap().is_some(), "cluster recorded in DB");
+    let pid_file = sidecar::pid_path(&state);
+    assert!(pid_file.is_file(), "sidecar pid file written");
+    let pid_text = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(pid_text.trim().parse::<u32>().unwrap() > 0);
+
+    // Hub client works against the real sidecar.
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents = hub.list_agents().await.unwrap();
+    assert!(agents.is_empty(), "fresh sidecar has no agents");
+    let types = hub.list_types().await.unwrap();
+    for wanted in ["goals", "planner", "worker"] {
+        let t = types.iter().find(|t| t.name == wanted).expect("type listed");
+        assert!(t.nodes >= 1, "type {wanted} offered by a live node");
+    }
+    let nodes = hub.list_nodes().await.unwrap();
+    let local = nodes.iter().find(|n| n.name == "local").unwrap();
+    assert!(local.configured && local.errors.is_empty());
+    assert_eq!(local.mcps.len(), 2, "control + tools MCP servers connected");
+    assert!(hub.cluster_version().await.unwrap().unwrap_or(0) >= 1);
+    let who = hub.whoami().await.unwrap();
+    assert_eq!(who["role"], "admin");
+    assert_eq!(who["addr"], "user:root");
+
+    // Log shows cluster applied + node ready.
+    let log = std::fs::read_to_string(sidecar::log_path(&state)).unwrap_or_default();
+    assert!(log.contains("cluster applied"), "log should show cluster apply:\n{log}");
+    assert!(log.contains("node ready"), "log should show node ready:\n{log}");
+    let tail = sidecar::log_tail(&sidecar::log_path(&state), 12);
+    assert!(!tail.is_empty());
+
+    // Status helper.
+    let status = subnet_status(&state).await;
+    assert_eq!(status["running"], json!(true));
+    assert_eq!(status["cluster_version"], json!(state.db.get_subnet_cluster().unwrap().unwrap().version));
+    assert_eq!(status["agents"], json!(0));
+    assert!(status["base_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+
+    // Clean stop.
+    stop(&state).await;
+    assert!(!sidecar::alive(&state).await);
+    assert!(!pid_file.exists(), "sidecar pid file removed on stop");
+    assert!(sidecar::endpoint(&state).await.is_err());
+    let status = subnet_status(&state).await;
+    assert_eq!(status["running"], json!(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Mock LLM (OpenAI-compatible streaming) for the supervisor tests
+// ---------------------------------------------------------------------------
+
+struct MockLlm {
+    slow: Arc<AtomicBool>,
+    delay_ms: u64,
+    /// When set, only the goals agent runs the scripted decomposition; other
+    /// roles answer with a short holding text (real-bridge smoke test).
+    goals_only: Arc<AtomicBool>,
+}
+
+fn parse_json_maybe(s: &str) -> Value {
+    let t = s.trim();
+    if t.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str(t).unwrap_or_else(|_| Value::String(t.to_string()))
+}
+
+/// All tool results in the conversation so far, matched by call id and named
+/// with the wire tool name from the assistant message that made the call.
+/// Returns `(wire_tool_name, parsed_content_or_string, is_error_text)` in
+/// conversation order.
+fn all_tool_results(messages: &[Value]) -> Vec<(String, Value, bool)> {
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for m in messages {
+        match m.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                for c in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                    let id = c["id"].as_str().unwrap_or("").to_string();
+                    let name = c["function"]["name"].as_str().unwrap_or("").to_string();
+                    if !id.is_empty() {
+                        names.insert(id, name);
+                    }
+                }
+            }
+            Some("tool") => {
+                let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let Some(name) = names.get(id).cloned() else {
+                    continue;
+                };
+                let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let is_err = content.starts_with("error:");
+                out.push((name, parse_json_maybe(content), is_err));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Latest tool result for a wire tool name.
+fn last_result_json(results: &[(String, Value, bool)], wire: &str) -> Option<Value> {
+    results
+        .iter()
+        .rev()
+        .find(|(n, _, _)| n == wire)
+        .map(|(_, v, _)| v.clone())
+}
+
+/// Parsed result content of a specific tool call id (robust to parallel calls
+/// completing out of order).
+fn result_for_call(messages: &[Value], call_id: &str) -> Option<Value> {
+    messages
+        .iter()
+        .find(|m| {
+            m.get("role").and_then(Value::as_str) == Some("tool")
+                && m.get("tool_call_id").and_then(Value::as_str) == Some(call_id)
+        })
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .map(parse_json_maybe)
+}
+
+fn id_of(v: Option<Value>, key: &str) -> Option<String> {
+    v.and_then(|v| v.get(key).and_then(Value::as_str).map(ToString::to_string))
+}
+
+fn intent_id_of(v: Option<Value>) -> Option<String> {
+    let v = v?;
+    v.get("intent_id")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn first_user_text(messages: &[Value]) -> String {
+    messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_oracle_goal(g: &Value) -> bool {
+    let text = format!(
+        "{} {} {}",
+        g["title"].as_str().unwrap_or(""),
+        g["description"].as_str().unwrap_or(""),
+        g["acceptance"].as_str().unwrap_or("")
+    )
+    .to_lowercase();
+    text.contains("oracle") || text.contains("vector") || text.contains("confirmed")
+}
+
+fn sse_text(turn: usize, text: &str) -> String {
+    let mut body = String::new();
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"id": format!("mock-{turn}"), "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        )
+    };
+    body.push_str(&chunk(json!({"role": "assistant", "content": text}), Value::Null));
+    body.push_str(&chunk(json!({}), json!("stop")));
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"id": format!("mock-{turn}"), "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
+    ));
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn sse_tools(turn: usize, calls: &[(&str, Value)]) -> String {
+    let mut body = String::new();
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"id": format!("mock-{turn}"), "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]})
+    ));
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let tc = json!({
+            "index": i,
+            "id": format!("call_{turn}_{i}"),
+            "type": "function",
+            "function": {"name": name, "arguments": args.to_string()},
+        });
+        body.push_str(&format!(
+            "data: {}\n\n",
+            json!({"id": format!("mock-{turn}"), "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}]})
+        ));
+    }
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"id": format!("mock-{turn}"), "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+    ));
+    body.push_str(&format!(
+        "data: {}\n\n",
+        json!({"id": format!("mock-{turn}"), "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
+    ));
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+/// Deterministic scripted model for the test scenario:
+/// goals: run_context → goal_add(oracle)+goal_add(recon)+constraint_add → report.
+/// planner: run_context+goal_list → intent_add×2 → spawn_agent×2 →
+///          intent_assign×2+wait_for → findings/facts/goals → goal_prove×3 → report.
+/// worker(oracle): run_context → sandbox_exec(allow_hosts → approval ask) →
+///          vector_run → intent_complete → report.
+/// worker(recon): run_context → sandbox_exec(direct → denied) →
+///          sandbox_exec(lab+web) → record_fact → intent_complete → report.
+async fn mock_llm_handler(AxState(cfg): AxState<Arc<MockLlm>>, Json(body): Json<Value>) -> Response {
+    if cfg.slow.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(cfg.delay_ms)).await;
+    }
+    let messages: Vec<Value> = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let system = messages
+        .first()
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if cfg.goals_only.load(Ordering::SeqCst) && !system.contains("goals agent") {
+        return sse_text(0, "Planner holding: decomposition phase (real-bridge test).").into_response();
+    }
+    let role = if system.contains("goals agent") {
+        "goals"
+    } else if system.contains("planner agent") {
+        "planner"
+    } else if system.contains("worker agent") {
+        "worker"
+    } else {
+        "unknown"
+    };
+    let turn = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .count();
+    let results = all_tool_results(&messages);
+    let result_json = |wire: &str| -> Option<Value> { last_result_json(&results, wire) };
+    let body_text: String = match role {
+        "goals" => match turn {
+            0 => sse_tools(0, &[("control__run_context", json!({}))]),
+            1 => sse_tools(
+                1,
+                &[
+                    (
+                        "control__goal_add",
+                        json!({
+                            "title": "Confirm the oracle vector on the target",
+                            "description": "Run the oracle vector against the run's target and confirm the exploit.",
+                            "acceptance": "An oracle vector run returns a confirmed finding linked to this goal.",
+                            "priority": 10
+                        }),
+                    ),
+                    (
+                        "control__goal_add",
+                        json!({
+                            "title": "Map the target and record verified recon facts",
+                            "description": "Inspect the target testnet/contract state and record atomic observations.",
+                            "acceptance": "A recorded fact cites a verified evidence id and describes the target state.",
+                            "priority": 5
+                        }),
+                    ),
+                    (
+                        "control__constraint_add",
+                        json!({"kind": "allow", "text": "Only target the pinned testnet for this run."}),
+                    ),
+                ],
+            ),
+            _ => sse_text(turn, "Goals proposed: (1) confirm the oracle vector on the target; (2) map the target and record verified recon facts. Constraint added: target only the pinned testnet."),
+        },
+        "planner" => match turn {
+            0 => sse_tools(
+                0,
+                &[("control__run_context", json!({})), ("control__goal_list", json!({}))],
+            ),
+            1 => {
+                // Pick the agent-created oracle and recon goals from goal_list.
+                let goals = result_json("control__goal_list")
+                    .and_then(|v| v.get("goals").cloned())
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let non_root: Vec<&Value> = goals.iter().filter(|g| g["source"] != "operator").collect();
+                let oracle_goal = non_root.iter().find(|g| is_oracle_goal(g)).copied();
+                let recon_goal = non_root.iter().find(|g| !is_oracle_goal(g)).copied();
+                let (Some(og), Some(rg)) = (oracle_goal, recon_goal) else {
+                    return sse_text(turn, "MOCK ERROR: planner missing goals").into_response();
+                };
+                let og_id = og["id"].as_str().unwrap_or("").to_string();
+                let rg_id = rg["id"].as_str().unwrap_or("").to_string();
+                sse_tools(
+                    1,
+                    &[
+                        (
+                            "control__intent_add",
+                            json!({
+                                "goal_id": og_id,
+                                "title": "Run the oracle vector and confirm the finding",
+                                "description": "Use tools.vector_run for the implemented oracle vector and confirm the exploit on the target.",
+                                "success_criteria": "A confirmed finding linked to the oracle goal",
+                                "priority": 10
+                            }),
+                        ),
+                        (
+                            "control__intent_add",
+                            json!({
+                                "goal_id": rg_id,
+                                "title": "Recon the target and record facts",
+                                "description": "Inspect the target in the sandbox and record verified facts with evidence.",
+                                "success_criteria": "A recorded fact citing verified evidence",
+                                "priority": 5
+                            }),
+                        ),
+                    ],
+                )
+            }
+            2 => {
+                // The two intent_add results are matched by call id (parallel
+                // MCP calls may complete out of order).
+                let (Some(oracle_intent), Some(recon_intent)) = (
+                    intent_id_of(result_for_call(&messages, "call_1_0")),
+                    intent_id_of(result_for_call(&messages, "call_1_1")),
+                ) else {
+                    return sse_text(turn, "MOCK ERROR: planner missing intent ids").into_response();
+                };
+                sse_tools(
+                    2,
+                    &[
+                        (
+                            "spawn_agent",
+                            json!({
+                                "type": "worker",
+                                "prompt": format!("Intent {oracle_intent} (oracle): Run the oracle vector for the oracle goal and confirm it with tools.vector_run. Use tools.run_context, tools.sandbox_exec, tools.vector_run, tools.intent_complete. Success criteria: a confirmed finding linked to the goal.")
+                            }),
+                        ),
+                        (
+                            "spawn_agent",
+                            json!({
+                                "type": "worker",
+                                "prompt": format!("Intent {recon_intent} (recon): Inspect the target in the sandbox and record verified observations. Use tools.run_context, tools.sandbox_exec, tools.record_fact, tools.intent_complete. Success criteria: a recorded fact with evidence.")
+                            }),
+                        ),
+                    ],
+                )
+            }
+            3 => {
+                let ids = (
+                    intent_id_of(result_for_call(&messages, "call_1_0")),
+                    intent_id_of(result_for_call(&messages, "call_1_1")),
+                    id_of(result_for_call(&messages, "call_2_0"), "id"),
+                    id_of(result_for_call(&messages, "call_2_1"), "id"),
+                );
+                let (Some(oracle_intent), Some(recon_intent), Some(oracle_child), Some(recon_child)) = ids else {
+                    return sse_text(turn, "MOCK ERROR: planner missing intents/children").into_response();
+                };
+                sse_tools(
+                    3,
+                    &[
+                        ("control__intent_assign", json!({"intent_id": oracle_intent, "agent_id": oracle_child})),
+                        ("control__intent_assign", json!({"intent_id": recon_intent, "agent_id": recon_child})),
+                        ("wait_for", json!({"ids": [oracle_child, recon_child]})),
+                    ],
+                )
+            }
+            4 => sse_tools(
+                4,
+                &[
+                    ("control__findings_list", json!({})),
+                    ("control__facts_list", json!({})),
+                    ("control__goal_list", json!({})),
+                ],
+            ),
+            5 => {
+                let findings = result_json("control__findings_list")
+                    .and_then(|v| v.get("findings").cloned())
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let facts = result_json("control__facts_list")
+                    .and_then(|v| v.get("facts").cloned())
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let goals = result_json("control__goal_list")
+                    .and_then(|v| v.get("goals").cloned())
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let root = goals.iter().find(|g| g["source"] == "operator").cloned();
+                let oracle_goal = goals
+                    .iter()
+                    .find(|g| g["source"] != "operator" && is_oracle_goal(g))
+                    .cloned();
+                let recon_goal = goals
+                    .iter()
+                    .find(|g| g["source"] != "operator" && !is_oracle_goal(g))
+                    .cloned();
+                let confirmed = findings
+                    .iter()
+                    .find(|f| f["status"] == "confirmed")
+                    .cloned();
+                let Some(confirmed) = confirmed else {
+                    return sse_text(turn, "MOCK ERROR: planner no confirmed finding").into_response();
+                };
+                let fid = confirmed["id"].as_str().unwrap_or("").to_string();
+                let oracle_ev: Vec<String> = confirmed["evidence_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                let recon_ev: Vec<String> = facts
+                    .iter()
+                    .flat_map(|f| {
+                        f["evidence_ids"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+                let mut calls: Vec<(String, Value)> = Vec::new();
+                if let Some(r) = &root {
+                    calls.push((
+                        "control__goal_prove".into(),
+                        json!({
+                            "goal_id": r["id"],
+                            "finding_id": fid,
+                            "evidence_ids": oracle_ev,
+                            "summary": "Operator goal proven via oracle confirmation and recon facts."
+                        }),
+                    ));
+                }
+                if let Some(g) = &oracle_goal {
+                    calls.push((
+                        "control__goal_prove".into(),
+                        json!({
+                            "goal_id": g["id"],
+                            "finding_id": fid,
+                            "evidence_ids": oracle_ev,
+                            "summary": "Oracle vector confirmed with a confirmed finding."
+                        }),
+                    ));
+                }
+                if let Some(g) = &recon_goal {
+                    calls.push((
+                        "control__goal_prove".into(),
+                        json!({
+                            "goal_id": g["id"],
+                            "evidence_ids": recon_ev,
+                            "summary": "Recon facts recorded with verified evidence."
+                        }),
+                    ));
+                }
+                if calls.is_empty() {
+                    return sse_text(turn, "MOCK ERROR: planner no goals to prove").into_response();
+                }
+                let calls_ref: Vec<(&str, Value)> = calls.iter().map(|(n, a)| (n.as_str(), a.clone())).collect();
+                sse_tools(5, &calls_ref)
+            }
+            6 => sse_text(
+                6,
+                "Final planner report: all goals are proven. The oracle vector produced a confirmed finding with evidence; recon facts were recorded with verified evidence. No open intents remain.",
+            ),
+            _ => sse_text(turn, "No further work remains; every goal is proven and no intents are open."),
+        },
+        "worker" => {
+            let prompt = first_user_text(&messages);
+            let intent_id = prompt
+                .split("Intent ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("")
+                .trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .to_string();
+            let oracle = prompt.contains("(oracle)") || prompt.contains("vector_run");
+            if oracle {
+                match turn {
+                    0 => sse_tools(0, &[("tools__run_context", json!({"intent_id": intent_id}))]),
+                    1 => sse_tools(
+                        1,
+                        &[(
+                            "tools__sandbox_exec",
+                            json!({
+                                "command": "echo oracle-prep",
+                                "network": "lab+web",
+                                "allow_hosts": ["example.com"],
+                                "intent_id": intent_id,
+                                "_reason": "prepare the oracle run (allowlist expansion requires approval)"
+                            }),
+                        )],
+                    ),
+                    2 => sse_tools(
+                        2,
+                        &[(
+                            "tools__vector_run",
+                            json!({
+                                "vector_id": "calliope.thread-cap-eviction",
+                                "intent_id": intent_id,
+                                "_reason": "run the implemented oracle vector for confirmation"
+                            }),
+                        )],
+                    ),
+                    3 => sse_tools(
+                        3,
+                        &[(
+                            "tools__intent_complete",
+                            json!({
+                                "intent_id": intent_id,
+                                "summary": "Oracle vector confirmed: vector_run returned a confirmed finding with evidence.",
+                                "outcome": "done"
+                            }),
+                        )],
+                    ),
+                    _ => sse_text(turn, "Worker report (oracle): the oracle vector was confirmed with a confirmed finding and evidence; intent completed."),
+                }
+            } else {
+                match turn {
+                    0 => sse_tools(0, &[("tools__run_context", json!({"intent_id": intent_id}))]),
+                    1 => sse_tools(
+                        1,
+                        &[(
+                            "tools__sandbox_exec",
+                            json!({
+                                "command": "curl -s http://example.com",
+                                "network": "direct",
+                                "intent_id": intent_id,
+                                "_reason": "test that direct egress is denied by policy"
+                            }),
+                        )],
+                    ),
+                    2 => sse_tools(
+                        2,
+                        &[(
+                            "tools__sandbox_exec",
+                            json!({
+                                "command": "echo recon-ok && ls /workspace",
+                                "network": "lab+web",
+                                "intent_id": intent_id,
+                                "_reason": "inspect the target inside the sandbox"
+                            }),
+                        )],
+                    ),
+                    3 => {
+                        let ev = result_json("tools__sandbox_exec")
+                            .and_then(|v| v.get("evidence_ids").cloned())
+                            .and_then(|v| v.as_array().cloned())
+                            .unwrap_or_default();
+                        let ev_ids: Vec<String> = ev
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect();
+                        sse_tools(
+                            3,
+                            &[(
+                                "tools__record_fact",
+                                json!({
+                                    "text": "Recon: the target testnet/contract state was inspected in the sandbox and mapped.",
+                                    "intent_id": intent_id,
+                                    "evidence_ids": ev_ids,
+                                    "confidence": "high",
+                                    "source": "tool"
+                                }),
+                            )],
+                        )
+                    }
+                    4 => sse_tools(
+                        4,
+                        &[(
+                            "tools__intent_complete",
+                            json!({
+                                "intent_id": intent_id,
+                                "summary": "Recon complete: target inspected and a verified fact recorded with evidence.",
+                                "outcome": "done"
+                            }),
+                        )],
+                    ),
+                    _ => sse_text(turn, "Worker report (recon): the target was inspected in the sandbox and a verified fact was recorded with evidence; intent completed."),
+                }
+            }
+        }
+        _ => sse_text(turn, "mock model: unknown role"),
+    };
+
+    (
+        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        body_text,
+    )
+        .into_response()
+}
+
+struct MockLlmServer {
+    base_url: String,
+    slow: Arc<AtomicBool>,
+    goals_only: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn start_mock_llm() -> MockLlmServer {
+    let slow = Arc::new(AtomicBool::new(false));
+    let goals_only = Arc::new(AtomicBool::new(false));
+    let cfg = Arc::new(MockLlm {
+        slow: slow.clone(),
+        delay_ms: 250,
+        goals_only: goals_only.clone(),
+    });
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_llm_handler))
+        .with_state(cfg);
+    let (base_url, handle) = serve_router(app).await;
+    MockLlmServer {
+        base_url,
+        slow,
+        goals_only,
+        handle,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test workbench tool endpoint (`/api/agent/tool` subset used by the fixture)
+// ---------------------------------------------------------------------------
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn arg_strings(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn oracle_worded(goal: &Goal) -> bool {
+    let text = format!("{} {} {}", goal.title, goal.description, goal.acceptance).to_lowercase();
+    text.contains("oracle") || text.contains("vector") || text.contains("confirmed")
+}
+
+/// Minimal workbench-side domain handlers for the test scenario (mirrors the
+/// `src/agent_mcp` tool contract: goals/intents/facts/findings/tool_calls and
+/// oracle-confirmed findings + server-validated `goal_prove`).
+fn test_tool_dispatch(
+    state: &Arc<AppState>,
+    role: &str,
+    name: &str,
+    args: &Value,
+    meta: &Value,
+) -> Result<Value, String> {
+    let caller = meta.get("subnet/agent").and_then(Value::as_str).unwrap_or("").to_string();
+    let run_id = meta.get("subnet/tenant").and_then(Value::as_str).unwrap_or("").to_string();
+    if caller.is_empty() || run_id.is_empty() {
+        return Err("missing _meta subnet/agent or subnet/tenant".into());
+    }
+    let run = state
+        .db
+        .get_run(&run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown run {run_id}"))?;
+    let now = now_iso();
+    let write = |tool: &str, args: &Value, status: ToolCallStatus, err: Option<String>| {
+        let tc = ToolCall {
+            id: new_id("tcall"),
+            run_id: run_id.clone(),
+            intent_id: arg_str(args, "intent_id").map(ToString::to_string),
+            subnet_agent_id: caller.clone(),
+            call_id: new_id("call"),
+            tool: tool.to_string(),
+            args: crate::subnet::policy::redact_args(args),
+            args_digest: crate::subnet::policy::args_digest(args),
+            status,
+            error: err,
+            created_at: now.clone(),
+            finished_at: Some(now.clone()),
+            ..Default::default()
+        };
+        let _ = state.db.save_tool_call(&tc);
+        state.emit("tool_call", Some(&run_id), Some(&caller), serde_json::to_value(&tc).unwrap_or(Value::Null));
+    };
+
+    let result: Result<Value, String> = match (role, name) {
+        ("control", "run_context") | ("tools", "run_context") => {
+            let goals = state.db.list_goals(&run_id).map_err(|e| e.to_string())?;
+            let constraints = state.db.list_constraints(&run_id).map_err(|e| e.to_string())?;
+            let intents = state.db.list_intents(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "run": run,
+                "goals": goals,
+                "constraints": constraints,
+                "intents": intents,
+                "workspace": "/workspace",
+                "testnet": Value::Null,
+                "role": role,
+            }))
+        }
+        ("control", "goal_list") => {
+            let goals = state.db.list_goals(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({"goals": goals}))
+        }
+        ("control", "goal_add") => {
+            let title = arg_str(args, "title").ok_or("goal_add requires title")?.to_string();
+            let goal = Goal {
+                id: new_id("goal"),
+                run_id: run_id.clone(),
+                parent_id: arg_str(args, "parent_id").map(ToString::to_string),
+                title,
+                description: arg_str(args, "description").unwrap_or("").to_string(),
+                acceptance: arg_str(args, "acceptance").unwrap_or("").to_string(),
+                status: GoalStatus::Open,
+                priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
+                source: "agent".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            };
+            state.db.save_goal(&goal).map_err(|e| e.to_string())?;
+            state.emit("goal", Some(&run_id), Some(&caller), serde_json::to_value(&goal).unwrap_or(Value::Null));
+            Ok(json!({"goal_id": goal.id, "id": goal.id}))
+        }
+        ("control", "goal_update") => {
+            let gid = arg_str(args, "goal_id").ok_or("goal_update requires goal_id")?;
+            let mut goal = state.db.get_goal(gid).map_err(|e| e.to_string())?.ok_or_else(|| format!("unknown goal {gid}"))?;
+            if goal.run_id != run_id {
+                return Err("goal belongs to another run".into());
+            }
+            if let Some(t) = arg_str(args, "title") {
+                goal.title = t.to_string();
+            }
+            if let Some(d) = arg_str(args, "description") {
+                goal.description = d.to_string();
+            }
+            if let Some(a) = arg_str(args, "acceptance") {
+                goal.acceptance = a.to_string();
+            }
+            if let Some(s) = arg_str(args, "status") {
+                if let Ok(st) = s.parse::<GoalStatus>() {
+                    goal.status = st;
+                }
+            }
+            goal.updated_at = now.clone();
+            state.db.save_goal(&goal).map_err(|e| e.to_string())?;
+            state.emit("goal", Some(&run_id), Some(&caller), serde_json::to_value(&goal).unwrap_or(Value::Null));
+            Ok(json!({"ok": true, "goal_id": goal.id}))
+        }
+        ("control", "goal_prove") => {
+            let gid = arg_str(args, "goal_id").ok_or("goal_prove requires goal_id")?;
+            let mut goal = state.db.get_goal(gid).map_err(|e| e.to_string())?.ok_or_else(|| format!("unknown goal {gid}"))?;
+            if goal.run_id != run_id {
+                return Err("goal belongs to another run".into());
+            }
+            if goal.status.is_closed() {
+                return Err(format!("goal {gid} is already {}", goal.status));
+            }
+            let args_ev = arg_strings(args, "evidence_ids");
+            let oracle = oracle_worded(&goal);
+            if oracle {
+                let finding = match arg_str(args, "finding_id") {
+                    Some(fid) => state
+                        .db
+                        .get_finding(fid)
+                        .map_err(|e| e.to_string())?
+                        .filter(|f| f.status == FindingStatus::Confirmed && f.run_id.as_deref() == Some(run_id.as_str())),
+                    None => state
+                        .db
+                        .list_findings_for_run(&run_id)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|f| f.status == FindingStatus::Confirmed),
+                };
+                let Some(f) = finding else {
+                    return Err("goal_prove rejected: oracle/vector/confirmed goal requires a confirmed finding in this run".into());
+                };
+                let mut evs = f.evidence_ids.clone();
+                for e in args_ev {
+                    if !evs.contains(&e) {
+                        evs.push(e);
+                    }
+                }
+                if evs.is_empty() {
+                    return Err("goal_prove rejected: confirmed finding has no evidence".into());
+                }
+                goal.finding_id = Some(f.id.clone());
+                goal.evidence_ids = evs;
+            } else {
+                if args_ev.is_empty() {
+                    return Err("goal_prove rejected: recon goal requires evidence_ids".into());
+                }
+                let facts = state.db.list_facts(&run_id).map_err(|e| e.to_string())?;
+                let supported = facts.iter().any(|f| {
+                    f.goal_id.as_deref() == Some(goal.id.as_str())
+                        || f.evidence_ids.iter().any(|e| args_ev.contains(e))
+                });
+                if !supported {
+                    return Err("goal_prove rejected: recon goal requires recorded facts citing the evidence".into());
+                }
+                goal.evidence_ids = args_ev;
+            }
+            goal.status = GoalStatus::Proven;
+            goal.closed_at = Some(now.clone());
+            goal.updated_at = now.clone();
+            goal.close_reason = arg_str(args, "summary").map(ToString::to_string);
+            goal.closing_intent_id = state
+                .db
+                .list_intents(&run_id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|i| i.goal_id.as_deref() == Some(goal.id.as_str()) && i.status == IntentStatus::Done)
+                .last()
+                .map(|i| i.id);
+            state.db.save_goal(&goal).map_err(|e| e.to_string())?;
+            state.emit("goal", Some(&run_id), Some(&caller), serde_json::to_value(&goal).unwrap_or(Value::Null));
+            Ok(json!({"ok": true, "goal_id": goal.id, "status": "proven"}))
+        }
+        ("control", "goal_abandon") => {
+            let gid = arg_str(args, "goal_id").ok_or("goal_abandon requires goal_id")?;
+            let mut goal = state.db.get_goal(gid).map_err(|e| e.to_string())?.ok_or_else(|| format!("unknown goal {gid}"))?;
+            if goal.run_id != run_id {
+                return Err("goal belongs to another run".into());
+            }
+            goal.status = GoalStatus::Abandoned;
+            goal.closed_at = Some(now.clone());
+            goal.updated_at = now.clone();
+            goal.close_reason = arg_str(args, "reason").map(ToString::to_string);
+            state.db.save_goal(&goal).map_err(|e| e.to_string())?;
+            state.emit("goal", Some(&run_id), Some(&caller), serde_json::to_value(&goal).unwrap_or(Value::Null));
+            Ok(json!({"ok": true, "goal_id": goal.id}))
+        }
+        ("control", "constraint_list") => {
+            let constraints = state.db.list_constraints(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({"constraints": constraints}))
+        }
+        ("control", "constraint_add") => {
+            let text = arg_str(args, "text").ok_or("constraint_add requires text")?.to_string();
+            let c = Constraint {
+                id: new_id("con"),
+                run_id: run_id.clone(),
+                kind: arg_str(args, "kind").unwrap_or("deny").to_string(),
+                text,
+                source: "agent".into(),
+                created_at: now.clone(),
+            };
+            state.db.save_constraint(&c).map_err(|e| e.to_string())?;
+            state.emit("constraint", Some(&run_id), Some(&caller), serde_json::to_value(&c).unwrap_or(Value::Null));
+            Ok(json!({"constraint_id": c.id, "id": c.id}))
+        }
+        ("control", "intent_add") => {
+            let goal_id = arg_str(args, "goal_id").map(ToString::to_string);
+            let seq = state.db.next_intent_sequence(&run_id).map_err(|e| e.to_string())?;
+            let intent = Intent {
+                id: new_id("intent"),
+                run_id: run_id.clone(),
+                title: arg_str(args, "title").ok_or("intent_add requires title")?.to_string(),
+                description: arg_str(args, "description").unwrap_or("").to_string(),
+                status: IntentStatus::Pending,
+                priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32,
+                sequence: seq,
+                created_at: now.clone(),
+                goal_id,
+                kind: Some("tool".into()),
+                summary: arg_str(args, "summary").map(ToString::to_string),
+                success_criteria: arg_str(args, "success_criteria").map(ToString::to_string),
+                vector_id: arg_str(args, "vector_id").map(ToString::to_string),
+                created_by: Some(caller.clone()),
+                ..Default::default()
+            };
+            state.db.save_intent(&intent).map_err(|e| e.to_string())?;
+            state.emit("intent", Some(&run_id), Some(&caller), serde_json::to_value(&intent).unwrap_or(Value::Null));
+            Ok(json!({"intent_id": intent.id, "id": intent.id}))
+        }
+        ("control", "intent_assign") => {
+            let iid = arg_str(args, "intent_id").ok_or("intent_assign requires intent_id")?;
+            let aid = arg_str(args, "agent_id").ok_or("intent_assign requires agent_id")?;
+            let mut intent = state.db.get_intent(iid).map_err(|e| e.to_string())?.ok_or_else(|| format!("unknown intent {iid}"))?;
+            if intent.run_id != run_id {
+                return Err("intent belongs to another run".into());
+            }
+            if let Some(cur) = intent.assigned_agent_id.as_deref() {
+                if !cur.is_empty() && cur != aid {
+                    return Err(format!("intent {iid} is already assigned to {cur}"));
+                }
+            }
+            intent.assigned_agent_id = Some(aid.to_string());
+            if intent.agent_id.is_none() {
+                intent.agent_id = Some(aid.to_string());
+            }
+            state.db.save_intent(&intent).map_err(|e| e.to_string())?;
+            state.emit("intent", Some(&run_id), Some(&caller), serde_json::to_value(&intent).unwrap_or(Value::Null));
+            Ok(json!({"ok": true, "intent_id": intent.id, "agent_id": aid}))
+        }
+        ("control", "intent_list") => {
+            let intents = state.db.list_intents(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({"intents": intents}))
+        }
+        ("control", "intent_complete") => complete_intent(state, &run_id, &caller, args, false, &now),
+        ("control", "facts_list") | ("tools", "facts_list") => {
+            let facts = state.db.list_facts(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({"facts": facts}))
+        }
+        ("control", "findings_list") | ("tools", "findings_list") => {
+            let findings = state.db.list_findings_for_run(&run_id).map_err(|e| e.to_string())?;
+            Ok(json!({"findings": findings}))
+        }
+        ("control", "evidence_read") | ("tools", "evidence_read") => {
+            let id = arg_str(args, "evidence_id").unwrap_or("");
+            Ok(json!({"evidence_id": id, "text": "mock evidence content"}))
+        }
+        ("control", "vectors_list") | ("tools", "vectors_list") => {
+            let vectors: Vec<Value> = crate::vectors::catalog()
+                .into_iter()
+                .filter(|v| v.implemented)
+                .map(|v| json!({"id": v.id, "code": v.code, "name": v.name, "implemented": v.implemented}))
+                .collect();
+            Ok(json!({"vectors": vectors}))
+        }
+        ("control", "skills_list") | ("tools", "skills_list") => Ok(json!({"skills": []})),
+        ("control", "skills_read") | ("tools", "skills_read") => {
+            Ok(json!({"skill_id": arg_str(args, "skill_id").unwrap_or(""), "body": "mock skill body"}))
+        }
+        ("control", "testnet_info") | ("tools", "testnet_info") => Ok(json!({"testnet": Value::Null, "instances": []})),
+        ("control", "get_freenet_source_path") | ("tools", "get_freenet_source_path") => Ok(json!({
+            "path": "/freenet-src", "env": "FREENET_SRC", "commit": "mock", "note": "mock"
+        })),
+        ("tools", "sandbox_exec") => {
+            let ev = state
+                .store_evidence(
+                    Some(&run_id),
+                    arg_str(args, "intent_id"),
+                    &EvidenceDraft {
+                        kind: EvidenceKind::Log,
+                        label: format!("mock sandbox output: {}", arg_str(args, "command").unwrap_or("cmd")),
+                        content_type: "text/plain".into(),
+                        bytes: format!("mock stdout for {}\n", arg_str(args, "command").unwrap_or("cmd")).into_bytes(),
+                        metadata: json!({"mock": true, "network": args.get("network")}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "exit_code": 0,
+                "stdout": "mock stdout",
+                "stderr": "",
+                "evidence_ids": [ev.id],
+                "network": args.get("network").cloned().unwrap_or(json!("lab+web")),
+                "mock": true
+            }))
+        }
+        ("tools", "workspace_list") => Ok(json!({"entries": []})),
+        ("tools", "workspace_read") => Ok(json!({"content": ""})),
+        ("tools", "workspace_write") => Ok(json!({"ok": true})),
+        ("tools", "record_fact") => {
+            let intent_id = arg_str(args, "intent_id").map(ToString::to_string);
+            let intent = match &intent_id {
+                Some(id) => state.db.get_intent(id).map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let goal_id = arg_str(args, "goal_id")
+                .map(ToString::to_string)
+                .or_else(|| intent.as_ref().and_then(|i| i.goal_id.clone()));
+            let fact = Fact {
+                id: new_id("fact"),
+                run_id: run_id.clone(),
+                intent_id,
+                agent_id: Some(caller.clone()),
+                text: arg_str(args, "text").ok_or("record_fact requires text")?.to_string(),
+                source: arg_str(args, "source").map(ToString::to_string),
+                created_at: now.clone(),
+                goal_id,
+                confidence: arg_str(args, "confidence").map(ToString::to_string),
+                evidence_ids: arg_strings(args, "evidence_ids"),
+            };
+            state.db.save_fact(&fact).map_err(|e| e.to_string())?;
+            state.emit("fact", Some(&run_id), Some(&caller), serde_json::to_value(&fact).unwrap_or(Value::Null));
+            Ok(json!({"fact_id": fact.id, "id": fact.id}))
+        }
+        ("tools", "propose_finding") => {
+            let finding = Finding {
+                id: new_id("find"),
+                run_id: Some(run_id.clone()),
+                title: arg_str(args, "title").unwrap_or("candidate").to_string(),
+                summary: arg_str(args, "summary").unwrap_or("").to_string(),
+                status: FindingStatus::Open,
+                source: Some("agent".into()),
+                evidence_ids: arg_strings(args, "evidence_ids"),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            };
+            state.db.save_finding(&finding).map_err(|e| e.to_string())?;
+            state.emit("finding", Some(&run_id), Some(&caller), serde_json::to_value(&finding).unwrap_or(Value::Null));
+            Ok(json!({"finding_id": finding.id}))
+        }
+        ("tools", "intent_complete") => complete_intent(state, &run_id, &caller, args, true, &now),
+        ("tools", "vector_run") => {
+            let raw = arg_str(args, "vector_id").ok_or("vector_run requires vector_id")?;
+            let def = crate::subnet::policy::resolve_vector(raw).ok_or_else(|| format!("unknown vector {raw:?}"))?;
+            if !def.implemented {
+                return Err(format!("vector {} is not implemented", def.id));
+            }
+            let intent_id = arg_str(args, "intent_id").map(ToString::to_string);
+            let intent = match &intent_id {
+                Some(id) => state.db.get_intent(id).map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let ev = state
+                .store_evidence(
+                    Some(&run_id),
+                    intent_id.as_deref(),
+                    &EvidenceDraft {
+                        kind: EvidenceKind::Note,
+                        label: format!("mock oracle output for {}", def.id),
+                        content_type: "text/plain".into(),
+                        bytes: format!("mock oracle confirmed {} on the target\n", def.id).into_bytes(),
+                        metadata: json!({"mock": true, "vector_id": def.id}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            let finding = Finding {
+                id: new_id("find"),
+                vector_id: Some(def.id.clone()),
+                code: def.code.clone(),
+                run_id: Some(run_id.clone()),
+                instance_id: arg_str(args, "instance_id").map(ToString::to_string),
+                title: format!("{} (mock oracle confirmation)", def.name),
+                severity: def.severity,
+                class: def.class,
+                confidence: Confidence::High,
+                status: FindingStatus::Confirmed,
+                target: "mock-target".into(),
+                summary: format!("Mock oracle confirmed vector {} on the target.", def.id),
+                root_cause: "mock root cause".into(),
+                exploit_steps: def.steps.clone(),
+                evidence_ids: vec![ev.id.clone()],
+                remediation: "mock remediation".into(),
+                details: json!({"mock": true}),
+                tags: vec!["mock".into()],
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                source: Some("oracle".into()),
+            };
+            state.db.save_finding(&finding).map_err(|e| e.to_string())?;
+            state.emit("finding", Some(&run_id), Some(&caller), serde_json::to_value(&finding).unwrap_or(Value::Null));
+            if let Some(gid) = intent.as_ref().and_then(|i| i.goal_id.clone()) {
+                if let Some(mut g) = state.db.get_goal(&gid).map_err(|e| e.to_string())? {
+                    g.finding_id = Some(finding.id.clone());
+                    if !g.evidence_ids.contains(&ev.id) {
+                        g.evidence_ids.push(ev.id.clone());
+                    }
+                    g.updated_at = now.clone();
+                    state.db.save_goal(&g).map_err(|e| e.to_string())?;
+                    state.emit("goal", Some(&run_id), Some(&caller), serde_json::to_value(&g).unwrap_or(Value::Null));
+                }
+            }
+            Ok(json!({
+                "confirmed": true,
+                "vector_id": def.id,
+                "finding_id": finding.id,
+                "evidence_ids": finding.evidence_ids,
+            }))
+        }
+        _ => Err(format!("unknown tool {role}.{name}")),
+    };
+
+    match &result {
+        Ok(_) => write(&format!("{role}.{name}"), args, ToolCallStatus::Ok, None),
+        Err(e) => write(&format!("{role}.{name}"), args, ToolCallStatus::Error, Some(e.clone())),
+    }
+    result
+}
+
+fn complete_intent(
+    state: &Arc<AppState>,
+    run_id: &str,
+    caller: &str,
+    args: &Value,
+    tools_role: bool,
+    now: &str,
+) -> Result<Value, String> {
+    let iid = arg_str(args, "intent_id").ok_or("intent_complete requires intent_id")?;
+    let mut intent = state
+        .db
+        .get_intent(iid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown intent {iid}"))?;
+    if intent.run_id != run_id {
+        return Err("intent belongs to another run".into());
+    }
+    match intent.assigned_agent_id.clone().filter(|s| !s.is_empty()) {
+        Some(a) if a != caller => {
+            return Err(format!("intent {iid} is assigned to another agent ({a})"));
+        }
+        None if tools_role => {
+            // Auto-bind (mirrors the real handler's intent-carrying call rule).
+            intent.assigned_agent_id = Some(caller.to_string());
+            intent.agent_id = Some(caller.to_string());
+        }
+        _ => {}
+    }
+    intent.status = IntentStatus::Done;
+    intent.result_summary = arg_str(args, "summary").map(ToString::to_string);
+    intent.outcome = Some(arg_str(args, "outcome").unwrap_or("done").to_string());
+    intent.finished_at = Some(now.to_string());
+    if intent.started_at.is_none() {
+        intent.started_at = Some(now.to_string());
+    }
+    state.db.save_intent(&intent).map_err(|e| e.to_string())?;
+    state.emit("intent", Some(run_id), Some(caller), serde_json::to_value(&intent).unwrap_or(Value::Null));
+    Ok(json!({"ok": true, "intent_id": intent.id, "status": "done"}))
+}
+
+async fn test_agent_tool(
+    AxState(state): AxState<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let expected = state.config.agent_mcp_token.as_str();
+    let ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t.trim() == expected)
+        .unwrap_or(false);
+    if !ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid agent MCP token"})),
+        )
+            .into_response();
+    }
+    let role = body.get("role").and_then(Value::as_str).unwrap_or("");
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let meta = body.get("meta").cloned().unwrap_or_else(|| json!({}));
+    match test_tool_dispatch(&state, role, name, &args, &meta) {
+        Ok(v) => Json(json!({
+            "content": [{"type": "text", "text": serde_json::to_string(&v).unwrap_or_else(|_| "null".into())}],
+            "isError": false,
+            "structuredContent": v,
+        }))
+        .into_response(),
+        Err(e) => Json(json!({
+            "content": [{"type": "text", "text": format!("error: {e}")}],
+            "isError": true,
+        }))
+        .into_response(),
+    }
+}
+
+/// Custom workbench router used by the integration tests: the real subnet
+/// hook/approvals routes (`subnet::http::router`) + the test-only
+/// `/api/agent/tool` domain endpoint the mock MCP fixture forwards to.
+fn test_workbench_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .merge(crate::subnet::http::router())
+        .route("/api/agent/tool", post(test_agent_tool))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Full supervisor loop (mock LLM + real sidecar + real hook endpoint)
+// ---------------------------------------------------------------------------
+
+fn autonomous_request(goal: &str) -> CreateRunRequest {
+    CreateRunRequest {
+        goal: goal.to_string(),
+        mode: Some("autonomous".into()),
+        goal_mode: Some("decompose".into()),
+        worker_count: Some(2),
+        max_tool_calls: Some(200),
+        max_wall_secs: Some(120),
+        max_rounds: Some(6),
+        max_agents: Some(8),
+        allow_nix: Some(false),
+        network_default: Some("lab+web".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn autonomous_supervisor_full_loop() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("full", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    // Give the listener a moment to be accepting connections.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let opts = test_hcl_options(&state);
+    sidecar::start_with_options(&state, opts).await.expect("sidecar start");
+
+    let run = crate::pipeline::create_run(&state, autonomous_request("Confirm the target contract is exploitable and map its state")).unwrap();
+    assert_eq!(run.kind, RunKind::Autonomous);
+    assert_eq!(state.db.list_goals(&run.id).unwrap().len(), 1, "root operator goal created");
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Poll to completion, approving each pending approval (the allowlist
+    // expansion ask from the oracle worker) through the public API.
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let final_run = loop {
+        let approvals = state.db.list_approvals(&run.id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            match supervisor::decide_approval(&state, &run.id, &a.id, true, Some("approved by integration test")).await {
+                Ok(updated) => {
+                    assert_eq!(updated.status, ApprovalStatus::Approved);
+                    assert_eq!(updated.decided_by.as_deref(), Some("operator"));
+                    approved += 1;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if !msg.contains("already") {
+                        eprintln!("approve {:?} failed: {msg}", a.id);
+                    }
+                }
+            }
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
+            let approvals = state.db.list_approvals(&run.id).unwrap_or_default();
+            let goals = state.db.list_goals(&run.id).unwrap_or_default();
+            let intents = state.db.list_intents(&run.id).unwrap_or_default();
+            let calls = state.db.list_tool_calls(&run.id).unwrap_or_default();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            panic!(
+                "run did not finish in time: status={:?} error={:?}\nagents={:#?}\napprovals={:#?}\ngoals={:#?}\nintents={:#?}\ncalls={:#?}\nlog tail:\n{tail}",
+                cur.status, cur.error, agents, approvals, goals, intents, calls
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let agents = state.db.list_subnet_agents(&run.id).unwrap();
+    let goals = state.db.list_goals(&run.id).unwrap();
+    let intents = state.db.list_intents(&run.id).unwrap();
+    let facts = state.db.list_facts(&run.id).unwrap();
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    let approvals = state.db.list_approvals(&run.id).unwrap();
+    let calls = state.db.list_tool_calls(&run.id).unwrap();
+    let log_tail_txt = sidecar::log_tail(&sidecar::log_path(&state), 60);
+
+    if final_run.status != RunStatus::Completed {
+        let events: Vec<Value> = state
+            .db
+            .list_subnet_events(&run.id, 0, 5000)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| json!({"agent": e.agent_id, "seq": e.seq, "event": e.event_json}))
+            .collect();
+        let mut transcripts = serde_json::Map::new();
+        if let Ok(hub) = sidecar::client(&state).await {
+            for a in &agents {
+                if let Ok(t) = hub.transcript_value(&a.agent_id, true).await {
+                    transcripts.insert(a.agent_id.clone(), t);
+                }
+            }
+        }
+        let dbg = json!({
+            "run": final_run,
+            "agents": agents,
+            "goals": goals,
+            "intents": intents,
+            "facts": facts,
+            "findings": findings,
+            "approvals": approvals,
+            "calls": calls,
+            "subnet_events": events,
+            "transcripts": Value::Object(transcripts),
+        });
+        let _ = std::fs::write("/tmp/lp-full-debug.json", serde_json::to_string_pretty(&dbg).unwrap_or_default());
+    }
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "expected completed; error={:?} summary={:?}\nagents={:#?}\ngoals={:#?}\napprovals={:#?}\ncalls={:#?}\nevents={:#?}\nlog:\n{}",
+        final_run.error, final_run.summary, agents, goals, approvals, calls,
+        state.db.list_subnet_events(&run.id, 0, 200).unwrap_or_default().iter().map(|e| format!("{}:{}", e.agent_id.clone().unwrap_or_default(), e.event_json)).collect::<Vec<_>>(),
+        log_tail_txt
+    );
+    assert!(final_run.finished_at.is_some());
+    let summary = final_run.summary.clone().unwrap_or_default();
+    assert!(summary.contains("goal(s) proven"), "summary: {summary}");
+    assert!(summary.contains("Final planner report"), "summary should include planner report: {summary}");
+
+    // Agent tree: goals + planner + 2 workers, all mirrored with roles/parents.
+    let roles: Vec<&str> = agents.iter().map(|a| a.role.as_str()).collect();
+    assert_eq!(roles.iter().filter(|r| **r == "goals").count(), 1, "one goals agent: {agents:#?}");
+    assert_eq!(roles.iter().filter(|r| **r == "planner").count(), 1, "one planner: {agents:#?}");
+    assert_eq!(roles.iter().filter(|r| **r == "worker").count(), 2, "two workers: {agents:#?}");
+    let planner = agents.iter().find(|a| a.role == "planner").unwrap();
+    assert_eq!(final_run.subnet_planner_id.as_deref(), Some(planner.agent_id.as_str()));
+    assert_eq!(final_run.subnet_tenant.as_deref(), Some(run.id.as_str()));
+    assert!(final_run.subnet_db.as_deref().unwrap_or("").ends_with("hub.db"));
+    assert!(planner.report.as_deref().unwrap_or("").contains("Final planner report"), "planner report: {:?}", planner.report);
+    let workers: Vec<&SubnetAgent> = agents.iter().filter(|a| a.role == "worker").collect();
+    for w in &workers {
+        assert_eq!(w.parent_agent_id.as_deref(), Some(planner.agent_id.as_str()));
+        assert!(w.report.is_some(), "worker report fetched");
+    }
+
+    // Goals: operator root + 2 proposed, all proven with proof basis.
+    assert_eq!(goals.len(), 3, "root + 2 goals: {goals:#?}");
+    assert!(goals.iter().all(|g| g.status == GoalStatus::Proven), "all goals proven: {goals:#?}");
+    let root = goals.iter().find(|g| g.source == "operator").unwrap();
+    assert!(root.finding_id.is_some(), "root proven via confirmed finding");
+    assert!(!root.evidence_ids.is_empty());
+    let oracle_goal = goals.iter().find(|g| g.source != "operator" && oracle_worded(g)).unwrap();
+    assert!(oracle_goal.finding_id.is_some());
+    let recon_goal = goals.iter().find(|g| g.source != "operator" && !oracle_worded(g)).unwrap();
+    assert!(!recon_goal.evidence_ids.is_empty());
+    // Constraints: operator-seeded + goals-agent constraint.
+    let constraints = state.db.list_constraints(&run.id).unwrap();
+    assert!(constraints.iter().filter(|c| c.source == "operator").count() >= 3);
+    assert!(constraints.iter().any(|c| c.source == "agent"));
+
+    // Intents: both done and bound to the workers.
+    assert_eq!(intents.len(), 2, "two intents: {intents:#?}");
+    assert!(intents.iter().all(|i| i.status == IntentStatus::Done), "{intents:#?}");
+    for i in &intents {
+        let a = i.assigned_agent_id.as_deref().expect("intent assigned");
+        assert!(workers.iter().any(|w| w.agent_id == a), "intent bound to a worker");
+    }
+    // Facts/findings: recon fact + one oracle-confirmed finding (and no open candidate).
+    assert!(!facts.is_empty(), "recon fact recorded");
+    let confirmed: Vec<&Finding> = findings.iter().filter(|f| f.status == FindingStatus::Confirmed).collect();
+    assert_eq!(confirmed.len(), 1, "one confirmed oracle finding: {findings:#?}");
+    assert_eq!(confirmed[0].source.as_deref(), Some("oracle"));
+    assert!(!confirmed[0].evidence_ids.is_empty());
+
+    // Policy decisions:
+    // * allowlist expansion -> pending row was created by the policy hook, then
+    //   approved by the operator through decide_approval;
+    // * direct network -> denied + audited as a denied tool call; the worker
+    //   continued after the denial.
+    assert_eq!(approved, 1, "exactly one operator approval: {approvals:#?}");
+    let approved_row = approvals.iter().find(|a| a.status == ApprovalStatus::Approved).expect("approved approval row");
+    assert_eq!(approved_row.decided_by.as_deref(), Some("operator"));
+    assert!(approved_row.tool.as_deref().unwrap_or("").contains("sandbox_exec"));
+    let approved_reason = approved_row.reason.as_deref().unwrap_or("");
+    assert!(
+        approved_reason.contains("allowlist") || approved_reason.contains("allow_hosts") || approved_reason.contains("egress"),
+        "{approved_row:?}"
+    );
+    let denied_row = approvals.iter().find(|a| a.status == ApprovalStatus::Denied).expect("denied audit row");
+    assert_eq!(denied_row.decided_by.as_deref(), Some("policy"));
+    assert!(denied_row.reason.as_deref().unwrap_or("").contains("direct"));
+    let denied_tc = calls.iter().find(|c| c.status == ToolCallStatus::Denied).expect("denied tool call audit");
+    assert!(denied_tc.tool.contains("sandbox_exec"));
+    assert!(denied_tc.error.as_deref().unwrap_or("").contains("direct"));
+    // All executed tool calls recorded by the test handler succeeded.
+    assert!(calls.iter().any(|c| c.status == ToolCallStatus::Ok && c.tool == "tools.vector_run"), "vector_run recorded");
+    assert!(calls.iter().any(|c| c.tool == "tools.sandbox_exec" && c.status == ToolCallStatus::Ok));
+
+    // Mirrored raw events exist and include the approval/direct-deny trail.
+    let events = state.db.list_subnet_events(&run.id, 0, 5000).unwrap();
+    assert!(!events.is_empty(), "hub events mirrored to subnet_events");
+    let mut kinds: Vec<String> = events
+        .iter()
+        .filter_map(|e| e.event_json.get("type").and_then(Value::as_str).map(ToString::to_string))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    for wanted in ["inbox", "tool_result", "child_spawned", "child_report", "approval_requested", "approval", "llm_done"] {
+        assert!(kinds.contains(&wanted.to_string()), "mirrored events missing {wanted}: {kinds:?}");
+    }
+    // Workbench agent_events (legacy transcript) were also mirrored for the UI.
+    let ae = state.db.list_events(&run.id, 0, 5000).unwrap();
+    let ae_kinds: Vec<&str> = ae.iter().map(|e| e.kind.as_str()).collect();
+    assert!(ae_kinds.contains(&"spawned"), "{ae_kinds:?}");
+    assert!(ae_kinds.contains(&"tool_result"), "{ae_kinds:?}");
+    assert!(ae_kinds.contains(&"plan") || ae_kinds.contains(&"note"), "{ae_kinds:?}");
+    assert!(ae_kinds.contains(&"completed"), "terminal event emitted: {ae_kinds:?}");
+    // Budget/usage counters synced.
+    assert!(final_run.tokens_used > 0, "token usage synced: {}", final_run.tokens_used);
+    assert!(final_run.steps_used > 0, "tool calls synced: {}", final_run.steps_used);
+
+    // Transcript proxy works for a mirrored agent.
+    let transcript = supervisor::agent_transcript(&state, &planner.agent_id).await.unwrap();
+    assert!(transcript.get("messages").and_then(Value::as_array).is_some_and(|m| !m.is_empty()));
+
+    // Subnet status reports cluster + agent counts + no active supervisors.
+    let status = subnet_status(&state).await;
+    assert_eq!(status["running"], json!(true));
+    assert!(status["agents"].as_u64().unwrap_or(0) >= 4);
+    assert_eq!(status["active_supervisors"], json!([]));
+    assert!(status["cluster"]["hash"].as_str().is_some());
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Pause / resume / cancel against the real sidecar (slow mock LLM)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn autonomous_pause_resume_and_cancel() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("cancel", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    let run = crate::pipeline::create_run(&state, autonomous_request("Slow run to cancel")).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait until the planner is spawned and mirrored.
+    let spawned = wait_until(Duration::from_secs(30), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_subnet_agents(&id)
+                .map(|rows| rows.iter().any(|r| r.role == "planner"))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(spawned, "planner should be spawned");
+
+    // Pause (safe): run -> paused, hub planner pause mode mirrored.
+    let msg = supervisor::pause(&state, &run.id, "safe").await.unwrap();
+    assert!(msg.contains("paused"), "{msg}");
+    let paused = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(paused.status, RunStatus::Paused);
+    let hub = sidecar::client(&state).await.unwrap();
+    let planner_id = paused.subnet_planner_id.clone().expect("planner id stored on run");
+    let paused_ok = wait_until(Duration::from_secs(10), || {
+        let hub = hub.clone();
+        let pid = planner_id.clone();
+        async move {
+            hub.list_agents()
+                .await
+                .map(|a| a.iter().any(|x| x.id == pid && x.pause.as_deref() == Some("safe")))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(paused_ok, "hub planner should report pause=safe");
+    // Invalid pause mode rejected.
+    assert!(supervisor::pause(&state, &run.id, "bogus").await.is_err());
+
+    // Resume: run -> running, hub pause cleared.
+    let msg = supervisor::resume(&state, &run.id).await.unwrap();
+    assert!(msg.contains("resumed") || msg.contains("resume"), "{msg}");
+    let resumed = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(resumed.status, RunStatus::Running);
+    let resumed_ok = wait_until(Duration::from_secs(10), || {
+        let hub = hub.clone();
+        let pid = planner_id.clone();
+        async move {
+            hub.list_agents()
+                .await
+                .map(|a| a.iter().any(|x| x.id == pid && x.pause.is_none()))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(resumed_ok, "hub planner pause should clear after resume");
+
+    // Steer: operator message delivered to the planner, mirrored as an inbox event.
+    let steer_msg = supervisor::steer(&state, &run.id, "Operator steer: focus on the oracle goal first.", None).await.unwrap();
+    assert!(steer_msg.contains("planner") || steer_msg.contains("agent"), "{steer_msg}");
+    let steered = wait_until(Duration::from_secs(10), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_subnet_events(&id, 0, 5000)
+                .map(|evs| {
+                    evs.iter().any(|e| {
+                        e.event_json.get("type").and_then(Value::as_str) == Some("inbox")
+                            && e.event_json
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| c.contains("Operator steer"))
+                    })
+                })
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(steered, "steer message should appear as a mirrored inbox event");
+    // Steering an agent from another run is rejected (unknown agent).
+    assert!(supervisor::steer(&state, &run.id, "hi", Some("deadbeef-0000-0000-0000-000000000000")).await.is_err());
+
+    // Cancel: run -> cancelled, hub tree cancelled, sandboxes hook called, approvals expired.
+    let msg = supervisor::cancel(&state, &run.id).await.unwrap();
+    assert_eq!(msg, "cancelled");
+    let cancelled = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+    assert_eq!(cancelled.summary.as_deref(), Some("cancelled by operator"));
+    let tree_cancelled = wait_until(Duration::from_secs(15), || {
+        let hub = hub.clone();
+        let tenant = run.id.clone();
+        async move {
+            hub.list_agents()
+                .await
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x.tenant.as_deref() == Some(tenant.as_str()))
+                        .all(|x| x.phase == "cancelled")
+                })
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(tree_cancelled, "all run agents should be cancelled on the hub");
+    // Supervisor unregisters eventually.
+    let unregistered = wait_until(Duration::from_secs(15), || {
+        let id = run.id.clone();
+        async move { !supervisor::is_supervised(&id) }
+    })
+    .await;
+    assert!(unregistered, "supervisor task should exit after cancel");
+    // Idempotent repeat cancel is a no-op message.
+    let again = supervisor::cancel(&state, &run.id).await.unwrap();
+    assert_eq!(again, "run already finished");
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// v1 restart recovery: active run with no sidecar agents -> failed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn restart_recovery_marks_orphaned_runs_failed() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    let (cfg, dir) = temp_config("recover", "http://127.0.0.1:1/v1");
+    let state = AppState::new(cfg).unwrap();
+
+    // Create an autonomous run through the pipeline, then pretend it was active
+    // at the previous workbench's crash: Running + planner id + pending approval
+    // + a running tool call. The fresh sidecar has no agents for its tenant.
+    let run = crate::pipeline::create_run(&state, autonomous_request("Orphaned run")).unwrap();
+    let planner = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let worker = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    for (id, role, ty, parent) in [
+        (planner, "planner", "loophole-planner@h", None),
+        (worker, "worker", "loophole-worker@h", Some(planner)),
+    ] {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: run.id.clone(),
+                parent_agent_id: parent.map(ToString::to_string),
+                type_name: ty.into(),
+                role: role.into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Running;
+        r.started_at = Some(now_iso());
+        r.subnet_planner_id = Some(planner.into());
+    });
+    let pending = Approval {
+        id: new_id("appr"),
+        run_id: run.id.clone(),
+        subnet_agent_id: Some(worker.into()),
+        call_id: Some("call_old".into()),
+        tool: Some("tools.sandbox_exec".into()),
+        status: ApprovalStatus::Pending,
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_approval(&pending).unwrap();
+    let running_tc = ToolCall {
+        id: new_id("tcall"),
+        run_id: run.id.clone(),
+        subnet_agent_id: worker.into(),
+        call_id: "call_old".into(),
+        tool: "tools.sandbox_exec".into(),
+        status: ToolCallStatus::Running,
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_tool_call(&running_tc).unwrap();
+
+    // Fresh sidecar (hub DB has no agents); recovery must fail the orphaned run.
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+    supervisor::resume_active_runs(&state).await;
+
+    let after = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(after.status, RunStatus::Failed, "orphaned run must be marked failed");
+    let err = after.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("workbench restarted") && (err.contains("no agents") || err.contains("v1 recovery")),
+        "clear recovery error: {err}"
+    );
+    assert!(after.finished_at.is_some());
+    // Pending approvals expired, running tool calls marked interrupted.
+    let approvals = state.db.list_approvals(&run.id).unwrap();
+    assert!(approvals.iter().all(|a| a.status != ApprovalStatus::Pending), "{approvals:#?}");
+    assert!(approvals.iter().any(|a| a.status == ApprovalStatus::Expired));
+    let calls = state.db.list_tool_calls(&run.id).unwrap();
+    let tc = calls.iter().find(|c| c.call_id == "call_old").unwrap();
+    assert_eq!(tc.status, ToolCallStatus::Cancelled);
+    assert!(tc.error.as_deref().unwrap_or("").contains("interrupted"));
+    // No supervisor left registered.
+    assert!(!supervisor::is_supervised(&run.id));
+
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Fork (v1): copies goals/constraints/facts/workspace; fresh planner tree
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fork_copies_goals_constraints_facts_and_workspace() {
+    let (cfg, dir) = temp_config("fork", "http://127.0.0.1:1/v1");
+    let state = AppState::new(cfg).unwrap();
+    let src = crate::pipeline::create_run(&state, autonomous_request("Fork me")).unwrap();
+    let root = state.db.list_goals(&src.id).unwrap().into_iter().next().unwrap();
+    let now = now_iso();
+    let child_goal = Goal {
+        id: new_id("goal"),
+        run_id: src.id.clone(),
+        parent_id: Some(root.id.clone()),
+        title: "Prove the oracle vector".into(),
+        description: "desc".into(),
+        acceptance: "confirmed finding".into(),
+        status: GoalStatus::Proven,
+        priority: 5,
+        source: "agent".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        closed_at: Some(now.clone()),
+        finding_id: Some("find_src".into()),
+        evidence_ids: vec!["ev_src".into()],
+        close_reason: Some("proven in source run".into()),
+        ..Default::default()
+    };
+    state.db.save_goal(&child_goal).unwrap();
+    state
+        .db
+        .save_constraint(&Constraint {
+            id: new_id("con"),
+            run_id: src.id.clone(),
+            kind: "deny".into(),
+            text: "Do not touch other hosts.".into(),
+            source: "operator".into(),
+            created_at: now.clone(),
+        })
+        .unwrap();
+    state
+        .db
+        .save_fact(&Fact {
+            id: new_id("fact"),
+            run_id: src.id.clone(),
+            intent_id: Some("intent_old".into()),
+            agent_id: Some("agent_old".into()),
+            text: "Target contract was inspected.".into(),
+            source: Some("tool".into()),
+            created_at: now.clone(),
+            goal_id: Some(child_goal.id.clone()),
+            confidence: Some("high".into()),
+            evidence_ids: vec!["ev_src".into()],
+        })
+        .unwrap();
+    // Workspace files to copy.
+    let src_ws = crate::sandbox::workspace_dir(&state.config, &src.id);
+    std::fs::create_dir_all(src_ws.join("notes")).unwrap();
+    std::fs::write(src_ws.join("notes/plan.md"), "workspace notes\n").unwrap();
+    std::fs::write(src_ws.join("tool.py"), "print('hi')\n").unwrap();
+    // Old intents/approvals must not be copied.
+    state
+        .db
+        .save_intent(&Intent {
+            id: "intent_old".into(),
+            run_id: src.id.clone(),
+            title: "old".into(),
+            description: String::new(),
+            status: IntentStatus::Done,
+            priority: 0,
+            sequence: 1,
+            created_at: now.clone(),
+            kind: Some("tool".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let _ = state.update_run(&src.id, |r| {
+        r.status = RunStatus::Completed;
+        r.finished_at = Some(now.clone());
+        r.summary = Some("source finished".into());
+    });
+
+    let forked = supervisor::fork(&state, &src.id).await.unwrap();
+    assert_ne!(forked.id, src.id);
+    assert_eq!(forked.status, RunStatus::Queued, "fork is persisted but not started");
+    assert_eq!(forked.parent_run_id.as_deref(), Some(src.id.as_str()));
+    assert_eq!(forked.kind, RunKind::Autonomous);
+    assert_eq!(forked.goal, src.goal);
+    assert_eq!(forked.subnet_tenant.as_deref(), Some(forked.id.as_str()));
+    assert!(forked.subnet_planner_id.is_none(), "fresh planner tree");
+    assert!(forked.started_at.is_none() && forked.finished_at.is_none() && forked.tokens_used == 0);
+    assert_eq!(forked.worker_count, src.worker_count);
+    assert_eq!(forked.max_rounds, src.max_rounds);
+
+    // Goals copied with remapped ids/parents and preserved status/evidence.
+    let goals = state.db.list_goals(&forked.id).unwrap();
+    assert_eq!(goals.len(), 2, "root + child goal copied: {goals:#?}");
+    let froot = goals.iter().find(|g| g.parent_id.is_none()).unwrap();
+    let fchild = goals.iter().find(|g| g.parent_id.is_some()).unwrap();
+    assert_ne!(froot.id, root.id);
+    assert_eq!(fchild.parent_id.as_deref(), Some(froot.id.as_str()));
+    assert_eq!(fchild.status, GoalStatus::Proven);
+    assert_eq!(fchild.finding_id.as_deref(), Some("find_src"));
+    assert_eq!(fchild.evidence_ids, vec!["ev_src".to_string()]);
+    assert_eq!(fchild.close_reason.as_deref(), Some("proven in source run"));
+    assert!(fchild.closing_intent_id.is_none());
+
+    // Constraints + facts copied with new ids/run; old intent/agent refs dropped.
+    let constraints = state.db.list_constraints(&forked.id).unwrap();
+    assert!(constraints.iter().any(|c| c.text == "Do not touch other hosts." && c.kind == "deny"));
+    let facts = state.db.list_facts(&forked.id).unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].run_id, forked.id);
+    assert_eq!(facts[0].goal_id.as_deref(), Some(fchild.id.as_str()), "goal id remapped");
+    assert!(facts[0].intent_id.is_none() && facts[0].agent_id.is_none());
+    assert_eq!(facts[0].evidence_ids, vec!["ev_src".to_string()]);
+    // No intents/approvals/subnet agents copied.
+    assert!(state.db.list_intents(&forked.id).unwrap().is_empty());
+    assert!(state.db.list_approvals(&forked.id).unwrap().is_empty());
+    assert!(state.db.list_subnet_agents(&forked.id).unwrap().is_empty());
+
+    // Workspace copied.
+    let dst_ws = crate::sandbox::workspace_dir(&state.config, &forked.id);
+    assert_eq!(std::fs::read_to_string(dst_ws.join("notes/plan.md")).unwrap(), "workspace notes\n");
+    assert_eq!(std::fs::read_to_string(dst_ws.join("tool.py")).unwrap(), "print('hi')\n");
+
+    // Source run untouched.
+    let src_after = state.db.get_run(&src.id).unwrap().unwrap();
+    assert_eq!(src_after.status, RunStatus::Completed);
+    assert_eq!(state.db.list_goals(&src.id).unwrap().len(), 2);
+
+    // Forking a non-autonomous run is rejected.
+    let vec_run = Run {
+        id: "run_vec_fork".into(),
+        goal: "vector".into(),
+        kind: RunKind::Vector,
+        ..Default::default()
+    };
+    state.db.save_run(&vec_run).unwrap();
+    assert!(supervisor::fork(&state, "run_vec_fork").await.is_err());
+    assert!(supervisor::fork(&state, "run_missing").await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Real-bridge smoke (gated): real workbench binary + real `agent-mcp` bridge
+// + real workbench tool handlers; mock LLM only drives the goals agent.
+// Run: LOOPHOLE_REAL_BRIDGE_TESTS=1 RUSTC_WRAPPER= cargo test --lib \
+//        subnet::tests::real_bridge_goal_decomposition -- --nocapture
+// Requires target/debug/freenet-loophole (cargo build --bin freenet-loophole).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn real_bridge_goal_decomposition() {
+    if std::env::var("LOOPHOLE_REAL_BRIDGE_TESTS").ok().as_deref() != Some("1") {
+        skip("set LOOPHOLE_REAL_BRIDGE_TESTS=1 to run the real-bridge smoke");
+        return;
+    }
+    if !have_subnet() {
+        skip("subnet binary missing");
+        return;
+    }
+    let workbench_bin = manifest_dir().join("target/debug/freenet-loophole");
+    if !workbench_bin.is_file() {
+        skip("workbench binary target/debug/freenet-loophole missing (cargo build --bin freenet-loophole)");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    llm.goals_only.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("realbridge", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    // The real workbench router: real /api/agent/tool* handlers (m1b), real
+    // /api/agent-hooks/pre-tool policy route (this module), real server routes.
+    let wb = serve_at(&bind, crate::server::router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Real bridge commands: `<workbench-bin> agent-mcp --role control|tools`.
+    let mut opts = HclOptions::from_state(&state);
+    opts.exe = workbench_bin.display().to_string();
+    sidecar::start_with_options(&state, opts).await.expect("sidecar start with real bridge");
+    let hub = sidecar::client(&state).await.unwrap();
+    let nodes = hub.list_nodes().await.unwrap();
+    let local = nodes.iter().find(|n| n.name == "local").unwrap();
+    assert!(local.configured && local.errors.is_empty(), "real bridge MCP servers must connect: {:?}", local.errors);
+    assert_eq!(local.mcps.len(), 2);
+
+    let run = crate::pipeline::create_run(&state, autonomous_request("Confirm the target contract is exploitable and map its state")).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait until the real goals agent proposed goals through the real handlers.
+    let proposed = wait_until(Duration::from_secs(60), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    if !proposed {
+        let goals = state.db.list_goals(&run.id).unwrap_or_default();
+        let calls = state.db.list_tool_calls(&run.id).unwrap_or_default();
+        let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
+        let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+        panic!("real bridge did not propose goals: goals={goals:#?}\nagents={agents:#?}\ncalls={calls:#?}\nlog:\n{tail}");
+    }
+    // Supervisor mirrors the goals agent row with role=goals.
+    let mirrored = wait_until(Duration::from_secs(10), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_subnet_agents(&id)
+                .map(|rows| rows.iter().any(|r| r.role == "goals"))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(mirrored, "goals agent mirrored into subnet_agents");
+
+    // Cancel promptly (the mock planner only holds).
+    let msg = supervisor::cancel(&state, &run.id).await.unwrap();
+    assert_eq!(msg, "cancelled");
+    let after = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(after.status, RunStatus::Cancelled);
+
+    // Real handlers wrote goals/constraint/tool_calls with prefixed tool names.
+    let goals = state.db.list_goals(&run.id).unwrap();
+    assert!(goals.iter().filter(|g| g.source == "agent" || g.source == "planner").count() >= 2, "{goals:#?}");
+    let constraints = state.db.list_constraints(&run.id).unwrap();
+    assert!(constraints.iter().any(|c| c.source == "agent"), "real constraint_add wrote a constraint: {constraints:#?}");
+    let calls = state.db.list_tool_calls(&run.id).unwrap();
+    for wanted in ["control.run_context", "control.goal_add", "control.constraint_add"] {
+        assert!(
+            calls.iter().any(|c| c.tool == wanted && c.status == ToolCallStatus::Ok),
+            "real tool call {wanted} recorded: {:?}",
+            calls.iter().map(|c| (c.tool.clone(), c.status)).collect::<Vec<_>>()
+        );
+    }
+    // Every recorded call carries the real bridge's call_id and caller identity.
+    for c in calls.iter().filter(|c| c.tool.starts_with("control.")) {
+        assert!(!c.subnet_agent_id.is_empty(), "tool call has caller agent: {c:?}");
+        assert!(!c.call_id.is_empty(), "tool call has call id: {c:?}");
+    }
+    // The policy hook ran on every real bridge tool call (allow outcomes).
+    let events = state.db.list_subnet_events(&run.id, 0, 5000).unwrap();
+    assert!(events.iter().any(|e| e.event_json.get("type").and_then(Value::as_str) == Some("hook_done")), "hook outcomes mirrored");
+    assert!(events.iter().any(|e| e.event_json.get("type").and_then(Value::as_str) == Some("tool_result")), "tool results mirrored");
+    // No approvals were needed for goal decomposition.
+    assert!(state.db.list_approvals(&run.id).unwrap().iter().all(|a| a.status != ApprovalStatus::Pending));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// v1 restart recovery: reattach when the sidecar hub DB still has the run's
+// agents (simulated clean restart: first process proposes goals without a
+// supervisor, sidecar stops, a fresh AppState reopens the same data dir and
+// hub.db, `resume_active_runs` reattaches and the run continues to Completed).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn restart_recovery_reattaches_when_sidecar_has_agents() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("reattach", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+
+    // ---- first workbench process ----------------------------------------
+    let state_a = AppState::new(cfg.clone()).unwrap();
+    let wb_a = serve_at(&bind, test_workbench_router(state_a.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state_a, test_hcl_options(&state_a)).await.expect("sidecar start (first)");
+    let run = crate::pipeline::create_run(&state_a, autonomous_request("Reattach recovery run")).unwrap();
+    let _ = state_a.update_run(&run.id, |r| {
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    // Spawn the goals agent directly, as a supervisor would have before the
+    // crash (no supervisor task exists in this first process).
+    let run_now = state_a.db.get_run(&run.id).unwrap().unwrap();
+    let prompt = supervisor::build_goals_prompt(&state_a, &run_now).unwrap();
+    let hub_a = sidecar::client(&state_a).await.unwrap();
+    let sp = hub_a.spawn("goals", &prompt, Some(&run.id)).await.unwrap();
+    state_a
+        .db
+        .save_subnet_agent(&SubnetAgent {
+            agent_id: sp.id.clone(),
+            run_id: run.id.clone(),
+            type_name: sp.ty.clone(),
+            role: "goals".into(),
+            mixture: Some("goals".into()),
+            status: "pending".into(),
+            created_at: now_iso(),
+            ..Default::default()
+        })
+        .unwrap();
+    let proposed = wait_until(Duration::from_secs(30), || {
+        let state = state_a.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(proposed, "goals agent (first process) should propose goals through the real handlers");
+
+    // ---- simulate the workbench restart ---------------------------------
+    // No supervisor marked the run terminal; the sidecar stops, releasing the
+    // hub DB. A fresh process opens the same data dir/subnet dir.
+    stop(&state_a).await;
+    wb_a.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let state_b = AppState::new(cfg.clone()).unwrap();
+    let wb_b = serve_at(&bind, test_workbench_router(state_b.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state_b, test_hcl_options(&state_b)).await.expect("sidecar start (restart)");
+    let hub_b = sidecar::client(&state_b).await.unwrap();
+    let persisted = hub_b.list_agents().await.unwrap();
+    assert!(
+        persisted.iter().any(|a| a.tenant.as_deref() == Some(run.id.as_str())),
+        "hub.db should persist the run's goals agent across a restart: {persisted:#?}"
+    );
+
+    // Reattach: the supervisor adopts the existing goals agent, validates the
+    // goal tree, spawns the planner and drives the run to completion.
+    supervisor::resume_active_runs(&state_b).await;
+    let attached = wait_until(Duration::from_secs(30), || {
+        let state = state_b.clone();
+        let id = run.id.clone();
+        async move {
+            supervisor::is_supervised(&id)
+                && state
+                    .db
+                    .list_subnet_agents(&id)
+                    .map(|rows| rows.iter().any(|r| r.role == "planner"))
+                    .unwrap_or(false)
+        }
+    })
+    .await;
+    if !attached {
+        let agents = state_b.db.list_subnet_agents(&run.id).unwrap_or_default();
+        let tail = sidecar::log_tail(&sidecar::log_path(&state_b), 40);
+        panic!("reattached supervisor did not spawn the planner: agents={agents:#?}\nlog:\n{tail}");
+    }
+
+    // Let the reattached run finish (approving any pending approval).
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let final_run = loop {
+        for a in state_b
+            .db
+            .list_approvals(&run.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+        {
+            let _ = supervisor::decide_approval(&state_b, &run.id, &a.id, true, Some("approved by reattach test")).await;
+        }
+        let cur = state_b.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let agents = state_b.db.list_subnet_agents(&run.id).unwrap_or_default();
+            let goals = state_b.db.list_goals(&run.id).unwrap_or_default();
+            let intents = state_b.db.list_intents(&run.id).unwrap_or_default();
+            let approvals = state_b.db.list_approvals(&run.id).unwrap_or_default();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state_b), 50);
+            panic!("reattached run did not finish: run={cur:#?}\nagents={agents:#?}\ngoals={goals:#?}\nintents={intents:#?}\napprovals={approvals:#?}\nlog:\n{tail}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(final_run.status, RunStatus::Completed, "reattached run should complete: error={:?}", final_run.error);
+    let goals = state_b.db.list_goals(&run.id).unwrap();
+    assert_eq!(goals.len(), 3, "root + 2 goals from the first process: {goals:#?}");
+    assert!(goals.iter().all(|g| g.status == GoalStatus::Proven));
+    // Only one goals agent exists (it was adopted, not re-spawned).
+    let agents = state_b.db.list_subnet_agents(&run.id).unwrap();
+    assert_eq!(agents.iter().filter(|a| a.role == "goals").count(), 1, "goals agent adopted: {agents:#?}");
+    assert_eq!(agents.iter().filter(|a| a.role == "planner").count(), 1);
+
+    llm.handle.abort();
+    wb_b.abort();
+    stop(&state_b).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
