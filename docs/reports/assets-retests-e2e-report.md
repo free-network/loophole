@@ -96,9 +96,24 @@ Backup of the pre-restart live data directory (taken after a clean stop of the o
 sidecar, with the live Freenet node on :7509 untouched):
 
 - `/home/maciej/freenet-rev/freenet-loophole-data-backup-20261226-191246`
-  (141 MB copy of `data/`: `loophole.db` + WAL/SHM, `evidence/`, `artifacts/`, `runs/`,
-  `subnet/` incl. `cluster.hcl` + `hub.db` + tokens, `testnets/`, `reports/`, `states/`,
-  `freenet-source/`, `crate-cache/`, `sandbox-doctor/`).
+  (141 MB copy of `data/` taken before the restart: `loophole.db` + WAL/SHM, `evidence/`,
+  `artifacts/`, `runs/`, `subnet/` incl. `cluster.hcl` + `hub.db` + tokens, `testnets/`,
+  `reports/`, `states/`, `freenet-source/`, `crate-cache/`, `sandbox-doctor/`).
+- **Full clean start after verification** (final state): the workbench was stopped together with
+  its sidecar and lab testnet nodes (the live Freenet node on :7509 stayed untouched), and the
+  **entire `data/` directory** — including the E2E captures/fixed version, the live E2E finding and
+  retests, the autonomous reverse-worker runs, evidence (530 blobs), 39 runs, 56 findings,
+  7 assets / 13 versions / 4 deployments / 2 retests, 12 artifacts, 37 subnet agent rows, the old
+  hub DB/HCL/tokens and testnet directories — was moved without remainder into
+  `/home/maciej/freenet-rev/freenet-loophole-data-backup-full-20261226-192738` (161 MB; verified
+  present: `loophole.db`, `subnet/{hub.db,cluster.hcl,agent-mcp.token}`, `contract-assets/`,
+  `runs/run_c14d98d5ec50`, `runs/run_f2c5c4f0d469`). `data/` was then recreated from an empty
+  state by the new release binary (`serve --testnet --peers 2`): fresh `data/` (8.4 MB) with
+  0 runs / 0 findings / 0 evidence / 0 reports / 0 retests / 0 deployments / 0 subnet agents,
+  the 7 seeded preset assets (11 preset versions), 11 preset artifacts, 30 skills,
+  auto-generated fresh subnet/admin/MCP/hook tokens, a fresh hub DB/HCL (cluster version 1,
+  0 agents) and a fresh primary lab testnet `tn_9de28298190b` (1 gateway + 2 peers). Live
+  server PID 1360659, sidecar PID 1360798; live Freenet node on :7509 (PID 4957) untouched.
 
 Clean start with the new binary (`serve --testnet --peers 2`, log `/tmp/loophole-serve.log`,
 PID 1347342): health ok, fresh `primary` lab testnet `tn_7d142f2b2f78` running (1 gateway +
@@ -272,7 +287,11 @@ LOOPHOLE_FIXED_WASM=/tmp/calliope-fixed-thread.wasm \
 | `run_f2c5c4f0d469` (autonomous, final) | **completed** | reverse worker + oracle worker, 4 facts, confirmed `finding_50dbe118d6e5` linked to `asset_calliope_thread`, goal proven |
 | `run_c14d98d5ec50` (previous session's E2E) | completed | preserved through backup/restart |
 
-Live data after all work: backup at
-`/home/maciej/freenet-rev/freenet-loophole-data-backup-20261226-191246`; workbench running on
-`http://127.0.0.1:8787` (release binary built 19:20, PID 1354908) with the `primary` lab testnet
-`tn_395ac8ba1163` running and the regenerated sidecar cluster (version 15) active.
+Live data after all work: the full pre-clean data directory is preserved at
+`/home/maciej/freenet-rev/freenet-loophole-data-backup-full-20261226-192738` (161 MB, 39 runs /
+56 findings / 530 evidence blobs / 7 assets / 13 versions / 4 deployments / 2 retests; the
+earlier `...data-backup-20261226-191246` snapshot is also kept). The workbench was then started
+**fully clean** from an empty data directory: `http://127.0.0.1:8787` (release binary built
+19:20, PID 1360659), fresh `primary` lab testnet `tn_9de28298190b`, fresh sidecar cluster
+version 1 (0 agents), 7 seeded assets (11 preset versions), 30 skills, 45/44 tools, and zero
+runs/findings/evidence/retests/reports.
