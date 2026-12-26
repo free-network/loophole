@@ -5,8 +5,10 @@ directory per skill with a `SKILL.md` (YAML frontmatter + Markdown body), and is
 server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-loophole skills list|show`).
 
 Status at 2026-12-26: **25 skills** — 18 vector/host/recon/control skills covering every `skill:`
-referenced by `src/vectors.rs` (30 vectors: 6 Calliope findings, 9 Radica findings, 9 host vectors, 6
-negative controls), plus 7 workflow skills.
+referenced by `src/vectors.rs` (30 catalog vectors: 6 Calliope findings, 9 Radica findings, 9 host
+advisories, 6 negative controls; **21 executable** — all contract findings, the three Radica client-fold
+findings and the negative controls). The 9 host entries are catalog-only advisories (no executable
+host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 7 workflow skills.
 
 ## Index
 
@@ -19,26 +21,26 @@ negative controls), plus 7 workflow skills.
 | `calliope-board-metadata-spoof` | calliope | FDA-C-06 `calliope.board-metadata-spoof` | Unauthenticated `bump=2^40` metadata hijack and `replies=u32::MAX` freeze; no in-band restore. |
 | `calliope-thread-seq-freeze` | calliope | FDA-C-07 `calliope.thread-first-put-seq-freeze` | Fresh-install `seq=2^32` freezes normal appends; not reachable via update (N-03). |
 | `calliope-board-pin-join` | control | FDA-N-02 `control.board-pin-join` | Negative control: pin merge is a commutative max-join on `(at_ms, pinned)`; pin replay disproven. |
-| `radica-handle-backdating` | radica | FDA-R-01 `radica.handle-backdate`; FDA-R-08 `radica.handles-fold-trust` | Four winning @handle cases (bootstrap `ts=1`, in-window `victim_ts-1`, equal-ts key grind, stale tie); Tier-2 fallback; FDA-R-08 fold-trust defense-in-depth (no remote bypass). |
+| `radica-handle-backdating` | radica | FDA-R-01 `radica.handle-backdate`; FDA-R-08 `radica.handles-fold-trust` | Four winning @handle cases (bootstrap `ts=1`, in-window `victim_ts-1`, equal-ts key grind, stale tie); Tier-2 fallback; FDA-R-08 executable fold-trust vector with a forged attestation (defense-in-depth, no remote bypass). |
 | `radica-future-dated-divergence` | radica | FDA-R-02 `radica.feed-future-divergence` | Future-dated non-owner comments accepted on first PUT, dropped on update; 500-comment cap lock; log class too. |
 | `radica-shared-log-fill` | radica | FDA-R-03 `radica.log-shared-fill` | 10,000 free legacy entries fill a shared log; `log is full` blocks claims/attestations; Tier-2 attacker wins. |
 | `radica-feed-legacy-pow` | radica | FDA-R-05 `radica.feed-legacy-pow-bypass` | New `v=None` comments/likes skip 12-bit PoW; free writes, cap filling, legacy eviction. |
 | `radica-feed-legacy-comment-replay` | radica | FDA-R-05B `radica.feed-legacy-comment-replay` | Owner-less legacy comment message replays across feeds on a matching `post_id`; v3/likes controls. |
 | `radica-log-dm-acl` | radica | FDA-R-06 `radica.log-dm-acl` | No DM/room write ACL; non-participant writes; 10k-cap eviction; corrects the "pkB is owner" claim (owner=None). |
-| `radica-room-takeover` | radica | FDA-R-07 `radica.room-takeover` | Self-declared `private_room` descriptor in the open room log → attacker becomes creator, victims encrypt future messages under an attacker-chosen key. |
-| `radica-client-integrity` | radica | FDA-R-09 `radica.chat-delete-local` | Inbox `chat_delete`/`chat_burn` handler honors any author and removes local cached messages (code-confirmed/likely, Low). |
+| `radica-room-takeover` | radica | FDA-R-07 `radica.room-takeover` | Executable: self-declared `private_room` descriptor in the open room log → attacker becomes creator (real vendored client fold), victims encrypt future messages under an attacker-chosen key. |
+| `radica-client-integrity` | radica | FDA-R-09 `radica.chat-delete-local` | Executable handler-level: inbox `chat_delete`/`chat_burn` branch honors any author and removes local cached messages (Low; full browser runtime not booted). |
 | `radica-feed-legacy-profile` | control | FDA-R-04 `control.feed-legacy-profile` | Negative control: `enc_pub` is signed in `profile/v3`; historical `v2` rejected; stale doc comment. |
-| `freenet-host-trust` | host | FDA-H-01..H-09 | Host write state machine, first-install asymmetry, StateAndDelta drop, coalescing, dedup/anti-entropy, update_validates, related state, init queue, ordering, web boundary. |
+| `freenet-host-trust` | host | FDA-H-01..H-09 (advisories, catalog-only) | Host write state machine, first-install asymmetry, StateAndDelta drop, coalescing, dedup/anti-entropy, update_validates, related state, init queue, ordering, web boundary. Documented as versioned advisories in `docs/ADVISORIES.md`; not executable findings. |
 | `freenet-contract-recon` | recon | FDA-N-01/N-03/N-04/N-05 | Contract identification, thread merge parity, update-seq control, blob immutability, web signature/version controls. |
 | `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; disk and port hygiene; never 7509. |
 | `freenet-contract-state-engineering` | workflow | — | Params/key derivations, canonical CBOR/JSON layouts, post ids, signatures, PoW, harnesses and manual updates. |
-| `freenet-vector-catalog` | workflow | — | Catalog map (27 vectors), classes/flags, coverage audit, how to add/change vectors and skills. |
+| `freenet-vector-catalog` | workflow | — | Catalog map (30 vectors, 21 executable), classes/flags, coverage audit, how to add/change vectors and skills. |
 | `loophole-pipeline-usage` | workflow | — | Runs, intents, agents, events, deterministic/LLM planning, pause/resume/cancel/fork, budgets, reports. |
 | `evidence-and-findings` | workflow | — | Evidence roles/capture, finding model, confirmation gate, false-positive handling, review. |
 | `exploit-report-authoring` | workflow | — | Generate/review md/json/csv reports: scope, per-finding detail, evidence manifest, disproven leads, remediation. |
 | `mcp-and-api-driving` | workflow | — | REST/SSE/CLI and MCP JSON-RPC driving for external agents; tools, polling, safety, reload. |
 
-### Vector-to-skill mapping (all 30 catalog entries)
+### Vector-to-skill mapping (all 30 catalog entries; host rows are catalog-only advisories)
 
 `src/vectors.rs` is authoritative; this appendix shows where each vector is taught. Negative controls are
 marked; `implemented` is the catalog flag, not a proof status.
@@ -198,7 +200,8 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
 
 - **Calliope C-07 / control N-03:** confirmed only via direct `validate_state` + fresh PUT on a private
   node (Low severity); no automated runner (`implemented: false`). Host first-install asymmetry is the
-  enabler.
+  enabler. (The lesson is now executed as a generic host-gap check; the C-07 vector itself stays
+  catalog-only.)
 - **Calliope C-03:** fresh-install only; clean nodes already hosting the real state reject forged incoming
   tombstones. Do not overstate.
 - **Calliope C-01/C-02/C-04/C-06:** proven on real WASM + private nodes; severities in the catalog vs
@@ -206,19 +209,25 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
   High, C-07 Low/Medium-Low. Skills note the FINDINGS rating; re-check the catalog at report time.
 - **Radica R-02:** node evidence is for feed first-PUT/update; the log-contract variant is code-derived
   (same `validate`/`merge_at` split) rather than a separate node run in this pass.
-- **Radica R-06:** confirmed by script + real wasm/private node, `implemented: false`; client UI effects of
-  injected entries are not fully tested (folds may filter by author). The "pkB is owner" sub-claim is
-  wrong (`owner=None`, both participants need PoW) — corrected in the skill and catalog.
-- **Radica R-07 (Critical):** proven with real `roomFold.js`, real `PrivateRoomManager`/`crypto.ts`, real
-  `log.wasm` + private node; the browser UI itself was not launched and the native/non-River key-swap path
-  is the one exercised. Future messages only (past messages stay protected).
-- **Radica R-08:** code-confirmed defense-in-depth only; no remote bypass found (shipped callers verify
-  before folding). Covered in `radica-handle-backdating`.
-- **Radica R-09:** code-confirmed/likely; end-to-end persistence (log refresh vs local cache) not
-  reproduced; no dedicated evidence artifact in this pass. Covered in `radica-client-integrity`.
-- **Host FDA-H-01..H-09:** code-proven (plus target evidence for H-01); no live testnet replay was run by
-  the host audit. H-09 is a code review (no browser test). Treat host vectors as design-risk/enabler
-  evidence, not live exploits.
+- **Radica R-06:** executable (`radica.log-dm-acl`); client UI effects of injected entries are not fully
+  tested (folds may filter by author). The "pkB is owner" sub-claim is wrong (`owner=None`, both
+  participants need PoW) — corrected in the skill and catalog.
+- **Radica R-07 (Critical):** executable vector (`radica.room-takeover`); runs the real vendored client
+  modules (`assets/radica-client/`, Radica @ `1f02a0d1`) in Node and a fresh room log + victim inbox log on
+  the testnet. The browser UI itself is not launched and the native/non-River key-swap path is the one
+  exercised. Future messages only (past messages stay protected).
+- **Radica R-08:** executable vector (`radica.handles-fold-trust`); real vendored `foldHandles` accepts a
+  forged `handle_attest` from a trusted issuer author (invalid signature, no PoW), while the victim wins
+  without it. Defense-in-depth only — shipped callers verify before folding, no remote bypass found.
+  Covered in `radica-handle-backdating`.
+- **Radica R-09:** executable handler-level vector (`radica.chat-delete-local`); the exact
+  `chat_delete`/`chat_burn` branch from the vendored `ui/src/freenet.ts:1935-1942` runs against a
+  localStorage stub and proves an attacker-authored entry removes a victim message. Full browser
+  persistence (IndexedDB/logStore) is not booted; rated Low. Covered in `radica-client-integrity`.
+- **Host FDA-H-01..H-09:** published as versioned **advisories** in `docs/ADVISORIES.md`
+  (`research/host/FINDINGS.md` has the full trust model); code-proven (plus target evidence for H-01) and
+  not loaded into findings. H-09 is a code review (no browser test). Treat them as design-risk/enabler
+  guidance for the host version you actually run, not live exploits.
 - **Known stale text (outside this write scope, flag for the catalog owner):** `src/presets.rs` comments
   still mention the disproven thread State replacement and the legacy profile `enc_pub` claim, and
   `src/vectors.rs` `control.board-pin-join`/`control.feed-legacy-profile` descriptions were updated late —

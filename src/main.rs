@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Initialize the data directory, built-in contract artifacts and demo seed data.
+    /// Initialize the data directory and built-in contract artifacts (no findings are imported).
     Init,
     /// Serve the web UI, REST API, SSE and MCP endpoint.
     Serve {
@@ -66,6 +66,11 @@ enum Cmd {
         #[arg(long)]
         no_report: bool,
     },
+    /// Import or inspect the optional point-in-time audit archive (historical research findings).
+    Archive {
+        #[command(subcommand)]
+        cmd: ArchiveCmd,
+    },
     /// Testnet lifecycle against a running server.
     Testnet {
         #[command(subcommand)]
@@ -98,6 +103,21 @@ enum Cmd {
     },
     /// Contract artifacts known to the server.
     Contracts,
+}
+
+#[derive(Subcommand, Debug)]
+enum ArchiveCmd {
+    /// Import historical audit findings explicitly (not loaded on normal startup).
+    Import {
+        /// Archive JSON file (default: assets/audit-archive-findings.json or $LOOPHOLE_ARCHIVE_FINDINGS).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Import missing entries even if the archive marker is already set.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show whether the audit archive has been imported.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -215,9 +235,9 @@ fn build_config(data_dir: Option<PathBuf>) -> Config {
 fn build_state(cfg: Config) -> Result<Arc<AppState>> {
     let state = AppState::new(cfg)?;
     presets::seed(&state)?;
-    if let Err(e) = demo::seed_if_empty(&state) {
-        tracing::warn!("demo seed failed: {e:#}");
-    }
+    // Findings/evidence are never auto-imported: a fresh data directory starts empty and
+    // findings are produced only by executable vectors. The historical audit snapshot is
+    // opt-in via `freenet-loophole archive import`.
     match pipeline::recover_interrupted(&state) {
         Ok(0) => {}
         Ok(n) => tracing::warn!(runs = n, "marked interrupted runs as failed"),
@@ -279,10 +299,11 @@ async fn main() -> Result<()> {
             let state = build_state(cfg)?;
             let stats = state.db.list_artifacts()?.len();
             println!(
-                "initialized {} ({} artifacts, {} skills, db={})",
+                "initialized {} ({} artifacts, {} skills, {} findings, db={})",
                 state.config.data_dir.display(),
                 stats,
                 skills::load_skills(&state.config.skills_dir).len(),
+                state.db.list_findings()?.len(),
                 state.config.db_path().display()
             );
             Ok(())
@@ -328,6 +349,42 @@ async fn main() -> Result<()> {
                 }
             }
             server::serve(state, &cli.addr).await
+        }
+        Cmd::Archive { cmd } => {
+            let state = build_state(cfg)?;
+            match cmd {
+                ArchiveCmd::Import { file, force } => {
+                    let res = demo::import_audit_archive(&state, file.as_deref(), force)?;
+                    if res.already_imported && res.imported == 0 {
+                        println!(
+                            "audit archive already imported ({}); use --force to import missing entries",
+                            res.path.display()
+                        );
+                    } else {
+                        println!(
+                            "audit archive: imported {} finding(s), skipped {} from {}",
+                            res.imported,
+                            res.skipped,
+                            res.path.display()
+                        );
+                    }
+                }
+                ArchiveCmd::Status => {
+                    let marker = state.db.get_meta(demo::ARCHIVE_META_KEY)?;
+                    let legacy = state.db.get_meta(demo::LEGACY_SEED_META_KEY)?;
+                    let at = state.db.get_meta("audit_archive_at")?;
+                    let count = state.db.get_meta("audit_archive_count")?;
+                    println!(
+                        "audit archive imported: {} (legacy marker: {}); imported at: {}; last import count: {}; findings in db: {}",
+                        marker.is_some(),
+                        legacy.is_some(),
+                        at.as_deref().unwrap_or("-"),
+                        count.as_deref().unwrap_or("-"),
+                        state.db.list_findings()?.len()
+                    );
+                }
+            }
+            Ok(())
         }
         Cmd::Demo {
             gateways,

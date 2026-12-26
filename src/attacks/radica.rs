@@ -29,18 +29,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-const LOG_HANDLES_ARTIFACT: &str = "preset-radica-log-handles";
+pub(crate) const LOG_HANDLES_ARTIFACT: &str = "preset-radica-log-handles";
 const FEED_ARTIFACT: &str = "preset-radica-feed";
 const ATTESTER_LABEL: &str = "freenet-loophole:attester-test:v1";
 const HANDLE: &str = "loopholehandle";
 /// A fixed past ms timestamp (2023-11) so update_state never treats claims as future-dated.
 const T: u64 = 1_700_000_000_000;
 
-fn pick_node(ctx: &AttackContext, inst: &InstanceCtx) -> usize {
+pub(crate) fn pick_node(ctx: &AttackContext, inst: &InstanceCtx) -> usize {
     ctx.node_index.unwrap_or(0).min(inst.node_count.saturating_sub(1))
 }
 
-fn base_details(inst: &InstanceCtx, extra: Value) -> Value {
+pub(crate) fn base_details(inst: &InstanceCtx, extra: Value) -> Value {
     let mut m = json!({
         "artifact_id": inst.artifact_id,
         "instance_id": inst.db_id,
@@ -58,7 +58,7 @@ fn base_details(inst: &InstanceCtx, extra: Value) -> Value {
     m
 }
 
-async fn get_state_at(inst: &InstanceCtx, node: usize) -> Result<Vec<u8>> {
+pub(crate) async fn get_state_at(inst: &InstanceCtx, node: usize) -> Result<Vec<u8>> {
     let mut last = String::new();
     for attempt in 0..3 {
         let r = fetch_state(inst.ws(node)?, &inst.freenet_id, BIG_TIMEOUT).await?;
@@ -73,7 +73,7 @@ async fn get_state_at(inst: &InstanceCtx, node: usize) -> Result<Vec<u8>> {
     Err(anyhow!("GET {} on node {node} failed: {last}", inst.freenet_id))
 }
 
-async fn fresh_log(
+pub(crate) async fn fresh_log(
     state: &Arc<AppState>,
     testnet_id: &str,
     name: &str,

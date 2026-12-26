@@ -6,15 +6,24 @@
 **Environment:** isolated loopback test networks and private `freenet local` nodes; **no writes to the
 public Freenet network or the operator's live node on port 7509**.
 **Method:** direct calls into the deployed WASM (Freenet stdlib ABI harness) plus on-node PUT/UPDATE/GET
-over the native WebSocket API, with real cryptographic keys and captured states; host findings are
-control-flow proofs in `freenet-core` plus existing in-tree tests. Every finding lists its evidence
-class and source artifacts under `research/`.
+over the native WebSocket API, with real cryptographic keys and captured states; the three Radica
+client-fold vectors run the real vulnerable client modules vendored under `assets/radica-client/`
+(Radica @ `1f02a0d1`). Findings are produced only by executable vectors against pinned vulnerable
+snapshots. The nine host-layer items from the audit are published separately as versioned
+**advisories** in [`docs/ADVISORIES.md`](ADVISORIES.md) (`research/host/FINDINGS.md` has the full
+trust model) and are not loaded into findings. A fresh data directory starts with no findings and no
+evidence; the historical audit snapshot is opt-in via `freenet-loophole archive import`.
 
 > A finding is only `confirmed` when a reproducible oracle observes it. Two high-profile hypotheses
 > from the prior reverse-engineering pass were **disproven** by real execution and are recorded as
 > negative controls: `calliope_thread` State-branch replacement (FDA-N-01) and Calliope board pin
 > replay (FDA-N-02). The prior `radica` profile `enc_pub` unsigned-field hypothesis is also disproven
 > (FDA-R-04). The catalog and skills were corrected.
+>
+> **Scope:** 21 oracle-backed findings — 15 attack findings plus 6 negative-control/info findings —
+> produced by the 21 executable vectors (Calliope 6 + controls, Radica 6 + 3 client-fold + control,
+> Calliope negative controls, blob/web controls). Host advisories `FDA-H-01..H-09` are **not**
+> findings: see [`docs/ADVISORIES.md`](ADVISORIES.md).
 
 > **Live-node incident disclosure (Radica audit).** At 2026-12-26T10:48:37Z an early
 > `fdev execute put` omitted `--port`, so fdev defaulted to 7509 and published **one inert empty
@@ -43,24 +52,18 @@ class and source artifacts under `research/`.
 | FDA-R-04 | — | Control (disproven lead) | `radica_feed` | Disproven (direct WASM + node) | Legacy profile `enc_pub` is signed by deployed `profile/v3`; tampering rejected; historical `profile/v2` records rejected (compat gap). |
 | FDA-R-05 | Medium | PoW bypass + replay | `radica_feed` | Confirmed (direct WASM + node) | Legacy `v=None` comments/likes skip the 12-bit PoW; the legacy comment message omits the feed owner, so a victim's signed comment replays into an attacker's feed on the same `post_id` (v3 control rejected). Vector split: `FDA-R-05` (PoW) and `FDA-R-05B` (replay). |
 | FDA-R-06 | High | Authorization / availability | `radica_log` | Confirmed (node) | DM/room logs accept non-participant entries; DM `owner=None` (both participants need PoW); 10k cap lets one entry evict a victim's older entry. TASK-066 defers the ACL. |
-| FDA-R-07 | Critical | Authorization / client fold | `radica_log` + room fold | Confirmed (real `roomFold`/`privateRooms`/crypto + node) | Attacker room descriptor becomes creator; victim adopts attacker room key and encrypts future messages to the attacker. |
-| FDA-R-08 | Low | Trust boundary | `radica` handles fold | Code-confirmed; no remote bypass | `foldHandles` trusts attestation author/`claim_sig` without verifying; shipped callers verify first. |
-| FDA-R-09 | Low/Medium | Client integrity | Radica inbox | Code-confirmed; not reproduced | `chat_delete`/`chat_burn` handler removes local messages for any entry author. |
-| FDA-H-01 | High | Host trust | Freenet host | Code-proven + target evidence | First-install asymmetry: fresh PUT/GET-cache runs `validate_state` only; existing writes run `update_state`; contract validate/merge gaps become persisted divergence. |
-| FDA-H-02 | Medium | Host trust | Freenet host | Code-proven | `UpdateData::StateAndDelta` is reduced to its full state; the delta half is silently dropped. |
-| FDA-H-03 | Medium | Order / lost update | Freenet host | Code-proven + in-tree test | Identical concurrent client UPDATEs are coalesced; one execution serves both and the second write is lost. |
-| FDA-H-04 | Medium | Stale state | Freenet host | Code-proven / design risk | 60 s broadcast dedup, 15 min AppliedPayloads and summary/delta anti-entropy assume an idempotent, truthful semilattice; non-idempotent updates can be lost and lossy summaries silently disable healing. |
-| FDA-H-05 | Medium | Host trust | Freenet host | Code-proven (no target uses related state) | Client/relay-supplied related-contract state reaches `update_state` unvalidated. |
-| FDA-H-06 | Low | Host trust | Freenet host | Code-proven; targets checked | Contracts exporting `__frnt__update_validates` skip host validation around updates; no Calliope/Radica target opts in. |
-| FDA-H-07 | Low | Host trust | Freenet host | Code-proven; reachability limited | Init queue can ACK queued updates as `NoChange` before apply; effectively unreachable in the single serial loop. |
-| FDA-H-08 | Medium | Order execution | Freenet host | Code-proven / design risk | Client UPDATE applies locally then forwards the post-merge full state, fire-and-forget; cross-node convergence relies entirely on contract merge laws and anti-entropy. |
-| FDA-H-09 | Info | Host trust | Web container | Review (hardened) | Web-container token/CSP/Origin boundary is strongly hardened; residual design risks only (bridge trusts `event.source`, localhost-origin trust, app token can reach delegates). |
+| FDA-R-07 | Critical | Authorization / client fold | `radica_log` + room fold | Confirmed (executable vector: real vendored `roomFold`/`privateRooms`/crypto + node PUT/UPDATE) | Attacker room descriptor becomes creator; victim adopts attacker room key and encrypts future messages to the attacker. |
+| FDA-R-08 | Low | Trust boundary | `radica` handles fold | Confirmed (executable vector: real `foldHandles` + forged attestation; defense-in-depth) | `foldHandles` trusts attestation author/`claim_sig` without verifying; shipped callers verify first. |
+| FDA-R-09 | Low | Client integrity | Radica inbox | Confirmed (executable vector: exact handler branch from vendored `freenet.ts`; handler-level, full UI not booted) | `chat_delete`/`chat_burn` handler removes local messages for any entry author. |
 | FDA-N-01 | Info | Control | `calliope_thread` | Disproven lead | `UpdateData::State` merges like Delta; existing posts survive State inputs and invalid removals are dropped. |
 | FDA-N-03 | Info | Control | `calliope_thread` | Disproven lead | `seq=2^32` is filtered by the ceiling on State/Delta updates; only a fresh install can freeze. |
 | FDA-N-02 | Info | Control | `calliope_board` | Disproven lead | Pin merge is a commutative max-join on `(at_ms, pinned)`; replay does not overwrite. |
 | FDA-N-04 | Info | Control | `freepic_blob` | Negative control passes | Content-addressed immutability holds: wrong hash/tampered state rejected. |
 | FDA-N-05 | Info | Control | Calliope web container | Negative control passes | Ed25519 signature covers the compressed web bytes; version must strictly increase. |
 
+**Host advisories** (`FDA-H-01..H-09`) are tracked separately in [`docs/ADVISORIES.md`](ADVISORIES.md);
+they are code-audit advisories for Freenet host 1.0.0, not workbench findings, and are not loaded
+into the findings database by default.
 
 Raw evidence, scripts and reproduction commands: `research/calliope/`, `research/radica/`,
 `research/host/`. Finding details produced by live runs are also stored in the app DB and can be
@@ -324,11 +327,15 @@ Deferred in TASK-066. Encryption keeps payloads private unless chained with FDA-
 ### FDA-R-07 — Private-room takeover and future-message decryption (Critical)
 
 **Target:** `radica` room log + `shared/roomFold.js`, `ui/src/privateRooms.ts`, `ui/src/crypto.ts`;
-evidence `research/radica/evidence/room-takeover.json`.
+executable vector `radica.room-takeover` (real vendored client modules under `assets/radica-client/`,
+Radica @ `1f02a0d1`, plus a fresh room log + victim inbox log on the testnet); research evidence
+`research/radica/evidence/room-takeover.json`.
 
 Room creator metadata is unauthenticated and the client fold accepts a later self-declared creator
-descriptor. Using the real room-fold, PrivateRoomManager and client crypto modules, the evidence
-run shows:
+descriptor. The executable vector runs the real vendored `roomFold.js`, `PrivateRoomManager` and
+`crypto.ts` in Node, publishes the honest creator descriptor as the first PUT and the attacker
+descriptor as `UpdateData::Delta` on a fresh `room/<id>` log, and publishes the `room_invite` to the
+victim's public `inbox/<pk>` log. It observes:
 
 1. An honest room has creator C with `keys_enc_pub=C` and an encrypted room key for the victim.
 2. An attacker entry inside the skew window, with a later timestamp and attacker-chosen
@@ -340,54 +347,62 @@ run shows:
    (`"meet at the usual place, 9pm"`).
 
 The room id is discoverable: `room_invite` entries (with the room id) are written to
-`inbox/<member>`, an open log anyone can read. A node accepted and stored the attacker descriptor
-(2 entries, state valid, fold picks attacker as creator). This breaks private-room confidentiality
-for all messages sent after the victim refreshes. Root cause spans the open log contract (no room
-ACL, FDA-R-06) and the client fold trusting self-declared creator metadata/order. Remediation:
+`inbox/<member>`, an open log anyone can read. The node accepted and stored the attacker descriptor
+(2 entries, stored entries identical to the oracle entries; fold picks attacker as creator). This
+breaks private-room confidentiality for all messages sent after the victim refreshes. Root cause
+spans the open log contract (no room ACL, FDA-R-06) and the client fold trusting self-declared
+creator metadata/order. Remediation:
 sign room descriptors with the room's identity key, bind the creator to the room id, reject
 creator/keys changes unless authenticated by the existing creator or a roster transition, pin
 room keys per epoch, and require invite confidentiality (sealed room id) rather than a public
 inbox entry.
 
-### FDA-R-08 — handles fold trusts attestation fields without verification (Low, defense-in-depth)
+### FDA-R-08 — handles fold trusts attestation fields without verification (Low, defense-in-depth; executable)
+
+**Vector:** `radica.handles-fold-trust` (real vendored `shared/handles.js` @ `1f02a0d1`).
 
 `shared/handles.js` `foldHandles`/`planHandleAttestations` accept a `handle_attest` whose author is
 in the trusted issuer set and whose `claim_sig` equals the owner's latest claim, without verifying
-the entry signature/PoW. Shipped `LogStore.take` and `attester` verify entries first and
-`log-contract` rejects forged entries, so no remote bypass was found; any new client/tool that
-folds log entries without verification would be vulnerable. Remediation: verify inside the fold
-or expose a guarded loader only.
+the entry signature/PoW. The executable vector builds a victim claim at `T`, an attacker claim at
+`T+1` (so the victim wins Tier 2 on chronology), and a forged attestation authored by the
+production attester pubkey with an all-zero signature and `nonce = 0`; the real vendored
+`foldHandles` gives the handle to the attacker. Without the forged attestation the victim owns the
+handle. The forged entry fails Ed25519 verification and 12-bit PoW (`6` bits in this run). Shipped
+`LogStore.take` and `attester` verify entries first and `log-contract` rejects forged entries, so no
+remote bypass was found; any new client/tool that folds log entries without verification would be
+vulnerable. This is a client-fold-only vector (no node interaction). Remediation: verify inside the
+fold or expose a guarded loader only.
 
-### FDA-R-09 — inbox chat_delete/chat_burn honors any author (Low/Medium, code-confirmed)
+### FDA-R-09 — inbox chat_delete/chat_burn honors any author (Low, handler-level reproduction)
 
-`ui/src/freenet.ts` around the inbox `chat_delete`/`chat_burn` handler removes local messages for
-a matching entry from any author rather than only the original sender. This is code-confirmed but
-the full persistence path was not reproduced; catalogued as likely. Remediation: require
+**Vector:** `radica.chat-delete-local` (extracted handler from vendored `ui/src/freenet.ts:1935-1942`
+@ `1f02a0d1`, `sha256 39f9f046…`).
+
+The inbox `chat_delete`/`chat_burn` handler removes local messages for a matching entry from any
+author rather than only the original sender. The executable vector extracts that exact branch from
+the vendored `freenet.ts` at run time (only the TypeScript annotation `: ChatMessage[]` is stripped)
+and executes it against a localStorage stub: an attacker-authored `chat_delete` removes the
+victim's local message, an attacker-authored `chat_burn` removes another, a `chat_read` control
+keeps them, and the handler source contains no entry-author reference. **Limitation:** handler-level
+reproduction only — the full browser UI runtime (IndexedDB/logStore persistence) is not booted, so
+the finding is scoped to the handler logic and rated Low. Remediation: require
 `entry.author == message.sender` (or an authorized moderator) before deleting local state.
 
 ---
 
-## Freenet host
+## Host advisories (not findings)
 
-See `research/host/FINDINGS.md` for the full trust model, code references and `TOOL_CHECKS.md`
-for probes. Key points:
+The host-layer audit items `FDA-H-01..H-09` are **advisories**, not oracle-backed findings, and are
+not loaded into the workbench findings database. They are code-audit results against Freenet host
+1.0.0 (`freenet-core` HEAD `3e3f24cb4`) rather than executable targets on the isolated testnet; any
+host version may already differ or be patched. See [`docs/ADVISORIES.md`](ADVISORIES.md) for the
+table, revalidation checklist and reporting notes, and [`research/host/FINDINGS.md`](../research/host/FINDINGS.md)
+plus [`research/host/TOOL_CHECKS.md`](../research/host/TOOL_CHECKS.md) for the full trust model,
+code citations and probe designs.
 
-- **FDA-H-01 (High):** fresh PUT and GET-cache install are `validate_state`-only; existing
-  holders merge. Contracts with weaker validate than merge (Calliope board/thread) admit
-  first-install poison and divergent replicas. This is the host mechanism behind FDA-C-03 and
-  Radica FDA-R-02.
-- **FDA-H-02/03 (Medium):** `StateAndDelta` drops the delta; identical concurrent client
-  updates coalesce (second lost, both ACKed).
-- **FDA-H-04 (Medium):** dedup + summary/delta anti-entropy trust an idempotent, truthful
-  semilattice; the Calliope board equal-bump split (FDA-C-04) is a concrete instance.
-- **FDA-H-05/06/07 (Medium/Low):** related-state is unvalidated in `update_state`; the
-  `__frnt__update_validates` marker skips host validation for opt-in contracts (none of the
-  Calliope/Radica targets opt in); init queue ACK-before-apply is latent.
-- **FDA-H-08 (Medium):** client UPDATE forwards the local post-merge full state fire-and-forget;
-  cross-node convergence relies entirely on contract commutativity and anti-entropy.
-- **FDA-H-09 (Info):** web-container auth/CSP/Origin boundary is hardened; residual design
-  risks only (bridge trusts `event.source`, localhost origin trust, app token can reach
-  delegates).
+The host advisories are the mechanism side of executed contract findings such as first-install
+asymmetry (`FDA-H-01` → `FDA-C-03`, `FDA-R-02`), update coalescing/ordering (`FDA-H-03/04/08` →
+`FDA-C-04`, `FDA-R-03`); those contract findings are produced live by the attack engine.
 
 ---
 
@@ -403,44 +418,54 @@ for probes. Key points:
   either order (16-pair cross-product). The earlier "upsert regardless of at_ms" model is wrong.
 - **FDA-R-04 — Radica legacy profile enc_pub.** The deployed contract signs profile/v3
   **including** `enc_pub`; tampering fails and historical v2 profiles are rejected. The real
-  findings are PoW bypass (FDA-R-04) and cross-feed replay (FDA-R-05).
+  findings are the legacy PoW bypass (`FDA-R-05`) and cross-feed comment replay (`FDA-R-05B`).
 - **FDA-N-04 / N-05 — negative controls pass:** blob immutability and web-container signature/
   version monotonicity reject tampering as expected.
 
 ## Live verification (2026-12-26)
 
-- **End-to-end demo:** `freenet-loophole demo --serve --peers 2` (release binary 18 MB, fresh data
-  directory) ran **18/18 executable vectors** through the agent pipeline as run
-  `run_cc7a128c44b7`: 18 intents done, 0 failed, 18 proven findings, 102 evidence blobs, 27
-  facts, 140 events, and a **175,736-byte** Markdown report (`docs/reports/demo-report.md`;
-  original under `data/reports/`). The daemon then served the UI with the live 3-node testnet
-  (`tn_85480a231532`); smoke test confirmed 3/3 nodes connected, all **21 board/thread/feed/log
-  instances hosted on all 3 nodes**.
-- **Seed findings:** 12 additional code-proven/research findings (host FDA-H-01..09, Radica
-  R-07/R-08/R-09) are imported as `open`/research-seed, so the UI shows 30 findings total
-  (2 critical, 8 high, 8 medium, 5 low, 7 info) without misrepresenting host code proofs as live
-  replays.
-- **UI:** headless Chromium loaded the overview, findings, evidence, attack lab, testnet, graph,
-  skills, reports, settings and contracts pages in **both light and dark themes** (1600x1100),
-  with **zero console/page errors**, no old-brand text and no horizontal overflow. The theme
-  toggle persisted `loophole.theme` across reload; mobile 390x844 had no overflow on overview,
-  findings, run, testnet and settings. `/api/findings` is 277 KB and `/api/dashboard` 168 KB
-  (after stripping evidence blobs from stored finding results), both <50 ms.
-- **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)`
-  returned FDA-C-02 and FDA-R-07.
-- **Tests:** `cargo test --lib` → 59 passed, 0 failed, 3 ignored; 18/18 attack runner sweep
-  (`attacks::runner::run_attacks -- --ignored`) proven, 0 errors.
+- **End-to-end demo:** `freenet-loophole demo --serve --peers 2` (release binary 18,888,344 bytes,
+  fresh empty data directory) ran **21/21 executable vectors** through the agent pipeline as run
+  `run_65fc6d237e66`: 21 intents done, 0 failed, 21 proven findings, 103 evidence blobs, 30 facts,
+  161 events, and a **203,159-byte** Markdown report (`docs/reports/demo-report.md`; original under
+  `data/reports/`). An aggregate report over all 21 findings was also generated
+  (`docs/reports/full-findings-report.md`, 185,242 bytes; `rep_11041d736fdd`). The daemon then served
+  the UI with the live 3-node testnet (`tn_3dcde7b47276`); the smoke test confirmed **3/3 nodes
+  connected and 23 instances hosted on all 3 nodes**.
+- **Findings breakdown:** 21 `confirmed` findings — 2 critical (FDA-C-02, FDA-R-07), 7 high, 3 medium,
+  3 low, 6 info — all produced by executable vectors (15 attacks + 6 controls). No host advisories or
+  archive entries are stored: a fresh data directory starts with **0 findings and 0 evidence**.
+  FDA-R-07/08/09 ran the pinned vendored Radica client modules (`assets/radica-client/`, Radica
+  @ `1f02a0d1`) in Node; FDA-R-09 is handler-level (the full browser runtime is not booted).
+- **UI:** headless Chromium loaded the overview, findings, attack lab, run, testnet, graph, evidence,
+  skills, reports, settings and contracts pages in **both light and dark themes** (1600x1100), with
+  **zero console/page errors**, no old-brand text and no horizontal overflow. The findings page shows
+  **21 of 21 findings** (no host rows); the attack lab still lists all 30 catalog vectors with 21
+  implemented and the host entries as catalog-only/planned. The theme toggle persisted
+  `loophole.theme` across reload; mobile 390x844 had no overflow on overview, findings, run, testnet
+  and settings. `/api/findings` is 297,980 bytes (~3 ms) and `/api/dashboard` 180,732 bytes (~9 ms).
+- **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)` returned
+  FDA-R-07 and FDA-C-02.
+- **Tests:** `cargo test --lib` → 60 passed, 0 failed, 3 ignored; the full attack runner sweep
+  (`attacks::runner::run_attacks -- --ignored`) produced **21/21 proven**, 0 not proven, 0 errors in
+  48.4 s.
 
 ## Reproduction
 
 ```bash
-# one-command isolated testnet + full vector sweep + report
+# one-command isolated testnet + full vector sweep + report (21/21 executable vectors)
 cd loophole && cargo run --release -- demo
 # or drive it yourself
 cargo run --release -- serve --testnet --peers 2
 curl -s http://127.0.0.1:8787/api/vectors | jq '.[] | select(.proven) | {code,id,title}'
 curl -s -X POST http://127.0.0.1:8787/api/vectors/calliope.thread-cap-eviction/run -H 'content-type: application/json' -d '{}'
+# optional historical snapshot (12 research entries; never loaded on normal startup)
+freenet-loophole archive import
 ```
+
+The three Radica client-fold vectors (FDA-R-07/08/09) execute the vendored modules under
+`assets/radica-client/` with Node.js 22+ (`--experimental-strip-types`); the other vectors need only
+the Rust binary and `freenet`. A fresh start produces no findings until a vector or run creates them.
 
 Per-target scripts and raw evidence live in `research/calliope/`, `research/radica/` and
 `research/host/`. Host-only code proofs cite `freenet-core` paths and commit in

@@ -1,19 +1,17 @@
-//! One-time demo bootstrap: curated seed findings from
-//! `assets/seed_findings.json` (or `$LOOPHOLE_SEED_FINDINGS`).
+//! Optional audit archive import: historical, point-in-time research findings from
+//! `assets/audit-archive-findings.json` (or `$LOOPHOLE_ARCHIVE_FINDINGS` / `--file`).
 //!
-//! The seed file is optional and flexible: either a JSON array of findings or
-//! an object `{"findings": [...], "welcome_fact": "...", "run_id": "..."}`. Each
-//! finding may be a full [`Finding`](crate::model::Finding) or a partial object
-//! with only `title` (or `vector_id`); missing fields are filled from the
-//! vector catalog and sensible defaults. Embedded evidence entries with inline
-//! `content` / `content_base64` are stored in the evidence store and linked to
-//! the finding.
+//! The archive is **not** loaded on normal startup. A fresh workbench starts with no findings
+//! and no evidence; findings are produced only by executable vectors. Import the snapshot
+//! explicitly with `freenet-loophole archive import` (idempotent).
 //!
-//! If the file is absent the function is a no-op and the bootstrap key is left
-//! unset, so dropping the file in later still works. A malformed file returns
-//! an error without marking the seed as done (startup logs a warning and keeps
-//! going). Imported findings are idempotent: existing ids and `(code, title)`
-//! duplicates are skipped.
+//! The archive file is flexible: either a JSON array of findings or an object
+//! `{"findings": [...], "welcome_fact": "...", "run_id": "..."}`. Each finding may be a full
+//! [`Finding`](crate::model::Finding) or a partial object with only `title` (or `vector_id`);
+//! missing fields are filled from the vector catalog and sensible defaults. Embedded evidence
+//! entries with inline `content` / `content_base64` are stored in the evidence store and linked
+//! to the finding. Imported entries are idempotent: existing ids and `(code, title)` duplicates
+//! are skipped.
 
 use crate::model::*;
 use crate::state::AppState;
@@ -21,13 +19,24 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Meta key marking that the demo seed has been applied once.
-pub const DEMO_SEED_META_KEY: &str = "demo_seed_v1";
-/// Default seed file name under `config.assets_dir`.
-pub const SEED_FINDINGS_FILE: &str = "seed_findings.json";
+/// Meta key marking that the optional audit archive has been imported.
+pub const ARCHIVE_META_KEY: &str = "audit_archive_v1";
+/// Legacy marker written by earlier builds that auto-seeded the same file on startup.
+pub const LEGACY_SEED_META_KEY: &str = "demo_seed_v1";
+/// Default archive file name under `config.assets_dir`.
+pub const ARCHIVE_FINDINGS_FILE: &str = "audit-archive-findings.json";
+
+/// Result of an explicit [`import_audit_archive`] call.
+#[derive(Debug, Clone)]
+pub struct ArchiveImport {
+    pub path: PathBuf,
+    pub imported: usize,
+    pub skipped: usize,
+    pub already_imported: bool,
+}
 
 fn parse_severity(v: Option<&Value>) -> Option<Severity> {
     let s = v?.as_str()?.trim().to_ascii_lowercase();
@@ -124,7 +133,7 @@ fn vector_for(v: &Value) -> Option<VectorDef> {
     None
 }
 
-/// Build an `EvidenceDraft` from an embedded seed evidence entry. Returns `None`
+/// Build an `EvidenceDraft` from an embedded archive evidence entry. Returns `None`
 /// when the entry carries no inline bytes (a bare hash cannot be imported
 /// without fabricating content).
 fn evidence_draft(entry: &Value) -> Option<EvidenceDraft> {
@@ -140,18 +149,18 @@ fn evidence_draft(entry: &Value) -> Option<EvidenceDraft> {
     } else {
         return None;
     };
-    let label = get_str(entry, &["label", "name"]).unwrap_or("seed evidence").to_string();
+    let label = get_str(entry, &["label", "name"]).unwrap_or("archive evidence").to_string();
     let content_type = get_str(entry, &["content_type", "contentType", "mime"]).unwrap_or("text/plain").to_string();
     Some(EvidenceDraft {
         kind: parse_kind(entry.get("kind")),
         label,
         content_type,
         bytes,
-        metadata: entry.get("metadata").cloned().filter(|m| !m.is_null()).unwrap_or_else(|| serde_json::json!({"source": "seed"})),
+        metadata: entry.get("metadata").cloned().filter(|m| !m.is_null()).unwrap_or_else(|| serde_json::json!({"source": "audit-archive"})),
     })
 }
 
-/// Normalize one seed entry into a `Finding` (plus embedded evidence drafts).
+/// Normalize one archive entry into a `Finding` (plus embedded evidence drafts).
 /// Returns `None` for entries that cannot be imported (no title/vector and no
 /// usable fields).
 fn finding_from_value(v: &Value, now: &str) -> Option<(Finding, Vec<EvidenceDraft>)> {
@@ -196,7 +205,7 @@ fn finding_from_value(v: &Value, now: &str) -> Option<(Finding, Vec<EvidenceDraf
             tags = def.tags.clone();
         }
     }
-    let source = get_str(v, &["source"]).unwrap_or("seed").to_string();
+    let source = get_str(v, &["source"]).unwrap_or("audit-archive").to_string();
     let created_at = get_str(v, &["created_at"]).unwrap_or(now).to_string();
     let updated_at = get_str(v, &["updated_at"]).unwrap_or(&created_at).to_string();
     let id = get_str(v, &["id"]).map(ToString::to_string).unwrap_or_else(|| new_id("find"));
@@ -237,14 +246,134 @@ fn finding_from_value(v: &Value, now: &str) -> Option<(Finding, Vec<EvidenceDraf
     Some((finding, drafts))
 }
 
-fn seed_path(state: &AppState) -> PathBuf {
-    if let Ok(p) = std::env::var("LOOPHOLE_SEED_FINDINGS") {
+fn archive_path(state: &AppState, file: Option<&Path>) -> PathBuf {
+    if let Some(p) = file {
+        return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("LOOPHOLE_ARCHIVE_FINDINGS") {
         let p = p.trim();
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    state.config.assets_dir.join(SEED_FINDINGS_FILE)
+    state.config.assets_dir.join(ARCHIVE_FINDINGS_FILE)
+}
+
+/// Import the optional point-in-time audit archive explicitly.
+///
+/// Normal startup never calls this. Returns `already_imported = true` with zero imports when
+/// the archive marker is already set (or a legacy auto-seed marker is present), unless `force`
+/// is passed. A missing archive file is an error for the explicit CLI command.
+pub fn import_audit_archive(
+    state: &Arc<AppState>,
+    file: Option<&Path>,
+    force: bool,
+) -> Result<ArchiveImport> {
+    let path = archive_path(state, file);
+    // Serialize concurrent imports within this process.
+    let _guard = match state.bootstrap_lock.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return Ok(ArchiveImport { path, imported: 0, skipped: 0, already_imported: true });
+        }
+    };
+    if !force
+        && (state.db.get_meta(ARCHIVE_META_KEY)?.is_some()
+            || state.db.get_meta(LEGACY_SEED_META_KEY)?.is_some())
+    {
+        return Ok(ArchiveImport { path, imported: 0, skipped: 0, already_imported: true });
+    }
+    if !path.is_file() {
+        return Err(anyhow!("audit archive file not found at {}", path.display()));
+    }
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read archive file {}", path.display()))?;
+    let root: Value = serde_json::from_str(&raw).with_context(|| format!("parse archive file {}", path.display()))?;
+    let entries: Vec<&Value> = match &root {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(o) => match o.get("findings") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(single @ Value::Object(_)) => vec![single],
+            None => Vec::new(),
+            Some(other) => return Err(anyhow!("archive file 'findings' must be an array, found {other}")),
+        },
+        _ => return Err(anyhow!("archive file must be a JSON array or object")),
+    };
+
+    let now = now_iso();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut first_run_id: Option<String> = None;
+    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    // Existing findings (for idempotency across partial imports / --force).
+    for existing in state.db.list_findings().unwrap_or_default() {
+        seen_keys.insert((existing.code.clone(), existing.title.clone()));
+    }
+
+    for entry in entries {
+        let Some((mut finding, drafts)) = finding_from_value(entry, &now) else {
+            skipped += 1;
+            continue;
+        };
+        if state.db.get_finding(&finding.id)?.is_some()
+            || (!finding.title.is_empty() && seen_keys.contains(&(finding.code.clone(), finding.title.clone())))
+        {
+            skipped += 1;
+            continue;
+        }
+        // Store inline evidence first so its ids can be referenced by the finding.
+        let mut stored_ids: Vec<String> = Vec::new();
+        for draft in &drafts {
+            match state.store_evidence(finding.run_id.as_deref(), None, draft) {
+                Ok(ev) => stored_ids.push(ev.id),
+                Err(e) => tracing::warn!("archive evidence store failed for {}: {e:#}", finding.id),
+            }
+        }
+        if !stored_ids.is_empty() {
+            for id in &stored_ids {
+                if !finding.evidence_ids.contains(id) {
+                    finding.evidence_ids.push(id.clone());
+                }
+            }
+        }
+        if finding.source.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+            finding.source = Some("audit-archive".into());
+        }
+        state.db.save_finding(&finding)?;
+        if !stored_ids.is_empty() {
+            state.db.link_evidence_to_finding(&stored_ids, &finding.id)?;
+        }
+        link_finding_graph(state, &finding)?;
+        state.emit(
+            "finding",
+            finding.run_id.as_deref(),
+            None,
+            serde_json::to_value(&finding).unwrap_or(Value::Null),
+        );
+        state.emit(
+            "log",
+            finding.run_id.as_deref(),
+            None,
+            serde_json::json!({"source": "audit_archive", "message": format!("imported audit archive finding {} ({})", finding.code, finding.title), "finding_id": finding.id}),
+        );
+        seen_keys.insert((finding.code.clone(), finding.title.clone()));
+        if first_run_id.is_none() {
+            first_run_id = finding.run_id.clone();
+        }
+        imported += 1;
+    }
+
+    let fallback_run = first_run_id.or_else(|| {
+        root.get("run_id").and_then(Value::as_str).map(ToString::to_string)
+    });
+    add_welcome_fact(state, &root, fallback_run.as_deref())?;
+
+    state.db.set_meta(ARCHIVE_META_KEY, "1")?;
+    state.db.set_meta("audit_archive_at", &now)?;
+    if !force || imported > 0 {
+        state.db.set_meta("audit_archive_count", &imported.to_string())?;
+    }
+    tracing::info!("audit archive: imported {} finding(s), skipped {} from {}", imported, skipped, path.display());
+    Ok(ArchiveImport { path, imported, skipped, already_imported: false })
 }
 
 fn link_finding_graph(state: &AppState, f: &Finding) -> Result<()> {
@@ -308,117 +437,13 @@ fn add_welcome_fact(state: &AppState, root: &Value, fallback_run_id: Option<&str
         intent_id: None,
         agent_id: None,
         text,
-        source: Some("seed".into()),
+        source: Some("audit-archive".into()),
         created_at: now_iso(),
     };
     state.db.save_fact(&fact)?;
     let node_id = format!("fact:{}", fact.id);
     let _ = state.ensure_graph_node(&node_id, Some(&fact.run_id), "fact", &fact.text, serde_json::json!({"source": fact.source}));
     state.emit("fact", Some(&fact.run_id), None, serde_json::to_value(&fact).unwrap_or(Value::Null));
-    Ok(())
-}
-
-/// Import curated demo seed findings once. Returns `Ok(())` when the seed file
-/// is absent (nothing done) or already applied. Safe to call on every startup.
-pub fn seed_if_empty(state: &Arc<AppState>) -> Result<()> {
-    // Serialize concurrent bootstrap attempts within this process.
-    let _guard = match state.bootstrap_lock.try_lock() {
-        Ok(g) => g,
-        Err(_) => return Ok(()),
-    };
-    if state.db.get_meta(DEMO_SEED_META_KEY)?.is_some() {
-        return Ok(());
-    }
-    let path = seed_path(state);
-    if !path.is_file() {
-        // Leave the marker unset so the seed can be dropped in later.
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read seed file {}", path.display()))?;
-    let root: Value = serde_json::from_str(&raw).with_context(|| format!("parse seed file {}", path.display()))?;
-    let entries: Vec<&Value> = match &root {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(o) => match o.get("findings") {
-            Some(Value::Array(items)) => items.iter().collect(),
-            Some(single @ Value::Object(_)) => vec![single],
-            None => Vec::new(),
-            Some(other) => return Err(anyhow!("seed file 'findings' must be an array, found {other}")),
-        },
-        _ => return Err(anyhow!("seed file must be a JSON array or object")),
-    };
-
-    let now = now_iso();
-    let mut imported = 0usize;
-    let mut skipped = 0usize;
-    let mut first_run_id: Option<String> = None;
-    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
-    // Existing findings (for idempotency across partial imports).
-    for existing in state.db.list_findings().unwrap_or_default() {
-        seen_keys.insert((existing.code.clone(), existing.title.clone()));
-    }
-
-    for entry in entries {
-        let Some((mut finding, drafts)) = finding_from_value(entry, &now) else {
-            skipped += 1;
-            continue;
-        };
-        if state.db.get_finding(&finding.id)?.is_some()
-            || (!finding.title.is_empty() && seen_keys.contains(&(finding.code.clone(), finding.title.clone())))
-        {
-            skipped += 1;
-            continue;
-        }
-        // Store inline evidence first so its ids can be referenced by the finding.
-        let mut stored_ids: Vec<String> = Vec::new();
-        for draft in &drafts {
-            match state.store_evidence(finding.run_id.as_deref(), None, draft) {
-                Ok(ev) => stored_ids.push(ev.id),
-                Err(e) => tracing::warn!("seed evidence store failed for {}: {e:#}", finding.id),
-            }
-        }
-        if !stored_ids.is_empty() {
-            for id in &stored_ids {
-                if !finding.evidence_ids.contains(id) {
-                    finding.evidence_ids.push(id.clone());
-                }
-            }
-        }
-        if finding.source.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
-            finding.source = Some("seed".into());
-        }
-        state.db.save_finding(&finding)?;
-        if !stored_ids.is_empty() {
-            state.db.link_evidence_to_finding(&stored_ids, &finding.id)?;
-        }
-        link_finding_graph(state, &finding)?;
-        state.emit(
-            "finding",
-            finding.run_id.as_deref(),
-            None,
-            serde_json::to_value(&finding).unwrap_or(Value::Null),
-        );
-        state.emit(
-            "log",
-            finding.run_id.as_deref(),
-            None,
-            serde_json::json!({"source": "demo_seed", "message": format!("imported seed finding {} ({})", finding.code, finding.title), "finding_id": finding.id}),
-        );
-        seen_keys.insert((finding.code.clone(), finding.title.clone()));
-        if first_run_id.is_none() {
-            first_run_id = finding.run_id.clone();
-        }
-        imported += 1;
-    }
-
-    let fallback_run = first_run_id.or_else(|| {
-        root.get("run_id").and_then(Value::as_str).map(ToString::to_string)
-    });
-    add_welcome_fact(state, &root, fallback_run.as_deref())?;
-
-    state.db.set_meta(DEMO_SEED_META_KEY, "1")?;
-    state.db.set_meta("demo_seed_at", &now)?;
-    state.db.set_meta("demo_seed_count", &imported.to_string())?;
-    tracing::info!("demo seed: imported {} finding(s), skipped {} from {}", imported, skipped, path.display());
     Ok(())
 }
 
@@ -430,13 +455,13 @@ mod tests {
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_state(tag: &str, seed: Option<&str>) -> (Arc<AppState>, PathBuf) {
+    fn temp_state(tag: &str, archive: Option<&str>) -> (Arc<AppState>, PathBuf) {
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("loophole-demo-test-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("loophole-archive-test-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("assets")).unwrap();
-        if let Some(s) = seed {
-            std::fs::write(dir.join("assets").join(SEED_FINDINGS_FILE), s).unwrap();
+        if let Some(s) = archive {
+            std::fs::write(dir.join("assets").join(ARCHIVE_FINDINGS_FILE), s).unwrap();
         }
         let mut cfg = Config::from_env();
         cfg.data_dir = dir.clone();
@@ -447,20 +472,25 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_is_a_noop_and_leaves_marker_unset() {
+    fn nothing_is_imported_unless_requested_and_missing_archive_errors() {
         let (state, dir) = temp_state("missing", None);
-        seed_if_empty(&state).unwrap();
+        // A plain AppState never imports findings or evidence by itself.
         assert!(state.db.list_findings().unwrap().is_empty());
-        assert!(state.db.get_meta(DEMO_SEED_META_KEY).unwrap().is_none());
-        // Dropping the file in later still seeds.
+        assert!(state.db.list_evidence().unwrap().is_empty());
+        let err = import_audit_archive(&state, None, false).unwrap_err();
+        assert!(err.to_string().contains("not found"), "unexpected error: {err}");
+        assert!(state.db.list_findings().unwrap().is_empty());
+        assert!(state.db.get_meta(ARCHIVE_META_KEY).unwrap().is_none());
+        // Dropping the archive in later still imports it explicitly.
         std::fs::write(
-            dir.join("assets").join(SEED_FINDINGS_FILE),
-            r#"[{"vector_id":"calliope.board-equal-bump-order","title":"Seeded later"}]"#,
+            dir.join("assets").join(ARCHIVE_FINDINGS_FILE),
+            r#"[{"vector_id":"calliope.board-equal-bump-order","title":"Archived later"}]"#,
         )
         .unwrap();
-        seed_if_empty(&state).unwrap();
+        let res = import_audit_archive(&state, None, false).unwrap();
+        assert_eq!((res.imported, res.skipped, res.already_imported), (1, 0, false));
         assert_eq!(state.db.list_findings().unwrap().len(), 1);
-        assert_eq!(state.db.get_meta(DEMO_SEED_META_KEY).unwrap().as_deref(), Some("1"));
+        assert_eq!(state.db.get_meta(ARCHIVE_META_KEY).unwrap().as_deref(), Some("1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -476,27 +506,28 @@ mod tests {
                     "confidence": "high",
                     "status": "confirmed",
                     "target": "calliope_board@lab",
-                    "summary": "Full-form seed finding.",
+                    "summary": "Full-form archive finding.",
                     "root_cause": "Equal-bump metadata is first-writer-wins.",
                     "exploit_steps": ["step one", "step two"],
                     "remediation": "Make equal-bump merges deterministic.",
                     "tags": ["calliope", "board"],
                     "evidence": [
-                        {"kind": "note", "label": "seed note", "content_type": "text/plain", "content": "observed state delta"},
+                        {"kind": "note", "label": "archive note", "content_type": "text/plain", "content": "observed state delta"},
                         {"kind": "request", "label": "inline b64", "content_type": "application/octet-stream", "content_base64": "aGVsbG8="}
                     ]
                 },
                 {
                     "vector_id": "radica.handle-backdate",
-                    "title": "Minimal seed finding",
+                    "title": "Minimal archive finding",
                     "details": {"observations": ["attacker ts=1 wins"]}
                 },
                 {"severity": "low"}
             ],
-            "welcome_fact": {"text": "Seed findings marked as curated demo data.", "run_id": "run_missing"}
+            "welcome_fact": {"text": "Archive findings imported explicitly.", "run_id": "run_missing"}
         }"#;
         let (state, dir) = temp_state("flex", Some(seed));
-        seed_if_empty(&state).unwrap();
+        let res = import_audit_archive(&state, None, false).unwrap();
+        assert_eq!((res.imported, res.skipped, res.already_imported), (2, 1, false));
         let findings = state.db.list_findings().unwrap();
         assert_eq!(findings.len(), 2, "invalid entry skipped: {findings:?}");
 
@@ -508,11 +539,11 @@ mod tests {
         assert_eq!(full.status, FindingStatus::Confirmed);
         assert_eq!(full.target, "calliope_board@lab");
         assert_eq!(full.exploit_steps, vec!["step one", "step two"]);
-        assert_eq!(full.source.as_deref(), Some("seed"));
+        assert_eq!(full.source.as_deref(), Some("audit-archive"));
         assert_eq!(full.evidence_ids.len(), 2, "two embedded evidence drafts stored and linked");
         let evs = state.db.evidence_for_finding(&full.id).unwrap();
         assert_eq!(evs.len(), 2);
-        assert!(evs.iter().any(|e| e.label == "seed note" && e.size == "observed state delta".len()));
+        assert!(evs.iter().any(|e| e.label == "archive note" && e.size == "observed state delta".len()));
         assert!(evs.iter().any(|e| e.label == "inline b64" && e.size == 5));
         // evidence is content-addressed: blake3 of stored bytes matches the row
         for e in &evs {
@@ -520,33 +551,41 @@ mod tests {
             assert_eq!(blake3::hash(&bytes).to_hex().to_string(), e.sha256);
         }
 
-        let minimal = findings.iter().find(|f| f.title == "Minimal seed finding").unwrap();
+        let minimal = findings.iter().find(|f| f.title == "Minimal archive finding").unwrap();
         assert_eq!(minimal.severity, Severity::High, "severity defaults to catalog severity");
         assert_eq!(minimal.class, VectorClass::Backdating);
         assert_eq!(minimal.target, "radica_log");
         assert_eq!(minimal.status, FindingStatus::Confirmed);
         assert!(minimal.details["observations"].is_array());
         assert!(!minimal.id.is_empty());
+        assert_eq!(minimal.source.as_deref(), Some("audit-archive"));
 
         // welcome fact skipped because run_missing does not exist
         assert!(state.db.list_facts("run_missing").unwrap().is_empty());
 
-        // graph nodes created for seeded findings
+        // graph nodes created for imported findings
         let graph = state.db.list_graph(None).unwrap();
         assert!(graph.nodes.iter().any(|n| n.id == format!("finding:{}", full.id)));
 
         // meta markers
-        assert_eq!(state.db.get_meta(DEMO_SEED_META_KEY).unwrap().as_deref(), Some("1"));
-        assert_eq!(state.db.get_meta("demo_seed_count").unwrap().as_deref(), Some("2"));
+        assert_eq!(state.db.get_meta(ARCHIVE_META_KEY).unwrap().as_deref(), Some("1"));
+        assert_eq!(state.db.get_meta("audit_archive_count").unwrap().as_deref(), Some("2"));
 
         // second call is a no-op; a changed file is not re-imported.
         std::fs::write(
-            dir.join("assets").join(SEED_FINDINGS_FILE),
+            dir.join("assets").join(ARCHIVE_FINDINGS_FILE),
             r#"[{"title":"Should not be imported"}]"#,
         )
         .unwrap();
-        seed_if_empty(&state).unwrap();
+        let again = import_audit_archive(&state, None, false).unwrap();
+        assert!(again.already_imported);
+        assert_eq!((again.imported, again.skipped), (0, 0));
         assert_eq!(state.db.list_findings().unwrap().len(), 2);
+
+        // --force imports only entries that are still missing (duplicates skipped).
+        let forced = import_audit_archive(&state, None, true).unwrap();
+        assert_eq!((forced.imported, forced.skipped), (1, 0));
+        assert_eq!(state.db.list_findings().unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -570,10 +609,10 @@ mod tests {
                 {"code": "FDA-X", "title": "Already here"},
                 {"title": "Brand new", "code": "FDA-Y", "severity": "low", "run_id": "run_seed"}
             ],
-            "welcome_fact": "Welcome to the seeded workbench."
+            "welcome_fact": "Welcome to the archived workbench."
         }"#;
-        std::fs::write(dir.join("assets").join(SEED_FINDINGS_FILE), seed).unwrap();
-        seed_if_empty(&state).unwrap();
+        std::fs::write(dir.join("assets").join(ARCHIVE_FINDINGS_FILE), seed).unwrap();
+        import_audit_archive(&state, None, false).unwrap();
         let findings = state.db.list_findings().unwrap();
         let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
         assert!(titles.contains(&"Already here"));
@@ -581,19 +620,42 @@ mod tests {
         assert_eq!(findings.len(), 2, "duplicates skipped: {titles:?}");
         let facts = state.db.list_facts("run_seed").unwrap();
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].text, "Welcome to the seeded workbench.");
-        // second seed call does not duplicate the fact either
-        seed_if_empty(&state).unwrap();
+        assert_eq!(facts[0].text, "Welcome to the archived workbench.");
+        // second call (and a forced one) does not duplicate entries or the fact.
+        import_audit_archive(&state, None, false).unwrap();
+        let forced = import_audit_archive(&state, None, true).unwrap();
+        assert_eq!(forced.imported, 0);
+        assert_eq!(state.db.list_findings().unwrap().len(), 2);
         assert_eq!(state.db.list_facts("run_seed").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn malformed_seed_file_returns_error_without_marking_done() {
+    fn malformed_archive_returns_error_without_marking_done() {
         let (state, dir) = temp_state("bad", Some("{not valid json"));
-        assert!(seed_if_empty(&state).is_err());
-        assert!(state.db.get_meta(DEMO_SEED_META_KEY).unwrap().is_none());
+        assert!(import_audit_archive(&state, None, false).is_err());
+        assert!(state.db.get_meta(ARCHIVE_META_KEY).unwrap().is_none());
         assert!(state.db.list_findings().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_auto_seed_marker_counts_as_already_imported() {
+        let (state, dir) = temp_state("legacy", None);
+        state.db.set_meta(LEGACY_SEED_META_KEY, "1").unwrap();
+        std::fs::write(
+            dir.join("assets").join(ARCHIVE_FINDINGS_FILE),
+            r#"[{"vector_id":"calliope.board-equal-bump-order","title":"Legacy marker"}]"#,
+        )
+        .unwrap();
+        let res = import_audit_archive(&state, None, false).unwrap();
+        assert!(res.already_imported);
+        assert_eq!(res.imported, 0);
+        assert!(state.db.list_findings().unwrap().is_empty());
+        // Explicit force still imports missing entries on an old DB.
+        let forced = import_audit_archive(&state, None, true).unwrap();
+        assert_eq!(forced.imported, 1);
+        assert_eq!(state.db.get_meta(ARCHIVE_META_KEY).unwrap().as_deref(), Some("1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

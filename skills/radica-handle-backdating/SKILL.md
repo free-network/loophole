@@ -54,7 +54,8 @@ Four winning paths (all on the real deployed `log.wasm` plus the real planner/fo
   victim.ts`, so the victim wins. Tier-2 only (attester offline / no attestation) is purely chronological,
   so the `ts=1` attacker wins there.
 
-**FDA-R-08 (defense-in-depth, Low):** `foldHandles` / `planHandleAttestations` never verify signatures,
+**FDA-R-08 (defense-in-depth, Low; executable vector `radica.handles-fold-trust`):** `foldHandles` /
+`planHandleAttestations` never verify signatures,
 PoW, key parity, or author validity; they trust `e.author`, `e.sig`, and the `handle_attest` author field.
 Case F (`caseF_default_issuers_unverified`) shows a forged `handle_attest` from the production attester
 pubkey (placeholder signature, nonce 0, `claim_sig` copied from a real attacker claim) makes the fold
@@ -95,7 +96,10 @@ curl -s -X POST $BASE/api/vectors/radica.handle-backdate/run \
 # CLI: freenet-loophole vector run radica.handle-backdate
 ```
 
-For FDA-R-08 run `jq -c '.caseF_default_issuers_unverified' research/radica/evidence/handles-oracle.json`:
+FDA-R-08 is also executable: run `vector run radica.handles-fold-trust` (real vendored `foldHandles`, forged
+attestation authored by the production attester with an all-zero signature/nonce 0; attacker wins with it,
+victim wins without it; signature and PoW checks fail; see `assets/radica-client/oracle/handles_fold_trust.mjs`).
+For the research case run `jq -c '.caseF_default_issuers_unverified' research/radica/evidence/handles-oracle.json`:
 expected `fold_byHandle_with_unverifiable_attestation = {"alice": attacker}` and
 `verifyLogEntry_accepts_attestation = false`.
 

@@ -15,7 +15,7 @@ A private room's state is an open `room/<roomId>` log; anyone can append entries
 `ts`. An attacker who knows the room id declares themselves creator with a later timestamp and their own
 `keys_enc_pub`; the victim's client stores the attacker as creator and key holder, derives an
 attacker-known room key, and encrypts future messages to the attacker. **Critical** confidentiality and
-authorization finding (catalog `implemented: false`, destructive false; evidence-driven).
+authorization finding (catalog `implemented: true`; executable vector using the vendored client modules + testnet; destructive false).
 
 ## When to use
 
@@ -82,9 +82,11 @@ Expected (`research/radica/evidence/room-takeover.json`; `FINDINGS.md` §FDA-R-0
   validate; first PUT honest then `fdev update` attacker descriptor → status 0; stored 2 entries;
   `node_fold_creator = attacker`; state sha256 `ce5c3396…8dc69`.
 
-Workbench: `radica.room-takeover` is `implemented: false` (no automated runner in this release); use the
-script/manual repro. There is no browser-only step: the exercised fold/manager/crypto functions are the
-ones the UI calls; a full browser session was not launched.
+Workbench: `radica.room-takeover` is an **executable vector** (`vector run radica.room-takeover`, Attack Lab or
+`demo`). It runs the real vendored client modules (`assets/radica-client/`, Radica @ `1f02a0d1`) in Node
+(Node 22+ required) and performs the honest creator PUT, attacker descriptor UPDATE and public inbox invite
+on a fresh testnet. The original research script/evidence remains under `research/radica/`; no full browser
+session is launched (the exercised fold/manager/crypto functions are the ones the UI calls).
 
 ## Evidence checklist
 

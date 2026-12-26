@@ -17,7 +17,7 @@ TASK-066 records the ACL as deferred.
 
 ## When to use
 
-- You are proving `radica.log-dm-acl` (catalog `implemented: false`; use the script/manual path).
+- You are proving `radica.log-dm-acl` (catalog `implemented: true`; runnable via `vector run radica.log-dm-acl` or the script/manual path).
   `FINDINGS.md` and the catalog both rate it **High** (known/deferred TASK-066).
 - You are assessing the availability or integrity of DM/room message logs, or retesting TASK-066.
 - You saw a catalog/description claim that `pkB` is the owned-log owner — verify it against `kind()`.
@@ -69,7 +69,7 @@ Expected (`research/radica/evidence/dm-room-acl.json`):
   eviction (`(v.is_some(), ts, …)`), so a legacy-only flood cannot evict real v2 messages — the eviction
   proof needs v2 entries (or targets legacy messages).
 
-Manual workbench flow (no automated runner in this release): import `preset-radica-log-dm`
+The vector is runnable (`vector run radica.log-dm-acl`, Attack Lab, or `demo`); the manual workbench flow below is an alternative: import `preset-radica-log-dm`
 (`radica/dm/<peerA>:<peerB>|/v1/contract/web/radica/`), read the state, inject a signed attacker entry via
 `POST /api/instances/:id/manual-update` or the vector runner when enabled, and compare state/entry counts
 per node. Use `research/radica/scripts/lib.mjs` (`logParams`, `makeLogEntryV2`, `stateSlot`) for params
@@ -106,8 +106,8 @@ and others' entries are evicted differently.
 - **Related critical chain:** the same open room log enables private-room takeover via a self-declared
   `private_room` descriptor (FDA-R-07, `radica-room-takeover`). Access control on `room/<id>` is the shared
   root cause; cite both appropriately (R-06 = write ACL/eviction; R-07 = client-fold takeover).
-- **Catalog vector is `implemented: false`:** `vector run radica.log-dm-acl` may not exist as an automated
-  attack; use the script/manual repro and attach evidence.
+- **Catalog vector is implemented:** `vector run radica.log-dm-acl` executes the on-node injection and
+  evidence capture; the script/manual repro remains useful for independent reproduction.
 
 ## Impact
 

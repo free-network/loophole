@@ -490,8 +490,12 @@ Exercised in headless Chromium (Playwright) against the real release server:
 - **Mobile** — 390×844: no horizontal overflow (`scrollWidth == innerWidth`), off-canvas
   navigation with scrim, stacked overview, 2-col KPI rail, mobile topbar with theme toggle,
   bottom-sheet modals.
-- **Server tests** — `cargo test --lib`: 59 passed, 0 failed, 3 ignored; `node --check web/app.js`;
+- **Server tests** — `cargo test --lib`: 60 passed, 0 failed, 3 ignored; `node --check web/app.js`;
   release build embeds the UI (`include_str!`).
+- **Re-verified 2026-12-26 (executable findings):** with the 21-finding demo state, all pages were
+  re-checked in both themes (zero console/page errors, no horizontal overflow), the findings page
+  shows 21 of 21 findings with no host rows, the attack lab lists 30 catalog vectors (21 implemented;
+  host entries catalog-only/planned), and the screenshots in `docs/screenshots/` were refreshed.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.

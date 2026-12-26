@@ -1,4 +1,9 @@
 {
+  "archive": {
+    "name": "freenet-loophole audit archive",
+    "date": "2026-12-26",
+    "note": "Point-in-time research findings snapshot (host advisories H-01..H-09 plus Radica client items R-07..R-09, which are now live vectors). Import explicitly with `freenet-loophole archive import`; not loaded on normal startup."
+  },
   "findings": [
     {
       "id": "FDA-H-01",
@@ -18,7 +23,7 @@
         "Cite Calliope FDA-C-03 and Radica FDA-R-02 as live manifestations"
       ],
       "remediation": "Route first installs through the same canonical merge/semantics or require an authenticated genesis/anchor for signed-state contracts; add host guidance for validate/update consistency.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -55,7 +60,7 @@
         "Send StateAndDelta with a delta-only effect; observe only state applied"
       ],
       "remediation": "Fix the host mapping or reject StateAndDelta explicitly; document the limitation.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -92,7 +97,7 @@
         "Send two identical concurrent updates to a non-idempotent contract; compare with sequential sends"
       ],
       "remediation": "Do not coalesce non-idempotent updates, or expose an idempotency/application count to clients.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -129,7 +134,7 @@
         "Show Calliope equal-bump: identical summaries + empty delta, persistent divergence"
       ],
       "remediation": "Document and enforce merge-law expectations; include a state digest in summaries or provide a host force-sync/audit mode.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -166,7 +171,7 @@
         "Craft RelatedState inconsistent with the real related contract and observe update_state trust"
       ],
       "remediation": "Validate related state at the host or require contracts to bind/hash it; document the trust boundary.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -203,7 +208,7 @@
         "Read executor_impl.rs verified_stored_state_hash and update_validates paths"
       ],
       "remediation": "Require purity/clock-free attestations for opt-in, shorten cache lifetime, and audit marker contracts.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -240,7 +245,7 @@
         "Attempt to race UPDATE against fresh initialization on one node"
       ],
       "remediation": "Do not ACK before apply, or return a pending status and make replay explicit.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -277,7 +282,7 @@
         "Apply conflicting orders on two nodes and compare states/summaries"
       ],
       "remediation": "Forward the client delta with ordering metadata and a retry/ack path; add contract guidance on commutative merges.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -314,7 +319,7 @@
         "Run the auth-boundary probe checks A1-A13 from research/host/TOOL_CHECKS.md on a private node"
       ],
       "remediation": "Keep CSP/XFO regression tests, narrow localhost-origin trust where possible, and consider explicit approval for delegate access from web apps.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -352,7 +357,7 @@
         "Derive the room key via the attacker's encrypted_keys entry and decrypt a victim message"
       ],
       "remediation": "Sign room descriptors with the room identity key, bind creator to room id, reject creator/key changes unless authenticated by the current creator or a roster transition, pin keys per epoch, and seal invite room ids.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -389,7 +394,7 @@
         "Forge an attestation from a trusted issuer and run foldHandles directly; verifyLogEntry rejects it"
       ],
       "remediation": "Verify entries inside the fold or expose only a guarded loader.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",
@@ -426,7 +431,7 @@
         "Append a delete/burn entry from a non-sender key and observe local state"
       ],
       "remediation": "Require entry.author == message.sender or an authorized moderator before removing local state.",
-      "source": "research-seed",
+      "source": "audit-archive",
       "tags": [
         "research",
         "seed",

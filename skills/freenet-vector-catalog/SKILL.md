@@ -44,25 +44,25 @@ thread first-PUT seq freeze) or deliberately not automated (host vectors, contro
 | FDA-C-03 | `calliope.board-fake-tombstone` | Medium | Signature spoofing | `calliope-board-forged-validate` | confirmed; implemented |
 | FDA-C-04 | `calliope.board-equal-bump-order` | High | Order execution | `calliope-board-order-divergence` | confirmed; implemented |
 | FDA-C-06 | `calliope.board-metadata-spoof` | High | Authorization | `calliope-board-metadata-spoof` | confirmed; implemented |
-| FDA-C-07 | `calliope.thread-first-put-seq-freeze` | Low | Order execution | `calliope-thread-seq-freeze` | confirmed fresh-install; not implemented |
+| FDA-C-07 | `calliope.thread-first-put-seq-freeze` | Low | Order execution | `calliope-thread-seq-freeze` | confirmed fresh-install; implemented |
 | FDA-R-01 | `radica.handle-backdate` | High | Backdating | `radica-handle-backdating` | confirmed; implemented |
 | FDA-R-02 | `radica.feed-future-divergence` | High | Stale state | `radica-future-dated-divergence` | confirmed; implemented |
 | FDA-R-03 | `radica.log-shared-fill` | High | Availability | `radica-shared-log-fill` | confirmed; implemented |
 | FDA-R-05 | `radica.feed-legacy-pow-bypass` | Medium | Signature spoofing | `radica-feed-legacy-pow` | confirmed; implemented |
 | FDA-R-05B | `radica.feed-legacy-comment-replay` | Medium | Signature spoofing | `radica-feed-legacy-comment-replay` | confirmed; implemented |
-| FDA-R-06 | `radica.log-dm-acl` | High | Authorization | `radica-log-dm-acl` | confirmed; not implemented |
-| FDA-R-07 | `radica.room-takeover` | Critical | Authorization | `radica-room-takeover` | confirmed (client chain + node); not implemented |
-| FDA-R-08 | `radica.handles-fold-trust` | Low | Host trust | `radica-handle-backdating` | defense-in-depth; not implemented |
-| FDA-R-09 | `radica.chat-delete-local` | Low | Authorization | `radica-client-integrity` | code-confirmed/likely; not implemented |
-| FDA-H-01 | `host.put-vs-update-asymmetry` | High | Host trust | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-02 | `host.stateanddelta-drops-delta` | Medium | Host trust | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-03 | `host.identical-update-coalesced` | Medium | Order execution | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-04 | `host.dedup-antientropy-trust` | Medium | Stale state | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-05 | `host.related-state-unvalidated` | Medium | Host trust | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-06 | `host.update-validates-trust` | Low | Host trust | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-07 | `host.init-queue-ack-drop` | Low | Stale state | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-08 | `host.concurrent-order-race` | Medium | Order execution | `freenet-host-trust` | code-proven; not implemented |
-| FDA-H-09 | `host.web-container-boundary` | Info | Host trust | `freenet-host-trust` | review; not implemented |
+| FDA-R-06 | `radica.log-dm-acl` | High | Authorization | `radica-log-dm-acl` | confirmed; implemented |
+| FDA-R-07 | `radica.room-takeover` | Critical | Authorization | `radica-room-takeover` | confirmed; implemented (vendored client modules + node) |
+| FDA-R-08 | `radica.handles-fold-trust` | Low | Host trust | `radica-handle-backdating` | defense-in-depth; implemented (real foldHandles) |
+| FDA-R-09 | `radica.chat-delete-local` | Low | Authorization | `radica-client-integrity` | handler-level confirmed; implemented |
+| FDA-H-01 | `host.put-vs-update-asymmetry` | High | Host trust | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-02 | `host.stateanddelta-drops-delta` | Medium | Host trust | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-03 | `host.identical-update-coalesced` | Medium | Order execution | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-04 | `host.dedup-antientropy-trust` | Medium | Stale state | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-05 | `host.related-state-unvalidated` | Medium | Host trust | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-06 | `host.update-validates-trust` | Low | Host trust | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-07 | `host.init-queue-ack-drop` | Low | Stale state | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-08 | `host.concurrent-order-race` | Medium | Order execution | `freenet-host-trust` | advisory; catalog-only |
+| FDA-H-09 | `host.web-container-boundary` | Info | Host trust | `freenet-host-trust` | advisory; catalog-only |
 | FDA-N-01 | `control.thread-state-merge-parity` | Info | Control | `freenet-contract-recon` | negative control; implemented |
 | FDA-N-02 | `control.board-pin-join` | Info | Control | `calliope-board-pin-join` | negative control |
 | FDA-N-03 | `control.thread-update-seq` | Info | Control | `freenet-contract-recon` | negative control |
@@ -95,8 +95,8 @@ vulnerabilities.
 
 1. List confirmed findings and map each to a vector/code and a skill.
 2. For each class/target in scope, note vectors that are unimplemented or unproven; call out gaps
-   (host vectors are code-proven and not exercised on a live testnet in this release; R-06, R-07, R-08,
-   R-09 and C-07 are confirmed without an automated runner; R-09 is code-confirmed/likely only).
+   (host vectors are code-audit advisories — see `docs/ADVISORIES.md` — and are catalog-only; 21 of 30 vectors are
+   executable now, including C-07, R-06, R-07, R-08 and R-09; R-09 is a handler-level reproduction).
 3. Reconcile any finding whose premise changed: thread State replacement (N-01), board pin replay (N-02),
    update-side seq install (N-03), profile `enc_pub` (R-04 control) must be recorded as disproven/controls,
    not confirmed exploits. See `research/calliope/FINDINGS.md` and `research/radica/FINDINGS.md`.
@@ -129,9 +129,10 @@ change to `src/vectors.rs`.
 
 - **Trusting old prose:** the catalog changed several times; check the current file, not memory or an
   earlier report.
-- **`implemented: false` read as "not real":** R-06/R-07/R-08/R-09 and C-07 are confirmed (R-09 only
-  code-confirmed/likely) without a runner; host vectors are code-proven; controls are intentionally not
-  implemented.
+- **`implemented: false` read as "not real":** the nine host vectors are catalog-only **advisories**
+  (`docs/ADVISORIES.md`) and are never seeded as findings; controls are intentionally not implemented. C-07,
+  R-06, R-07, R-08 and R-09 are executable in this build (R-09 handler-level). A fresh data directory starts
+  with no findings/evidence; the historical audit snapshot is opt-in via `freenet-loophole archive import`.
 - **Code collisions:** early findings used `FDA-C-001`/`FDA-H-001`; current codes are two-digit. Map by
   vector id as well as code. Calliope FINDINGS internal `N-03` (seq via update) is catalog
   `control.thread-update-seq` (FDA-N-03); don't confuse it with blob (FDA-N-04), web (FDA-N-05) or the

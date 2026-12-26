@@ -21,9 +21,15 @@ updated_at: 2026-12-26
 
 The host is a semi-trusted data plane: it enforces key identity, resource bounds and ordered local
 application, but it does not enforce state semantics. All validation and merge logic is contract WASM.
-This skill covers the nine host-trust vectors (FDA-H-01..09). Most are **code-proven** in Freenet 1.0.0;
-the contract consequences are proven on target WASM, but the host scenarios were not all replayed on a
-live testnet. Label them accordingly.
+This skill covers the nine host-trust catalog entries (FDA-H-01..09). Most are **code-proven** in Freenet
+1.0.0; the contract consequences are proven on target WASM, but the host scenarios were not all replayed
+on a live testnet. Label them accordingly.
+
+> **These are advisories, not executable findings.** The workbench does not seed them into the findings
+> database and there is no pinned vulnerable host fixture to run. They are published as versioned
+> advisories in [`docs/ADVISORIES.md`](../../docs/ADVISORIES.md) (full trust model in
+> `research/host/FINDINGS.md`). Revalidate against the host revision you actually run before relying on
+> them.
 
 ## When to use
 

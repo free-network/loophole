@@ -14,7 +14,7 @@ updated_at: 2026-12-26
 fresh-installed with one post at `seq=2^32` cannot be extended by a normal client: its next append uses
 `seq = max + 1 = 2^32 + 1`, which the update ceiling filters and validation rejects. This is a
 **fresh-install-only** issue; it is not reachable through `update_state` on an existing thread. FINDINGS
-rates it Low-Medium; the catalog marks it Low and `implemented: false`.
+rates it Low-Medium; the catalog marks it Low and `implemented: true` (executable first-PUT vector).
 
 ## When to use
 
@@ -77,8 +77,8 @@ Expected (`research/calliope/evidence/thread/results.json`, `FINDINGS.md` §FDA-
   `seq=2^32+1` append left it unchanged (`evidence/node/th_seq2pow32_installed.state.cbor`,
   `th_after_append_2pow32_plus1.state.cbor`, logs 15–18).
 
-Workbench: catalog vector `calliope.thread-first-put-seq-freeze` is `implemented: false` (no automated
-runner in this release); use the probe script or a manual fresh-instance PUT. To reproduce manually:
+Workbench: catalog vector `calliope.thread-first-put-seq-freeze` is `implemented: true` (executable first-PUT
+vector; `vector run calliope.thread-first-put-seq-freeze`); the manual fresh-instance PUT below is an alternative. To reproduce manually:
 import `preset-calliope-thread-lab` with fresh `state_hex` = the 132-byte state (or use the direct harness
 case), PUT to a node that does not host it, then send the `seq=2^32+1` delta and compare state hashes.
 `freenet-loophole vector run calliope.thread-first-put-seq-freeze` may report unimplemented — record the

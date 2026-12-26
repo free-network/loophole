@@ -15,11 +15,16 @@ weaknesses on **isolated test networks**, not to attack the public network.
   `CDgn8P42EvMqVnBaA96jDCknHmzS9qceGpLWa2nw1gap`, 0-byte state, random throwaway pubkey whose
   secret was discarded). No existing contract, identity or state was modified; all later runs
   were pinned to private ports. See `research/radica/FINDINGS.md` for the full disclosure.
-- **Fixtures are cloned.** Lab attacks use fresh parameters (`loophole-lab` deterministic keys) or
-  cloned captured states on the testnet. No deployed Calliope or Radica contract is modified.
+- **Fixtures are cloned and pinned.** Lab attacks use fresh parameters (`loophole-lab` deterministic keys)
+  or cloned captured states on the testnet. No deployed Calliope or Radica contract is modified. The
+  vulnerable contract WASM/states and Radica client modules under `assets/` are frozen snapshots for
+  reproducible test runs; do not refresh them to patched upstream code in place.
 - **Findings require evidence.** A finding is only `confirmed` when a vector oracle observes the
-  claim on captured request/response/state evidence. Negative controls and disproven leads are
-  recorded; the LLM cannot certify a finding.
+  claim on captured request/response/state evidence. No findings or evidence are pre-seeded: a fresh
+  data directory starts empty. Negative controls and disproven leads are recorded; the LLM cannot
+  certify a finding. Host audit items (`FDA-H-01..H-09`) are published as **advisories** in
+  `docs/ADVISORIES.md`, not loaded into findings. The historical audit snapshot is opt-in via
+  `freenet-loophole archive import` (source `audit-archive`).
 - **API exposure.** The HTTP API/UI binds `127.0.0.1:8787` by default and has no authentication.
   Do not bind it to an untrusted interface. The MCP endpoint inherits the same boundary.
 
@@ -35,9 +40,10 @@ The findings in `docs/FINDINGS.md` concern public Freenet contracts and the Free
   related trust assumptions. The oracle bypasses (FDA-R-01), legacy PoW bypass (FDA-R-05),
   cross-feed comment replay (FDA-R-05B) and shared-log fill (FDA-R-03) should be reported with the
   reproducers in `research/radica/`.
-- **Freenet 1.0.0** host findings are mostly design/trust boundaries (FDA-H-01..08). Report the
-  first-install asymmetry and StateAndDelta/coalescing issues to the Freenet maintainers; they are
-  best fixed by contract-author guidance plus host hardening, not emergency patches.
+- **Freenet 1.0.0** host items are design/trust-boundary **advisories** (`docs/ADVISORIES.md`,
+  FDA-H-01..H-09). Report the first-install asymmetry and StateAndDelta/coalescing issues to the
+  Freenet maintainers; they are best fixed by contract-author guidance plus host hardening, not
+  emergency patches. Revalidate advisories against the host version you run before relying on them.
 
 Do not run these attacks against production contracts or other people's nodes without written
 authorization. The tool's lab keys and payloads are intentionally public and deterministic; do
@@ -51,5 +57,10 @@ not reuse them as production identities.
   limited to the data directory (no user-controlled traversal in evidence/report paths).
 - API keys for the optional LLM are stored in SQLite settings; the API returns them masked. Do
   not expose the data directory. Use a local model or an environment key for sensitive targets.
+- The Radica client-fold vectors (`FDA-R-07/08/09`) execute the pinned vendored Radica modules in Node
+  (`assets/radica-client/`, MIT). Those are trusted audited fixtures, not untrusted target code; the
+  `--experimental-strip-types` flag is only needed to import the vendored `.ts` sources. Node is not
+  required for the other vectors or for the UI.
 - `freenet-test-network` and `freenet-stdlib` are LGPL-3.0; this repository's original code is MIT.
-  Third-party WASM fixtures retain their upstream provenance (`assets/README.md`).
+  Third-party WASM and Radica client fixtures retain their upstream provenance (`assets/README.md`,
+  `assets/radica-client/README.md`).

@@ -8,6 +8,8 @@
 .env
 .DS_Store
 node_modules/
+# Vendored vulnerable Radica client fixtures used at runtime by FDA-R-07/08/09 oracles.
+!assets/radica-client/ui/node_modules/
 **/.cargo-target/
 research/**/work/
 research/**/node*/

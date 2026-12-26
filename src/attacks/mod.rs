@@ -15,6 +15,7 @@ pub mod calliope;
 pub mod controls;
 pub mod host;
 pub mod radica;
+pub mod radica_client;
 
 #[cfg(test)]
 pub mod runner;
@@ -305,6 +306,9 @@ fn vector_is_implemented(id: &str) -> bool {
             | "radica.feed-legacy-pow-bypass"
             | "radica.feed-legacy-comment-replay"
             | "radica.log-dm-acl"
+            | "radica.room-takeover"
+            | "radica.handles-fold-trust"
+            | "radica.chat-delete-local"
             | "control.feed-legacy-profile"
             | "control.blob-immutability"
             | "control.web-signature"
@@ -335,6 +339,9 @@ async fn run_attack(state: &Arc<AppState>, def: &VectorDef, ctx: &AttackContext)
         "radica.feed-legacy-pow-bypass" => radica::attack_feed_legacy_pow_bypass(state, def, ctx).await,
         "radica.feed-legacy-comment-replay" => radica::attack_feed_legacy_comment_replay(state, def, ctx).await,
         "radica.log-dm-acl" => radica::attack_log_dm_acl(state, def, ctx).await,
+        "radica.room-takeover" => radica_client::attack_room_takeover(state, def, ctx).await,
+        "radica.handles-fold-trust" => radica_client::attack_handles_fold_trust(state, def, ctx).await,
+        "radica.chat-delete-local" => radica_client::attack_chat_delete_local(state, def, ctx).await,
         "control.feed-legacy-profile" => radica::control_feed_legacy_profile(state, def, ctx).await,
         "control.blob-immutability" => controls::control_blob_immutability(state, def, ctx).await,
         "control.web-signature" => controls::control_web_signature(state, def, ctx).await,

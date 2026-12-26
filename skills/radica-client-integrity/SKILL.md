@@ -12,8 +12,10 @@ updated_at: 2026-12-26
 
 A code-level client-integrity finding: when folding the public `inbox/<pk>` log, the Radica web client
 removes locally cached messages for any `chat_delete`/`chat_burn` entry, without checking that the entry's
-author is the victim, the message sender, or a room moderator. **Status: code-confirmed by reading; not
-reproduced end-to-end** (needs a browser/UI harness), severity Low. Findings `FDA-R-09`.
+author is the victim, the message sender, or a room moderator. **Status: handler-level reproduction by the
+executable vector `radica.chat-delete-local`** — it extracts the exact branch from the vendored
+`ui/src/freenet.ts:1935-1942` and executes it against a localStorage stub; the full browser/UI persistence
+path is not booted. Severity Low. Findings `FDA-R-09`.
 
 ## When to use
 
@@ -21,8 +23,8 @@ reproduced end-to-end** (needs a browser/UI harness), severity Low. Findings `FD
   `ui/src/freenet.ts` inbox handling.
 - You need to distinguish this local-cache effect from private-room takeover (FDA-R-07) and from
   log-level message eviction (FDA-R-06).
-- You are deciding whether this is worth a finding in a report (it is a "likely / code-confirmed" item,
-  not a proven exploit chain).
+- You are deciding whether this is worth a finding in a report (it is a handler-level, code-confirmed item,
+  not a full end-to-end bot exploit chain).
 
 ## Root cause
 
@@ -45,9 +47,11 @@ reproduced end-to-end** (needs a browser/UI harness), severity Low. Findings `FD
 
 ## Proof playbook
 
-There is no automated runner and no dedicated repro artifact for R-09 in this pass
-(`radica.chat-delete-local` is `implemented: false`). Evidence is a source review; document it as
-"likely / code-confirmed", not "confirmed on node".
+The executable vector `radica.chat-delete-local` runs the exact extracted handler branch from the vendored
+`assets/radica-client/ui/src/freenet.ts:1935-1942` against a localStorage stub (`assets/radica-client/oracle/chat_delete.mjs`):
+an attacker-authored `chat_delete` removes the victim's local message, `chat_burn` removes another, a
+`chat_read` control keeps them, and the handler references no author. Document it as a handler-level
+reproduction, not as a full browser/IndexedDB end-to-end proof.
 
 ```bash
 cd /home/maciej/radica
@@ -77,12 +81,12 @@ is limited to the window/pending messages — say so.
 - [ ] The victim/room/message identifiers and how the attacker learned them (public `dm/`/`room/` logs).
 - [ ] The exact attacker inbox entry (author, id, body, ts, v/PoW, sig) and how it was appended.
 - [ ] Local-cache state before/after folding; whether a log refresh restores the message and when.
-- [ ] Explicit status: code-confirmed/likely, not end-to-end reproduced; no node/browser artifact claimed.
+- [ ] Explicit status: handler-level reproduction (exact branch executed); full UI persistence not booted; no node/browser artifact claimed.
 
 ## False positives / pitfalls
 
-- **Do not present this as confirmed/end-to-end.** Findings labels it "Likely (code-confirmed;
-  end-to-end persistence not reproduced)". The message is re-created from the `dm/`/`room/` log on the
+- **Do not present this as a full end-to-end/browser proof.** The finding is scoped to the handler logic
+  (handler-level reproduction; full UI persistence not reproduced). The message is re-created from the `dm/`/`room/` log on the
   next fold, so the lasting impact is uncertain; scope it honestly (transient hiding / pending local
   messages).
 - **Not a log/contract bug:** `dm/`/`room/` logs and inbox are open by design (FDA-R-06); the defect is the
