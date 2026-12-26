@@ -978,6 +978,15 @@ the old data dir and start from scratch).
   (`/tmp/clean-settings.png`); Test network shows `primary` / `tn_b1889d208118` running
   (`/tmp/clean-testnet.png`); Overview `/tmp/clean-overview.png`. Findings, Evidence, Vectors,
   Skills and Reports pages also rendered.
-- **Final state:** live workbench at `http://127.0.0.1:8787` is the fresh, empty instance;
-  all previous runs, findings, assets, evidence, reports, testnets and the custom vector are
-  preserved in the backup directory.
+- **Final state (as verified at ~21:57 CET):** the live workbench at
+  `http://127.0.0.1:8787` was the fresh, empty instance; all previous runs, findings, assets,
+  evidence, reports, testnets and the custom vector are preserved in the backup directory. The
+  clean-start server, fresh `primary` testnet, sidecar, 8.5 MB data dir and the 30-vector /
+  31-skill catalog remain as described above.
+- **After verification:** at **21:58:40 CET** an autonomous run `run_4d0d8c1e80a3`
+  ("audit and exploit https://github.com/scobru/freehole", `goal_mode=autonomous`, 20M token
+  budget) was created through the live workbench and is running (planner + a `reverse` worker;
+  intent "Fetch, map and provision scobru/freehole target"; `max_tool_calls=0`,
+  `max_agents=0`, `worker_count=0`). It was not created by the verification scripts or tests
+  (which use isolated temp data dirs) and was left untouched; the clean-state counts above are
+  the snapshot taken before that run, and the clean-state screenshots predate it.
