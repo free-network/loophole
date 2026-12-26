@@ -1560,6 +1560,7 @@ pub(crate) async fn build_retest_context(state: &AppState, retest: &Retest) -> R
         "testnet": {
             "id": testnet.id,
             "name": testnet.name,
+            "cluster_name": testnet.name,
             "status": testnet.status,
             "gateways": testnet.gateways,
             "peers": testnet.peers,

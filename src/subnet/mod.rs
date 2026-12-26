@@ -181,18 +181,6 @@ pub fn run_budget_after_grant(run: &Run, add: u64) -> u32 {
     }
 }
 
-fn executed_tool_calls(state: &AppState, run_id: &str) -> usize {
-    state
-        .db
-        .list_tool_calls(run_id)
-        .map(|v| {
-            v.into_iter()
-                .filter(|t| t.status != crate::model::ToolCallStatus::Denied)
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 fn subagent_budget_max(a: &AgentSummary) -> Option<u64> {
     a.budget.get("max_tokens").and_then(Value::as_u64)
 }
@@ -275,7 +263,6 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     let mut pending_grant = 0u64;
     let mut revive = was_failed;
     let mut warnings: Vec<String> = Vec::new();
-    let mut agents_total = 0usize;
 
     if run.kind == RunKind::Autonomous {
         // The sidecar is needed for agent budgets (and to resume a failed run).
@@ -286,7 +273,6 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             .into_iter()
             .filter(|a| a.tenant.as_deref() == Some(run_id))
             .collect();
-        agents_total = mine.len();
         // The run row's token counter can lag behind the hub (e.g. a goals-phase failure is
         // finalized before the next usage sync). Include the hub's usage in the base so a
         // grant always adds its full amount of headroom beyond what was actually spent.
@@ -414,21 +400,6 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                         serde_json::to_value(&it).unwrap_or(Value::Null),
                     );
                 }
-            }
-        }
-        if run.max_agents > 0 && agents_total >= run.max_agents as usize {
-            warnings.push(format!(
-                "max_agents ({}) is already reached by the {} prior agent(s) of this run; the resumed planner may hit the agent cap",
-                run.max_agents, agents_total
-            ));
-        }
-        if run.max_tool_calls > 0 {
-            let calls = executed_tool_calls(state, run_id);
-            if calls >= run.max_tool_calls as usize {
-                warnings.push(format!(
-                    "the tool-call budget is also exhausted ({} / {}); the resumed run will stop again unless that budget is raised",
-                    calls, run.max_tool_calls
-                ));
             }
         }
         if run.max_wall_secs > 0 {

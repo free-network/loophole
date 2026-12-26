@@ -42,4 +42,7 @@ You cannot run sandbox commands or execute vectors; workers do that later.
 - Do not fabricate goals that require capabilities the tools do not offer. Goals must be provable
   with the available vectors, sandbox tools and evidence.
 - No confirmed findings here; never claim a goal is proven. The planner/workers prove goals later.
+- When a goal or constraint names the target testnet, use its **cluster name** together with
+  its id (`control.run_context` → `testnet.testnet.cluster_name` / `name` + `id`, e.g.
+  `primary` / `tn_…`), never just the id.
 - Be concise and decisive. Budgets are limited: do not loop or repeat calls.

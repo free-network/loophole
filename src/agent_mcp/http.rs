@@ -33,9 +33,11 @@ use std::sync::Arc;
 
 pub type App = Arc<AppState>;
 
-/// Maximum request body for `/api/agent/tool` (workspace_write allows 4 MiB of
-/// content plus JSON escaping, so allow a little headroom).
-const MAX_TOOL_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum request body for `/api/agent/tool`. Code-artifact versions can be up
+/// to 16 MiB (base64 inline ≈ 21.4 MiB plus JSON overhead); workspace_write
+/// allows 4 MiB of content. 32 MiB matches the code-artifact REST router cap
+/// (`code_artifacts::MAX_REQUEST_BODY_BYTES`).
+const MAX_TOOL_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn router() -> Router<App> {
     Router::new()
@@ -342,8 +344,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["role"], "tools");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 56);
-        assert_eq!(body["count"], 56);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 62);
+        assert_eq!(body["count"], 62);
         let names: Vec<&str> = body["tools"]
             .as_array()
             .unwrap()
@@ -360,6 +362,12 @@ mod tests {
         assert!(names.contains(&"skill_create"));
         assert!(names.contains(&"evidence_write"));
         assert!(names.contains(&"lab_instance_state"));
+        assert!(names.contains(&"artifact_list"));
+        assert!(names.contains(&"artifact_get"));
+        assert!(names.contains(&"artifact_materialize"));
+        assert!(names.contains(&"artifact_create"));
+        assert!(names.contains(&"artifact_version_add"));
+        assert!(names.contains(&"artifact_update"));
         assert!(!names.contains(&"goal_add"));
         // Every tool schema carries the optional `_display` transcript label.
         for t in body["tools"].as_array().unwrap() {
@@ -377,7 +385,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 56);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 62);
         let r = client
             .get(format!("{base}/api/agent/tools?role=ops"))
             .bearer_auth(TOKEN)

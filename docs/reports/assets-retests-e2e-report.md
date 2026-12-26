@@ -1,6 +1,6 @@
 # Contract assets, retests, reverse worker, agent tools and readable transcripts — implementation & verification report
 
-Date: 2026-12-26 (second session). Plan/contract:
+Date: 2026-12-26 (second session; §§13–14 added later the same day). Plan/contract:
 [`docs/plans/contract-assets-retest-and-agent-tools.md`](../plans/contract-assets-retest-and-agent-tools.md).
 Companion docs: [`docs/API.md`](../API.md), [`docs/UI.md`](../UI.md),
 [`docs/SKILLS.md`](../SKILLS.md), [`README.md`](../../README.md),
@@ -756,3 +756,228 @@ the Findings page and downloaded as one ZIP of `.md` files.
   **`tn_69295d06ab50`**, `:7509` untouched; 20 runs / 33 findings / 13 assets / 31 vectors /
   31 skills preserved. Export endpoints are read-only; no live run was started, steered or
   resumed and no workbench data was mutated.
+
+## 13. Follow-up (same day): shared code artifacts library
+
+Operator request: add **code artifacts** that can be shared between workers (for example
+decompiled contracts), persist between sessions and are shared workbench-wide. Choices made
+with the operator: named multi-file bundles (text/code + optional small binaries), persistent
+library with optional asset(+version) link, agent MCP tools + compact `run_context` summary +
+copy into `/workspace` for execution, immutable revisions, a dedicated **Code artifacts** page
+with asset/finding links, run agents may write (clean-room retester excluded by default),
+humans curate/edit/delete, and explicit caps.
+
+### 13.1 What was delivered
+
+| Workstream | Location | Summary |
+| --- | --- | --- |
+| Store | `src/code_artifacts/{mod,store,tests}.rs`, models in `src/model.rs`, tables in `src/db.rs`, `Config::code_artifacts_dir()` in `src/config.rs` | `CodeArtifact` / `CodeArtifactVersion` / `CodeArtifactFile`; SQLite rows (`code_artifacts`, `code_artifact_versions`) plus content-addressed blobs at `<data>/code-artifacts/blobs/<2>/<blake3>`. Immutable versions are full snapshots built from a base version + file upserts − `remove_paths`; no-op and empty versions rejected. A process-local mutation lock prevents blob-GC races; delete removes rows and garbage-collects unreferenced blobs. Limits: 4 MiB/file, 16 MiB/version, 200 files/version, 100 versions/artifact, 500 artifacts, 32 MiB request body. Paths are relative POSIX (no `..`, leading `/`, `:`, control characters; `\` normalized); text is auto-detected UTF-8 or forced via `encoding`; base64 accepts any bytes. |
+| Links & queries | `src/code_artifacts/store.rs` | At most one optional contract asset (+ version belonging to it) and one optional finding; `asset_version_id` alone derives its asset, changing/clearing the asset clears a stale version; tri-state PATCH keeps omitted fields and clears with `null`/`""`. `run_id` filtering matches the creator run, any version's run, or a linked finding's run. List `q` searches metadata, tags, ids, version notes and file paths (not file contents); list descriptions are capped at 400 chars. `run_context_summary` returns `{count, shown, truncated, artifacts[≤10], tools[6], note}` prioritizing artifacts linked to the run's assets/findings, then recent, with no file bodies. |
+| REST API | `src/code_artifacts/http.rs`, merged in `src/server/mod.rs` | `GET/POST /api/code-artifacts`, `GET/PATCH/DELETE /api/code-artifacts/:id`, `POST /:id/versions`, `GET /:id/download`, `GET /:id/versions/:version/download`, `GET /:id/versions/:version/files/{*path}?download=1`. `200/400/404/409` JSON errors (`{error}`), `nosniff`, per-file `x-code-artifact-version`/`x-code-artifact-blake3`; create/version/update/delete emit SSE `code_artifact` events. Full contract documented in `docs/API.md`. |
+| Agent tools & policy | `src/code_artifacts/tools.rs`, `src/agent_mcp/{tools,http}.rs`, `src/subnet/{policy,hcl,http}.rs`, `src/retest/{runner,tools}.rs`, prompts, skills | Six tools, both roles: `artifact_list`, `artifact_get`, `artifact_materialize`, `artifact_create`, `artifact_version_add`, `artifact_update` (tool counts **62 control / 62 tools**). `artifact_create`/`artifact_version_add` accept agent-only `workspace_path` per file (resolved host-side from the caller run's `/workspace`, base64-inlined before store, max 4 MiB); `artifact_materialize` copies a version into `/workspace/artifacts/<id>-v<version>/` (or `target_dir`, overwrite default false, symlink/escape guarded). `artifact_list`/`artifact_get` are idempotent; the goals agent may read but not mutate; clean-room retesters are excluded by the policy allowlist, MCP dispatch, `retest_context`, and the retester prompt. `run_context` carries the compact `code_artifacts` summary; the supervisor context has a compact Code artifacts section and tool briefing; prompts/skills (`agent-toolbox`, `target-provisioning`) document the workflow and the untrusted-data rule. Agent tool body limit raised to 32 MiB and the pre-tool hook route got `DefaultBodyLimit::max(32 MiB)`. |
+| UI | `web/index.html`, `web/app.js`, `web/style.css` | Sidebar **Code artifacts** + routes `#/code-artifacts` and `#/code-artifacts/:id`; list with search, kind/language filters, removable asset/finding filter chips and cards with sibling Open / ZIP / Edit metadata / Delete; create modal with metadata, tags, asset+version, finding, multi-file upload, editable staged paths, pasted text file, binary base64 and client-side caps. Detail page: Download ZIP, Add version, Edit metadata, Delete; version selector, lazy file tree + line-numbered viewer (bounded), binary hex dump, copy/raw download/blake3; inline text edit on the latest version → new version; Add-version modal (base version, upserts, removals); version history ZIP links; provenance/links/identity panels; SSE refresh deferred while editing. Asset detail (`#asset-artifacts`) and finding detail (`#fd-artifacts`) panels are lazy-loaded with refresh/SSE, ZIP links and **New artifact** deep links (`?new=1&asset_id=…` / `?new=1&finding_id=…`); global search includes a Code artifacts group. |
+| Docs | `README.md`, `docs/API.md`, `docs/UI.md`, prompts, skills | Routes, tools, limits, CLI-visible settings, page map, component/query-parameter inventory and prompt guidance updated. |
+
+### 13.2 Automated verification
+
+- `RUSTC_WRAPPER= cargo test --lib --quiet` → **250 tests, 239 passed, 0 failed, 11 ignored**
+  (ignored are the existing environment-gated real-sandbox/live-network tests).
+- New code-artifact coverage (11 tests): `src/code_artifacts/tests.rs` (8: create/versions/links/
+  filters/ZIP, delete + GC + dedupe, validation/paths/sizes/encoding/caps, persistence across
+  reopen, run-context prioritization/truncation, HTTP router CRUD/errors, blob-path containment,
+  tools dispatch + `workspace_path` + materialize + role guards), `http.rs` (1), `tools.rs` (2:
+  tool definitions/roles and roundtrip). Additional tests: agent
+  `code_artifact_tools_roundtrip_and_role_gating`, supervisor
+  `context_text_lists_code_artifacts_and_tool_briefing`, policy/HCL registry checks, settings
+  removed-limit rejection, autonomous-run budget persistence, HCL `search_history` and
+  unlimited `max_children`, and `run_context`/`testnet_info` cluster-name assertions.
+- `node --check web/app.js` passes; `git diff --check` is clean.
+
+### 13.3 Live workbench UI end-to-end (Playwright, real backend)
+
+Run on `http://127.0.0.1:8787` against the real backend with the release binary (all actions
+through the browser; no console or page errors):
+
+- **Create:** opened `#/code-artifacts` → **New artifact**, uploaded `decompiled.js` and binary
+  `state.bin`, pasted `src/poc.js`, linked asset `asset_calliope_web` / version
+  `aver_preset_calliope_web` and finding `FDA-R-07` → artifact `caf_1a225b89d245`
+  ("E2E Decompiled Bundle"), v1 with 3 files / 75 B and 1 version row.
+- **Viewer:** text file rendered with line numbers and **Edit latest**; `state.bin` rendered as a
+  hex dump with editing disabled; raw bytes readable via download.
+- **Versions:** inline edit → v2 (content changed); **Add version** from v2 adding `extra.txt`
+  and removing `state.bin` → v3; 3 version rows; viewing v1 showed only **Edit latest**.
+- **ZIPs:** v3 `E2E-Decompiled-Bundle-v3.zip` (411 B) and v1 `E2E-Decompiled-Bundle-v1.zip`
+  (389 B) were downloaded and validated with Python `zipfile`: exact names
+  `[decompiled.js, extra.txt, src/poc.js]` / `[decompiled.js, src/poc.js, state.bin]`, matching
+  contents (including the raw `state.bin` bytes 0–5) and no CRC errors.
+- **Panels:** asset detail Code artifacts panel showed count 1 with row "E2E Decompiled Bundle"
+  and a ZIP link; New artifact deep link `#/code-artifacts?new=1&asset_id=asset_calliope_web`.
+  Finding detail panel showed the same artifact and `?new=1&finding_id=FDA-R-07`.
+- **Metadata:** renamed to "E2E Decompiled Bundle (renamed)" and cleared asset/finding links
+  (UI sends `""`); links disappeared and tags updated.
+- **Search & delete:** global search hit showed the Code artifacts group; deleting the artifact
+  left the list at `0 of 0 artifacts`, DB `code_artifacts`/`code_artifact_versions` rows at 0/0
+  and no blobs; old live counts (20 runs / 33 findings / 13 assets / 31 vectors / 31 skills)
+  were unchanged.
+- Screenshots: `/tmp/live-ca-detail.png`, `/tmp/live-ca-create-modal.png`,
+  `/tmp/live-ca-asset-panel.png`, `/tmp/live-ca-finding-panel.png`,
+  `/tmp/live-run-cluster-target.png`; ZIPs `/tmp/live-ca-v1.zip`, `/tmp/live-ca-v3.zip`.
+
+### 13.4 Real-LLM agent E2E: persistence and cross-session reuse
+
+A temporary workbench (`/tmp/lp-ca-agent` on `127.0.0.1:18991`, real DeepSeek
+`deepseek-flash`, debug sidecar) was used for real-agent verification and then removed:
+
+- **Run 1** (`run_88b08a2a54a2`, planner `0fc38c77-a97c-4b08-b20c-41ee37e1ff73`) completed.
+  Its planner actually called the built-in `search_history` tool with
+  `{"pattern":"shared code-artifact library","page":1}` → `messages:2, matches:1` (one hit on
+  its own prompt; the second message was summarised), and called `control.artifact_create`
+  successfully. Created artifact `caf_276068656b58` `e2e-shared-code` (kind `notes`, language
+  `Text`, message "initial real-LLM version", file `hello.txt` = `hello from the shared code
+  library\n`, 35 B, blake3 `98935fa1ee8eeebcb3a63d94e4921f8836c2c9c6d0a93f6db6f59bbeb50d80a3`),
+  provenance `created_by=agent`, planner, run. Raw file GET returned the content.
+- **Restart persistence:** the temp server (and its sidecar) was restarted on the same data
+  dir; `GET /api/code-artifacts` still returned the artifact (`count=1`, latest version 1).
+- **Cross-session read:** a second real-LLM run (`run_c18593a9d55b`, fresh planner
+  `46c05480-a9a9-4f0e-8b98-ec1635cc6e2d`) completed and its recorded tool calls include
+  `control.run_context` (ok) and `control.artifact_get` (ok; args `artifact_id`, `path`).
+  Its planner report states `code_artifacts.count = 1`, names `e2e-shared-code`
+  (`caf_276068656b58`), and quotes `hello.txt` verbatim. (It also attempted `goal_prove`,
+  which the server correctly rejected because the operator goal was oracle-worded and no
+  confirmed finding existed; it then abandoned the goal with a reason. This is expected
+  validation behaviour, not a library defect.) The library remained 1 artifact / v1 after
+  the run.
+- **Direct agent-tool checks** (bearer token, run-1 planner meta): `run_context` returned
+  `code_artifacts {count:1, shown:1, truncated:false, artifacts:[…], tools:[6], note}`;
+  `artifact_get` returned the 35-byte content with matching blake3; `artifact_materialize`
+  copied the version to `artifacts/caf_276068656b58-v1` and reported
+  `/workspace/artifacts/caf_276068656b58-v1/hello.txt`, present on the host under the run
+  workspace (`runs/run_88b08a2a54a2/workspace/...`).
+- Cleanup: temp server/sidecar stopped, `:18991` down, `/tmp/lp-ca-agent` removed.
+
+### 13.5 Notes and limitations
+
+- `q` on REST list and `artifact_list` searches metadata/paths/notes, not file contents;
+  `artifact_get` reads bounded content slices. Versions are immutable full snapshots (no
+  diffs/merges); identical manifests are rejected with `409 no changes`.
+- Artifact contents are untrusted data; the tool prompt/result notes say so and the clean-room
+  retester cannot call artifact tools or see the library. Role exclusion is covered by unit
+  tests and policy/allowlist checks (no live retester artifact call was exercised).
+- Limits are enforced server-side (see 13.1); the UI mirrors the client-side caps.
+
+## 14. Follow-up (same day): history search, cluster-named testnets, limit removal and clean restart
+
+### 14.1 Cross-session history search (`search_history`)
+
+- `src/subnet/hcl.rs` now writes `search_history = true` into **every** agent type block (5
+  agents: goals, planner, worker, reverse, retester); a unit test asserts the count is 5 and
+  that the generated HCL contains it. The built-in tool searches the agent's whole
+  conversation history, including messages compaction summarised away (oldest hits first, 20
+  per page; `search_history(pattern, page?)`).
+- Prompts (`planner`, `worker`, `reverse`, `goals`, `retester`) and the agent-toolbox skill
+  explain when to use it to recover earlier goals/ids/facts/commands instead of guessing.
+- Verified live in the real-LLM run-1 transcript (§13.4): the planner actually invoked
+  `search_history`, and the runtime returned `{"pattern":"shared code-artifact library",
+  "messages":2,"hits":[…],"matches":1,"page":1,"pages":1,"next_page":null}`.
+
+### 14.2 Testnet targets named by cluster name
+
+- **Backend context:** `run_context` now includes a top-level `target_testnet_cluster`
+  (cluster name + id) and `testnet.testnet.cluster_name`; `testnet_info` adds
+  `cluster_name` and a note naming the cluster; the supervisor's run context renders
+  `- Target testnet cluster: **primary** (`tn_…`, status=running)`, the target instance as
+  `Target instance: … (on target testnet cluster **primary** (`tn_…`))` and an explicit
+  `Target testnet cluster for this run: **primary** (`tn_…`)` line; the clean-room retest
+  context adds `testnet.cluster_name`. Prompts for planner/worker/reverse/goals/retester
+  instruct agents to mention the cluster name together with its id.
+- **UI:** run list target cell and run detail target chip show `primary · tn_…` with the title
+  `Target testnet cluster: primary (tn_…)`; New Run, Fork, Vector and Import modals label the
+  selector **Target testnet cluster** and list options like `primary — running · 3 node(s)`.
+- **Verified:** on the pre-restart live data, run list/detail chips read
+  `primary · tn_6930157…` with title `Target testnet cluster: primary (tn_69301575f25b)`
+  (screenshot `/tmp/live-run-cluster-target.png`); unit tests assert the supervisor/run_context
+  text (`context_text_names_testnet_cluster_and_states_limits_are_removed`,
+  `skills_vectors_and_testnet_info`). On the clean workbench the New Run modal shows
+  `Target testnet cluster` with `primary — running · 3 node(s)` and the testnet page names
+  `primary` / `tn_b1889d208118` (screenshots `/tmp/clean-new-run.png`,
+  `/tmp/clean-testnet.png`). Lower-level deployment tables/retest metadata still show short
+  testnet ids where they refer to a deployment rather than the run target.
+
+### 14.3 Subagent-spawn and tool-call limits removed
+
+Operator request: remove the subagent spawn limit and the tool-call limit.
+
+- **Settings:** removed `agent_planner_max_children`, `agent_default_max_tool_calls` and
+  `agent_default_max_agents` from `src/state.rs` (fields/defaults/constants) and from the
+  settings view/validation in `src/server/mod.rs`. `PUT /api/settings` now rejects those keys
+  with `400` ("… was removed …") both as a single-key body and inside a bulk map; the view no
+  longer contains them. Existing tests were updated and assert both forms.
+- **Generated HCL / runs:** `max_children` is always `u32::MAX` (rendered
+  `max_children = 4294967295`), worker count is `u32::MAX`; autonomous runs always store
+  `worker_count = 0`, `max_tool_calls = 0`, `max_agents = 0` and ignore legacy request fields
+  (`0` = unlimited). Vector-mode runs keep their 1–16 worker validation.
+- **Enforcement:** the supervisor no longer checks tool-call or agent caps, and the run context
+  / prompts state `No subagent-spawn limit and no tool-call limit` (with a note that token,
+  wall-clock, re-prompt and per-agent token budgets still apply). The removed token-grant
+  warnings are gone; only the wall-clock warning remains. Prompt wording in `planner`/`worker`
+  dropped "spawn at most the configured number" in favour of unlimited concurrency within the
+  token/wall budgets. Still enforced: token budgets, wall clock, max rounds/re-prompts,
+  per-agent token budgets, lab testnet caps (≤3 running, ≤1 gateway, ≤2 peers), sandbox/network
+  allowlists and the clean-room retester allowlist.
+- **UI:** New Run modal and Settings no longer show max-tool-call/max-agent/planner-children
+  fields; autonomous runs hide the worker-count field (vector mode keeps 1–16); budget copy
+  explains there is no spawn or tool-call cap.
+- **Verified:** `/api/settings` has no removed keys and PUT returns `400`; clean HCL has
+  `search_history = true` ×5 and `max_children = 4294967295`; tools count 62/62; the live/clean
+  New Run modal has `hasMaxToolCalls: false`, `hasMaxAgents: false`, token/wall/re-prompt fields
+  present and workers hidden; Settings has none of the removed fields and says there is no
+  subagent-spawn or tool-call cap. Legacy runs in the backup DB may still store old
+  `max_tool_calls`/`max_agents` values, but they are ignored by the current code.
+
+### 14.4 Clean data dir: backup and fresh start
+
+Operator request: after everything is done, restart Loophole with a clean data dir (back up
+the old data dir and start from scratch).
+
+| | Pre-restart | After clean restart |
+| --- | --- | --- |
+| Server | PID 1519155, binary built 21:49:43, data dir `freenet-loophole/data` | PID 1525116, same binary 21:49:43, fresh `data/` |
+| Sidecar | PID 1519286, port 44141, cluster v4 hash `c22ac16b…` | PID 1525245, port 40755, cluster v1 hash `c22ac16b…` |
+| Lab testnet | `tn_019a336a48dc` **primary**, 3 running nodes | `tn_b1889d208118` **primary**, 3 running nodes |
+| Runs / findings / code artifacts | 20 / 33 / 0 | 0 / 0 / 0 |
+| Evidence / reports | existing from prior runs | 0 / 0 |
+| Assets | 13 | 7 seeded presets |
+| Vectors / skills | 31 / 31 | 30 built-in / 31 |
+| Data size | 74 MB | 8.5 MB |
+| `:7509` | PID 4957, HTTP 200 | PID 4957, HTTP 200 (untouched) |
+
+- **Backup:** the entire old data dir was moved (same filesystem) to
+  **`/home/maciej/freenet-rev/freenet-loophole-data-backup-full-20261226-215607`** (74 MB at
+  move; 70 MB on disk after WAL settling). It retains `loophole.db` (verified
+  `runs=20`, `findings=33`, `assets=13`), `runs/`, `code-artifacts/`, `reports/`, `evidence/`,
+  `testnets/`, `subnet/`, `contract-assets/`, `crate-cache/` etc. The previous backup
+  `…-20261226-192738` was left untouched. The old 31st vector was the custom vector
+  `custom.prov-c-01` created during the target-provisioning E2E; the clean catalog is the 30
+  built-ins. To restore, stop the server and swap the backup dir back to `data/` (not done).
+- **Stop:** the old server received `SIGTERM`; it did not exit within 25 s and was `SIGKILL`ed,
+  after which its remaining children (3 `freenet network` nodes + the sidecar) were terminated.
+  `:8787` was confirmed down; `:7509` remained HTTP 200 throughout.
+- **Fresh start:** `./target/release/freenet-loophole serve --testnet --peers 2` started from
+  the clean data dir (log `/tmp/loophole-serve.log`, PID in `/tmp/loophole-serve.pid`); health
+  `ok`, LLM configured from the environment, sidecar running, new primary testnet 3/3 alive.
+  Clean-data checks: 0 runs, 0 findings, 0 code artifacts, 0 evidence, 0 reports, 7 seeded
+  asset presets, 30 vectors, 31 skills; HCL `search_history = true` ×5 and
+  `max_children = 4294967295`; removed settings absent; `/api/agent/tools` 62 control / 62
+  tools with the 6 artifact tools in both roles.
+- **Clean-state Playwright smoke (read-only, 0 console/page errors):** Overview and all pages
+  render; Code artifacts shows `0 of 0 artifacts`, empty state and **New artifact**
+  (`/tmp/clean-code-artifacts.png`); Assets shows 7 cards; Agent runs has 0 rows; New Run modal
+  has no max-tool-call/max-agent fields, hides workers for autonomous mode, labels the target
+  **Target testnet cluster** with `primary — running · 3 node(s)` (`/tmp/clean-new-run.png`);
+  Settings has no removed limit fields and states there is no subagent-spawn/tool-call cap
+  (`/tmp/clean-settings.png`); Test network shows `primary` / `tn_b1889d208118` running
+  (`/tmp/clean-testnet.png`); Overview `/tmp/clean-overview.png`. Findings, Evidence, Vectors,
+  Skills and Reports pages also rendered.
+- **Final state:** live workbench at `http://127.0.0.1:8787` is the fresh, empty instance;
+  all previous runs, findings, assets, evidence, reports, testnets and the custom vector are
+  preserved in the backup directory.

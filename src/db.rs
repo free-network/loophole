@@ -194,6 +194,19 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_retests_finding ON retests(finding_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_retests_asset ON retests(asset_id);
             CREATE INDEX IF NOT EXISTS idx_retests_status ON retests(status);
+            CREATE TABLE IF NOT EXISTS code_artifacts (
+                id TEXT PRIMARY KEY, data TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                language TEXT NOT NULL, asset_id TEXT, finding_id TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_updated ON code_artifacts(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_asset ON code_artifacts(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_finding ON code_artifacts(finding_id);
+            CREATE TABLE IF NOT EXISTS code_artifact_versions (
+                artifact_id TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
+                digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, version)
+            );
             "#,
         )?;
         Ok(())
@@ -1386,6 +1399,135 @@ impl Db {
         let mut out = Vec::new();
         for r in rows {
             out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
+    // ---- shared code artifacts -------------------------------------------
+
+    /// Insert a new artifact and its first version atomically (version 1).
+    pub fn create_code_artifact(&self, a: &CodeArtifact, v: &CodeArtifactVersion) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO code_artifacts(id, data, name, kind, language, asset_id, finding_id, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                a.id, json(a)?, a.name, a.kind, a.language, a.asset_id, a.finding_id,
+                a.created_at, a.updated_at
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO code_artifact_versions(artifact_id, version, data, digest, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![v.artifact_id, v.version, json(v)?, v.digest, v.created_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert artifact metadata (versions live in their own immutable table).
+    pub fn save_code_artifact(&self, a: &CodeArtifact) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO code_artifacts(id, data, name, kind, language, asset_id, finding_id, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, name = excluded.name,
+                kind = excluded.kind, language = excluded.language, asset_id = excluded.asset_id,
+                finding_id = excluded.finding_id, updated_at = excluded.updated_at",
+            params![
+                a.id, json(a)?, a.name, a.kind, a.language, a.asset_id, a.finding_id,
+                a.created_at, a.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_code_artifact(&self, id: &str) -> Result<Option<CodeArtifact>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM code_artifacts WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_code_artifacts(&self) -> Result<Vec<CodeArtifact>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM code_artifacts ORDER BY updated_at DESC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifact>(r?)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete an artifact and all of its version rows atomically. Returns whether it existed.
+    pub fn delete_code_artifact(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM code_artifact_versions WHERE artifact_id = ?1", params![id])?;
+        let removed = tx.execute("DELETE FROM code_artifacts WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Allocate the next immutable version number for an artifact and insert it atomically.
+    /// Returns the allocated version. The artifact row itself is not rewritten on version
+    /// adds (effective `updated_at` is derived from the latest version by the store).
+    pub fn append_code_artifact_version(&self, v: &mut CodeArtifactVersion) -> Result<u32> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM code_artifact_versions WHERE artifact_id = ?1",
+            params![v.artifact_id],
+            |r| r.get(0),
+        )?;
+        let next = u32::try_from(next).map_err(|_| anyhow::anyhow!("code artifact version overflow"))?;
+        v.version = next;
+        tx.execute(
+            "INSERT INTO code_artifact_versions(artifact_id, version, data, digest, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![v.artifact_id, v.version, json(v)?, v.digest, v.created_at],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn get_code_artifact_version(&self, artifact_id: &str, version: u32) -> Result<Option<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM code_artifact_versions WHERE artifact_id = ?1 AND version = ?2",
+                params![artifact_id, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_code_artifact_versions(&self, artifact_id: &str) -> Result<Vec<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT data FROM code_artifact_versions WHERE artifact_id = ?1 ORDER BY version ASC",
+        )?;
+        let rows = stmt.query_map(params![artifact_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifactVersion>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_code_artifact_versions(&self) -> Result<Vec<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT data FROM code_artifact_versions ORDER BY artifact_id ASC, version ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifactVersion>(r?)?);
         }
         Ok(out)
     }

@@ -192,11 +192,27 @@ data/crate-cache/      crates.io sources fetched by fetch_crate_source (mounted 
   `#/findings` and **Export ZIP of MD** downloads one `.md` per selected finding in a single
   ZIP. A single export embeds the same finding-details block as reports plus its source
   run/target, methodology and limitations.
+- **Shared code artifacts.** A workbench-wide, persistent library for sharing code between
+  workers, runs and sessions — decompiled contracts, reusable source, PoCs, scripts, patches
+  and notes. Each artifact is a named multi-file bundle (text/code + optional small binaries)
+  with optional language/kind/tags, an optional contract-asset + version link and finding
+  link, and run/agent/role provenance. Revisions are **immutable**: adding a version applies
+  file upserts/removals on top of a base version; history, files, hashes and provenance are
+  browsable. Content is stored content-addressed under `<data>/code-artifacts/` and survives
+  restarts/backups. Agents discover the library via `run_context.code_artifacts`, and use
+  `artifact_list`/`artifact_get`/`artifact_materialize` to inspect or copy a version into
+  `/workspace`, and `artifact_create`/`artifact_version_add`/`artifact_update` to publish and
+  curate (including `workspace_path` uploads straight from `/workspace`). Clean-room retesters
+  are excluded from the library. The **Code artifacts** page browses/searches artifacts, shows
+  the file tree and a bounded line-numbered viewer, edits text files as new versions, manages
+  metadata/links, downloads a version ZIP and deletes artifacts; asset and finding detail pages
+  list linked artifacts. HTTP: `GET/POST /api/code-artifacts`, `GET/PATCH/DELETE
+  /api/code-artifacts/:id`, `POST /api/code-artifacts/:id/versions`, version ZIP/raw file routes.
 - **Web UI.** Dense, monospace-first console with flat enterprise styling, light and dark
   themes (top-bar toggle, persisted), live SSE, run timeline, transcripts, attack lab, findings
-  browser (with multi-select Markdown/ZIP export), evidence viewer, SVG graph, skills browser
-  and report export. The overview replaces the old hero with a status strip, KPIs, a static
-  coverage radar and data tables.
+  browser (with multi-select Markdown/ZIP export), code-artifact library, evidence viewer, SVG
+  graph, skills browser and report export. The overview replaces the old hero with a status
+  strip, KPIs, a static coverage radar and data tables.
 - **Skills.** 25 `SKILL.md` playbooks (ARTeX-compatible frontmatter) loaded by the agent
   pipeline and readable in the UI. They cover each attack, the testnet harness, state
   engineering, evidence quality, reporting, MCP/API usage and the pipeline itself.
@@ -375,6 +391,16 @@ runtime instead of the deterministic planner:
   and oracle templates; bundled/operator skills are protected by a `.agent-created` marker and
   stay read-only. The bundled **`target-provisioning`** skill + `resources/vector-template.py`
   document the full route (intake → assets → lab import → oracle → retest → skill → report).
+- **Sharing code between agents (code artifacts).** `artifact_create` / `artifact_version_add`
+  publish workbench-wide code bundles (text or base64, or **`workspace_path`** to upload files
+  already written in the run's `/workspace`), `artifact_get`/`artifact_list` inspect manifests
+  and bounded file slices, `artifact_materialize` copies a version into the run workspace for
+  execution, and `artifact_update` manages metadata/asset/finding links. `run_context` includes
+  a compact `code_artifacts` summary (asset/finding-linked artifacts first, up to 10) so
+  planners/workers/reverse agents discover shared code without extra prompting. Versions are
+  immutable with run/agent/role provenance; artifacts are workbench-wide and persist across
+  sessions. Clean-room retesters cannot call artifact tools or see the library; the read-only
+  goals agent can list/read but not mutate.
 - **Proof gates.** `propose_finding` only creates `open` candidates (`source=agent`); `goal_prove`
   is server-validated; `vector_run` is the only path to `confirmed` findings. Reports add goals/
   constraints/proof basis, agent tree, tool-call appendix, approvals and reproducibility metadata.
@@ -395,19 +421,25 @@ runtime instead of the deterministic planner:
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
   - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`
     (default 150k), `agent_planner_token_budget` (8M), `agent_worker_token_budget` (2M),
-    `agent_reverse_token_budget` (3M), `agent_retester_token_budget` (2M), and
-    `agent_planner_max_children` (planner concurrency, default = default workers).
-    `unlimited` (or `0`) omits `max_tokens` / lifts the child cap (`max_children = 4294967295`).
-    Planner/worker budgets are carved by subagent-net (a worker gets at most half of the planner's
-    remaining tokens).
+    `agent_reverse_token_budget` (3M), `agent_retester_token_budget` (2M). `unlimited` (or `0`)
+    omits `max_tokens`. Planner/worker budgets are carved by subagent-net (a worker gets at most
+    half of the planner's remaining tokens).
   - *Default run budgets* for new autonomous runs: `agent_default_token_budget` (9M),
-    `agent_default_max_tool_calls` (500), `agent_default_max_wall_secs` (3600),
-    `agent_default_max_rounds` (12), `agent_default_max_agents` (12).
+    `agent_default_max_wall_secs` (3600), `agent_default_max_rounds` (12).
+  - **No subagent-spawn limit and no tool-call limit.** The planner's `max_children` is always
+    unlimited, autonomous runs store `worker_count = max_agents = max_tool_calls = 0`, and the
+    former `agent_planner_max_children`, `agent_default_max_tool_calls` and
+    `agent_default_max_agents` settings were removed. Legacy request fields are accepted but
+    ignored; the UI/API no longer expose these caps. Every agent type also has subagent-net's
+    built-in `search_history(pattern, page?)` enabled (regex search over its whole conversation,
+    including compacted-away history).
   - *Per-run overrides* on `POST /api/runs`, the run form in the UI, and `run start`:
-    `token_budget`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `worker_count`
-    — **`0` means unlimited** (e.g. `freenet-loophole run start "..." --mode autonomous
-    --token-budget 0 --max-tool-calls 0 --workers 0`). Unlimited runs keep going until every goal
-    is closed, a failure occurs, or the operator cancels.
+    `token_budget`, `max_wall_secs`, `max_rounds` — **`0` means unlimited** (e.g.
+    `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`).
+    Unlimited runs keep going until every goal is closed, a failure occurs, or the operator
+    cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
+  - Target testnets are identified in prompts/context/UI by **cluster name + id** (e.g.
+    `primary` / `tn_…`), never just the id.
   - Changing LLM or agent budget settings regenerates the cluster HCL; the sidecar is restarted
     automatically when no autonomous run is active (otherwise the change applies when it finishes,
     or use `freenet-loophole subnet restart [--force]` / `POST /api/subnet/restart`).
@@ -431,7 +463,7 @@ runtime instead of the deterministic planner:
 
 - **Web UI:** `http://127.0.0.1:8787/` — pages: Dashboard, Runs, Run detail, Testnet,
   Contracts, Attack Lab, **Assets**, Findings (with assets + retests + Markdown/ZIP export),
-  Evidence, Graph, Skills, Reports, Settings.
+  **Code artifacts**, Evidence, Graph, Skills, Reports, Settings.
 - **REST/SSE:** `docs/API.md`. `GET /api/events` streams all run/testnet/finding/evidence
   events; `GET /api/runs/:id/events?after=<id>` replays agent events.
 - **MCP:** `POST /mcp` (JSON-RPC 2.0; `initialize`, `tools/list`, `tools/call`) with

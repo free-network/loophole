@@ -148,7 +148,7 @@ pub fn tool_specs() -> Vec<(String, String, Value)> {
 
     specs.push((
         "retest_context".into(),
-        "Clean-room retester only — call this FIRST and use it as your only task context. Returns the prepared lab retest context: asset/version/deployment (params, code hashes, state hash — no notes/metadata), the prepared lab testnet/instance (ids, node ws URLs/ports, sandbox reachability), the target vector id and catalog entry, bounded evidence previews (text or hex, no metadata), constraints and verdict rules. It intentionally does NOT contain the finding title, summary, class, severity, root cause, remediation, exploit steps, notes, report, before/after snapshots or any other finding writeup.".into(),
+        "Clean-room retester only — call this FIRST and use it as your only task context. Returns the prepared lab retest context: asset/version/deployment (params, code hashes, state hash — no notes/metadata), the prepared lab testnet cluster (id + cluster name, node ws URLs/ports, sandbox reachability) and instance, the target vector id and catalog entry, bounded evidence previews (text or hex, no metadata), constraints and verdict rules. It intentionally does NOT contain the finding title, summary, class, severity, root cause, remediation, exploit steps, notes, report, before/after snapshots or any other finding writeup.".into(),
         obj(
             json!({
                 "retest_id": s("Your retest id (the one in your retest:<id> tenant / task prompt). Required; only your own retest id is accepted.")

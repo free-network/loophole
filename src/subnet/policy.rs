@@ -203,6 +203,12 @@ const GOALS_DENIED_TOOLS: &[&str] = &[
     "skill_update",
     "skill_delete",
     "skill_resource_write",
+    // shared code artifacts: the goals agent is read-only (artifact_list /
+    // artifact_get stay allowed)
+    "artifact_create",
+    "artifact_version_add",
+    "artifact_update",
+    "artifact_materialize",
 ];
 
 /// Restricted toolset for the clean-room retester: it must work only from
@@ -2321,6 +2327,12 @@ mod tests {
             "skill_delete",
             "skill_resource_write",
             "lab_instance_state",
+            "artifact_list",
+            "artifact_get",
+            "artifact_materialize",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
         ] {
             assert_eq!(
                 ev(AgentRole::Planner, planner, &format!("control.{tool}"), json!({})),
@@ -2348,6 +2360,12 @@ mod tests {
             "skill_resource_write",
             "evidence_write",
             "lab_instance_state",
+            "artifact_list",
+            "artifact_get",
+            "artifact_materialize",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
         ] {
             assert_eq!(
                 ev(AgentRole::Worker, worker, &format!("tools.{tool}"), json!({})),
@@ -2366,12 +2384,22 @@ mod tests {
             "skill_update",
             "skill_delete",
             "skill_resource_write",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
+            "artifact_materialize",
         ] {
             let d = evaluate(&state, &run, AgentRole::Goals, goals, &format!("control.{tool}"), &json!({}));
             assert_eq!(d.decision, Decision::Deny, "goals must be denied control.{tool}");
             assert!(d.reason.unwrap().contains("read-only"));
         }
-        for tool in ["vector_get", "vector_validate", "lab_instance_state"] {
+        for tool in [
+            "vector_get",
+            "vector_validate",
+            "lab_instance_state",
+            "artifact_list",
+            "artifact_get",
+        ] {
             assert_eq!(
                 ev(AgentRole::Goals, goals, &format!("control.{tool}"), json!({})),
                 Decision::Allow,
@@ -2411,6 +2439,12 @@ mod tests {
             "skill_update",
             "skill_delete",
             "skill_resource_write",
+            "artifact_list",
+            "artifact_get",
+            "artifact_materialize",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
         ] {
             let d = evaluate(&state, &run, AgentRole::Retester, retester, &format!("tools.{tool}"), &json!({}));
             assert_eq!(d.decision, Decision::Deny, "retester must be denied tools.{tool}");
@@ -2419,6 +2453,16 @@ mod tests {
         assert!(retester_tool_allowed("lab_instance_state"));
         assert!(!retester_tool_allowed("vector_create"));
         assert!(!retester_tool_allowed("skill_create"));
+        for tool in [
+            "artifact_list",
+            "artifact_get",
+            "artifact_materialize",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
+        ] {
+            assert!(!retester_tool_allowed(tool), "retester must not be allowlisted for {tool}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

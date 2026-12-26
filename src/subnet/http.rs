@@ -16,7 +16,7 @@
 use super::policy::{self, HookRequest, Outcome};
 use super::supervisor;
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,9 +27,19 @@ use std::sync::Arc;
 
 pub type App = Arc<AppState>;
 
+/// Maximum request body for `POST /api/agent-hooks/pre-tool`. The hub forwards
+/// the full tool arguments to the policy hook, so this route sees every agent
+/// tool payload (including inline code-artifact uploads up to ~21.4 MiB base64).
+/// Without an explicit limit axum's 2 MiB default rejects large tool arguments
+/// before they can reach `/api/agent/tool`.
+pub const MAX_HOOK_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn router() -> Router<App> {
     Router::new()
-        .route("/api/agent-hooks/pre-tool", post(pre_tool_hook))
+        .route(
+            "/api/agent-hooks/pre-tool",
+            post(pre_tool_hook).layer(DefaultBodyLimit::max(MAX_HOOK_BODY_BYTES)),
+        )
         .route("/api/runs/{id}/approvals", get(list_approvals))
         .route("/api/runs/{id}/approvals/{approval_id}", post(decide_approval))
 }

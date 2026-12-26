@@ -207,6 +207,7 @@ impl Config {
             .with_context(|| format!("create data dir {}", self.data_dir.display()))?;
         std::fs::create_dir_all(self.evidence_dir())?;
         std::fs::create_dir_all(self.artifacts_dir())?;
+        std::fs::create_dir_all(self.code_artifacts_dir())?;
         std::fs::create_dir_all(self.state_dir())?;
         std::fs::create_dir_all(self.reports_dir())?;
         // `crate_cache_dir` is created lazily by `crates::fetch_crate_source` (and by the
@@ -245,6 +246,12 @@ impl Config {
 
     pub fn artifacts_dir(&self) -> PathBuf {
         self.data_dir.join("artifacts")
+    }
+
+    /// Shared, workbench-wide code artifact library (content-addressed blobs + metadata in
+    /// SQLite). Distinct from `artifacts_dir()`, which holds contract WASM presets.
+    pub fn code_artifacts_dir(&self) -> PathBuf {
+        self.data_dir.join("code-artifacts")
     }
 
     pub fn state_dir(&self) -> PathBuf {

@@ -145,6 +145,7 @@ pub fn router(state: App) -> Router {
         .merge(crate::subnet::http::router())
         .merge(crate::assets::http::router())
         .merge(crate::retest::http::router())
+        .merge(crate::code_artifacts::http::router())
         // --- MCP
         .route("/mcp", get(mcp_info).post(mcp_rpc))
         .fallback(fallback)
@@ -240,13 +241,27 @@ const BUDGET_SETTING_KEYS: &[(&str, u64, u64)] = &[
     ("agent_worker_token_budget", 0, 10_000_000),
     ("agent_reverse_token_budget", 0, 10_000_000),
     ("agent_retester_token_budget", 0, 10_000_000),
-    ("agent_planner_max_children", 0, 64),
     ("agent_default_token_budget", 0, 20_000_000),
-    ("agent_default_max_tool_calls", 0, 1000),
     ("agent_default_max_wall_secs", 0, 28_800),
     ("agent_default_max_rounds", 0, 50),
-    ("agent_default_max_agents", 0, 64),
 ];
+
+/// Settings that were removed because the corresponding limits no longer exist:
+/// subagent spawns and tool calls are unlimited for autonomous runs.
+const REMOVED_LIMIT_SETTINGS: &[&str] = &[
+    "agent_planner_max_children",
+    "agent_default_max_tool_calls",
+    "agent_default_max_agents",
+];
+
+fn reject_removed_limit_setting(key: &str) -> Result<(), String> {
+    if REMOVED_LIMIT_SETTINGS.contains(&key) {
+        return Err(format!(
+            "setting '{key}' was removed: autonomous runs have no subagent-spawn or tool-call limit"
+        ));
+    }
+    Ok(())
+}
 
 /// Validate a budget setting value (`unlimited` / `0` = no cap, or integer in range).
 fn validate_budget_setting(key: &str, val: &str) -> Result<(), String> {
@@ -312,14 +327,9 @@ fn settings_view(state: &AppState) -> Value {
             "agent_reverse_token_budget": agent_tokens_view(s.agent_reverse_token_budget),
             "agent_retester_token_budget": agent_tokens_view(s.agent_retester_token_budget),
             "clean_room_retest": s.clean_room_retest,
-            "agent_planner_max_children": s.agent_planner_max_children
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "unlimited".to_string()),
             "agent_default_token_budget": run_budget_view(s.agent_default_token_budget),
-            "agent_default_max_tool_calls": run_budget_view(s.agent_default_max_tool_calls),
             "agent_default_max_wall_secs": run_budget_view(s.agent_default_max_wall_secs),
             "agent_default_max_rounds": run_budget_view(s.agent_default_max_rounds),
-            "agent_default_max_agents": run_budget_view(s.agent_default_max_agents),
             "freenet_binary": s.freenet_binary,
             "data_dir": state.config.data_dir.to_string_lossy(),
             "skills_dir": state.config.skills_dir.to_string_lossy(),
@@ -346,6 +356,7 @@ async fn put_settings(
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
+        reject_removed_limit_setting(k).map_err(ApiError::bad)?;
         if BUDGET_SETTING_KEYS.iter().any(|(bk, _, _)| *bk == k) {
             validate_budget_setting(k, &val).map_err(ApiError::bad)?;
         }
@@ -369,6 +380,7 @@ async fn put_settings(
             if k == "llm_api_key" && (val == "********" || val.is_empty()) {
                 continue;
             }
+            reject_removed_limit_setting(k).map_err(ApiError::bad)?;
             if k == "autonomy" {
                 val.parse::<Autonomy>()
                     .map_err(|e| ApiError::bad(e))?;
@@ -2158,24 +2170,20 @@ mod tests {
         assert_eq!(view["settings"]["agent_retester_token_budget"], "2000000");
         assert_eq!(view["settings"]["clean_room_retest"], "off");
         assert_eq!(view["settings"]["agent_default_token_budget"], "9000000");
-        assert_eq!(view["settings"]["agent_default_max_tool_calls"], "500");
         assert_eq!(view["settings"]["agent_default_max_wall_secs"], "3600");
         assert_eq!(view["settings"]["agent_default_max_rounds"], "12");
-        assert_eq!(view["settings"]["agent_default_max_agents"], "12");
-        assert_eq!(
-            view["settings"]["agent_planner_max_children"],
-            state.config.default_workers.to_string()
-        );
+        // Removed limits are not present in the settings view.
+        for k in REMOVED_LIMIT_SETTINGS {
+            assert!(view["settings"].get(*k).is_none(), "{k} should be removed from settings");
+        }
 
-        // Valid save including "unlimited" and 0 (= unlimited for run defaults).
+        // Valid save including "unlimited".
         let res = put_settings(
             State(state.clone()),
             Json(json!({
                 "agent_planner_token_budget": "unlimited",
                 "agent_goals_token_budget": "200000",
-                "agent_default_max_tool_calls": "unlimited",
-                "agent_default_max_agents": "0",
-                "agent_planner_max_children": "unlimited",
+                "agent_default_max_rounds": "unlimited",
                 "llm_model": "deepseek-flash",
             })),
         )
@@ -2184,17 +2192,36 @@ mod tests {
         .0;
         assert_eq!(res["settings"]["agent_planner_token_budget"], "unlimited");
         assert_eq!(res["settings"]["agent_goals_token_budget"], "200000");
-        assert_eq!(res["settings"]["agent_default_max_tool_calls"], "unlimited");
-        assert_eq!(res["settings"]["agent_default_max_agents"], "unlimited");
-        assert_eq!(res["settings"]["agent_planner_max_children"], "unlimited");
+        assert_eq!(res["settings"]["agent_default_max_rounds"], "unlimited");
         // No sidecar is running in this unit test: the change is saved and noted.
         assert_eq!(res["apply"]["applies"], false);
         assert!(res["apply"]["reason"].as_str().unwrap().contains("sidecar"));
 
+        // Removed spawn/tool-call limit settings are rejected (single-key and bulk forms).
+        for k in REMOVED_LIMIT_SETTINGS {
+            let err = put_settings(
+                State(state.clone()),
+                Json(json!({"key": *k, "value": "unlimited"})),
+            )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{k}");
+            assert!(err.message.contains("was removed"), "{}", err.message);
+            let mut body = serde_json::Map::new();
+            body.insert((*k).to_string(), json!("unlimited"));
+            let err = put_settings(State(state.clone()), Json(Value::Object(body)))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "bulk {k}");
+            assert!(err.message.contains("was removed"), "{}", err.message);
+        }
+
         // Invalid values are rejected with 400 (bad integer, out of range, negative).
         for (k, v) in [
             ("agent_planner_token_budget", "lots"),
-            ("agent_default_max_tool_calls", "5000"),
+            ("agent_default_max_wall_secs", "99999"),
             ("agent_goals_token_budget", "-1"),
             ("agent_default_max_rounds", "999"),
         ] {

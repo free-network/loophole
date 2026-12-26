@@ -180,7 +180,7 @@ const GRAPH_KINDS = {
 const GRAPH_DEFAULT_STYLE = { label: 'Node', color: 'var(--gray)', r: 6 };
 const GRAPH_KIND_ORDER = ['goal', 'run', 'intent', 'agent', 'finding', 'fact', 'evidence', 'vector', 'asset', 'contract', 'contract_instance', 'instance', 'testnet', 'node', 'skill'];
 
-const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report', 'asset', 'retest'];
+const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report', 'asset', 'retest', 'code_artifact'];
 
 const $ = (sel, root = document) => (root || document).querySelector(sel);
 const $$ = (sel, root = document) => Array.from((root || document).querySelectorAll(sel));
@@ -402,7 +402,7 @@ const state = {
   feed: [],
   feedKeys: new Set(),
   shell: { health: null, testnets: [], counts: null, loadedAt: 0 },
-  searchCache: { at: 0, findings: [], vectors: [], runs: [] },
+  searchCache: { at: 0, findings: [], vectors: [], runs: [], codeArtifacts: [] },
   findingsView: storeGet('loophole.findingsView', 'cards') === 'table' ? 'table' : 'cards',
   evidenceView: storeGet('loophole.evidenceView', 'list') === 'grid' ? 'grid' : 'list',
   vectorFilter: storeGet('loophole.vectorFilter', 'all'),
@@ -500,6 +500,10 @@ function openModal(opts = {}) {
   }
   setTimeout(() => {
     if (!backdrop.isConnected) return;
+    // Do not steal focus if the user (or an automated test) already focused a control in the
+    // dialog before this deferred autofocus fires; otherwise typing lands in the wrong field.
+    const activeNow = document.activeElement;
+    if (activeNow && activeNow !== document.body && modalEl.contains(activeNow)) return;
     let target = null;
     if (initialFocus) target = modalEl.querySelector(initialFocus);
     if (!target) target = modalEl.querySelector('[autofocus]')
@@ -1983,6 +1987,48 @@ async function pageAssetDetail(view, token, assetId) {
     return { detail: d, retests: rv, assets: list };
   }
 
+  // ---- code artifacts panel (lazy; never blocks the asset page) ----
+  let assetArtifacts = [];
+  let assetArtifactsTotal = 0;
+  let assetArtifactsSeq = 0;
+  function bindArtifactRefreshButtons(root) {
+    Array.from((root || view).querySelectorAll('[data-artifact-refresh]')).forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); loadAssetArtifacts(); }));
+  }
+  function renderAssetArtifactsPanel() {
+    const a = detail && detail.asset;
+    const host = view.querySelector('#asset-artifacts-body');
+    const countEl = view.querySelector('#asset-artifacts-count');
+    if (countEl) countEl.textContent = `${fmtNum(assetArtifacts.length)}${assetArtifactsTotal > assetArtifacts.length ? ` of ${fmtNum(assetArtifactsTotal)}` : ''}`;
+    if (!host || !a) return;
+    if (!assetArtifacts.length) {
+      host.innerHTML = emptyState({ iconName: 'code', title: 'No code artifacts linked yet', text: 'Attach source, decompiled code, a PoC, a patch or notes to this asset. Each artifact keeps immutable versions, a file tree and a ZIP download.', actions: [{ label: 'New artifact', icon: 'plus', href: `#/code-artifacts?new=1&asset_id=${enc(a.id)}` }, { label: 'Browse library', icon: 'code', variant: 'btn-secondary', href: `#/code-artifacts?asset_id=${enc(a.id)}` }], inline: true });
+      return;
+    }
+    host.innerHTML = codeArtifactPanelRowsHTML(assetArtifacts);
+  }
+  async function loadAssetArtifacts() {
+    const seq = ++assetArtifactsSeq;
+    const a = detail && detail.asset;
+    if (!a) return;
+    try {
+      const res = await api.get(codeArtifactListPath({ asset_id: a.id, limit: 200 }));
+      if (seq !== assetArtifactsSeq || !isCurrent(token)) return;
+      const norm = normalizeArtifactList(res);
+      assetArtifacts = norm.artifacts;
+      assetArtifactsTotal = norm.total;
+      renderAssetArtifactsPanel();
+    } catch (err) {
+      if (seq !== assetArtifactsSeq || !isCurrent(token)) return;
+      const host = view.querySelector('#asset-artifacts-body');
+      const countEl = view.querySelector('#asset-artifacts-count');
+      if (countEl) countEl.textContent = '—';
+      if (!host) return;
+      host.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('code')}</div><div class="empty-title">Could not load code artifacts</div><p class="empty-text">${esc(err.message || 'Unknown error')}</p><div class="empty-actions"><button class="btn btn-xs btn-secondary" type="button" data-artifact-refresh>${icon('refresh')} Retry</button></div></div>`;
+      bindArtifactRefreshButtons(host);
+    }
+  }
+  const assetArtifactsSoon = debounce(() => { if (isCurrent(token)) loadAssetArtifacts(); }, 450);
+
   function renderAssetPage() {
     if (!detail || !detail.asset) return;
     const a = detail.asset;
@@ -2075,6 +2121,13 @@ async function pageAssetDetail(view, token, assetId) {
                 <button class="icon-btn" type="button" data-finding-unlink="${esc(f.finding_id || f.id)}" title="Unlink finding" aria-label="Unlink finding">${icon('x')}</button>
               </div>`).join('')}</div>` : emptyState({ iconName: 'shield', title: 'No findings linked yet', text: 'Link a finding to mark this asset as affected or fixed, or let retests link it automatically.', actions: [{ label: 'Link finding', icon: 'link', attrs: 'data-asset-link-finding' }], inline: true })}
             </section>
+            <section class="panel" id="asset-artifacts">
+              <div class="panel-head">
+                <div class="panel-head-main"><div class="panel-kicker">${icon('code')} Code artifacts</div><div class="panel-title">Code artifacts <span class="muted" style="font-weight:500;font-size:12px">· <span id="asset-artifacts-count">…</span></span></div><div class="panel-sub">Source, decompiled code, scripts, patches and notes linked to this asset — each with immutable versions, a file tree and a ZIP export.</div></div>
+                <div class="panel-actions"><a class="btn btn-xs btn-secondary" href="#/code-artifacts?new=1&asset_id=${enc(a.id)}">${icon('plus')} New artifact</a><a class="btn btn-xs btn-ghost" href="#/code-artifacts?asset_id=${enc(a.id)}">View all ${icon('arrow-right')}</a><button class="btn btn-xs btn-ghost" type="button" data-artifact-refresh title="Refresh code artifacts">${icon('refresh')} Refresh</button></div>
+              </div>
+              <div id="asset-artifacts-body"><div class="dim" style="font-size:11.5px">Loading code artifacts…</div></div>
+            </section>
             <section class="panel" id="asset-retests">
               <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('refresh')} Retests</div><div class="panel-title">Retest history <span class="muted" style="font-weight:500;font-size:12px">· ${retests.length}</span></div><div class="panel-sub">Clean-room re-verifications and fix/regression retests that targeted this asset. Open the finding to start a new retest.</div></div></div>
               ${retests.length ? `<div class="retest-list">${retests.map((r) => retestCardHTML(r, { showFinding: true, showTranscript: true })).join('')}</div>` : emptyState({ iconName: 'refresh', title: 'No retests for this asset yet', text: 'Retests are started from a finding (clean-room or fix) or automatically for confirmed findings when clean_room_retest is enabled.', inline: true })}
@@ -2104,6 +2157,8 @@ async function pageAssetDetail(view, token, assetId) {
       </article>`;
 
     // ---- bindings ----
+    bindArtifactRefreshButtons(view);
+    loadAssetArtifacts();
     view.querySelectorAll('[data-asset-add-version]').forEach((b) => b.addEventListener('click', () => openAddVersionModal(a, () => reload())));
     view.querySelectorAll('[data-asset-detail-import]').forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); openAssetImportModal({ assetId: a.id, onDone: () => reload() }); }));
     view.querySelector('[data-asset-detail-capture]')?.addEventListener('click', () => openAssetCaptureModal({ assetId: a.id, onDone: () => reload() }));
@@ -2187,10 +2242,11 @@ async function pageAssetDetail(view, token, assetId) {
     if (!ev) return;
     if (ev.kind === 'asset' && ev.data && ev.data.id === assetId) reloadSoon();
     else if (ev.kind === 'retest' || ev.kind === 'finding') reloadSoon();
+    else if (ev.kind === 'code_artifact') assetArtifactsSoon();
   };
   const reloadSoon = debounce(() => { if (isCurrent(token)) reloadSilent(); }, 650);
   const poll = setInterval(() => { if (retests.some(isRetestActive)) reloadSilent(); }, 3500);
-  onLeave(() => { clearInterval(poll); reloadSoon.cancel(); });
+  onLeave(() => { clearInterval(poll); reloadSoon.cancel(); assetArtifactsSoon.cancel(); });
 
   await reload();
 }
@@ -2692,6 +2748,7 @@ const ROUTE_NAV = {
   dashboard: 'dashboard', testnet: 'testnet', contracts: 'contracts', vectors: 'vectors',
   runs: 'runs', run: 'runs', findings: 'findings', finding: 'findings',
   assets: 'assets', asset: 'assets',
+  codeArtifacts: 'code-artifacts', codeArtifact: 'code-artifacts',
   evidence: 'evidence', evidenceView: 'evidence', graph: 'graph',
   skills: 'skills', skill: 'skills', reports: 'reports', report: 'reports', settings: 'settings',
 };
@@ -2718,6 +2775,7 @@ function parseRoute() {
   else if (head === 'vectors') name = 'vectors';
   else if (head === 'findings') { name = second ? 'finding' : 'findings'; id = second; }
   else if (head === 'assets') { name = second ? 'asset' : 'assets'; id = second; }
+  else if (head === 'code-artifacts') { name = second ? 'codeArtifact' : 'codeArtifacts'; id = second; }
   else if (head === 'evidence') { name = second ? 'evidenceView' : 'evidence'; id = second; }
   else if (head === 'graph') name = 'graph';
   else if (head === 'skills') { name = second ? 'skill' : 'skills'; id = second; }
@@ -2765,6 +2823,8 @@ function crumbsFor(route) {
     case 'finding': return [{ label: 'Findings', href: '#/findings' }, { label: id || 'finding' }];
     case 'assets': return [{ label: 'Assets' }];
     case 'asset': return [{ label: 'Assets', href: '#/assets' }, { label: id || 'asset' }];
+    case 'codeArtifacts': return [{ label: 'Code artifacts' }];
+    case 'codeArtifact': return [{ label: 'Code artifacts', href: '#/code-artifacts' }, { label: id || 'artifact' }];
     case 'evidence': case 'evidenceView': return [{ label: 'Evidence' }];
     case 'graph': return [{ label: 'Graph explorer' }];
     case 'skills': return [{ label: 'Skills library' }];
@@ -2786,6 +2846,8 @@ function titleFor(route) {
     case 'finding': return 'Finding';
     case 'assets': return 'Assets';
     case 'asset': return 'Asset';
+    case 'codeArtifacts': return 'Code artifacts';
+    case 'codeArtifact': return 'Code artifact';
     case 'evidence': case 'evidenceView': return 'Evidence';
     case 'graph': return 'Graph explorer';
     case 'skills': return 'Skills library';
@@ -2855,6 +2917,8 @@ async function renderRoute() {
       case 'finding': await pageFindingDetail(view, token, route.id); break;
       case 'assets': await pageAssets(view, token); break;
       case 'asset': await pageAssetDetail(view, token, route.id); break;
+      case 'codeArtifacts': await pageCodeArtifacts(view, token); break;
+      case 'codeArtifact': await pageCodeArtifact(view, token, route.id); break;
       case 'evidence': await pageEvidence(view, token, null); break;
       case 'evidenceView': await pageEvidence(view, token, route.id); break;
       case 'graph': await pageGraph(view, token); break;
@@ -2892,6 +2956,7 @@ const QUICK_LINKS = [
   { label: 'Test network', sub: 'Spawn local nodes, import contracts, read logs', href: '#/testnet', icon: 'network' },
   { label: 'Findings', sub: 'Evidence-backed vulnerabilities', href: '#/findings', icon: 'shield' },
   { label: 'Assets', sub: 'Contract assets — app / utility / blob, versions, deployments, findings & retests', href: '#/assets', icon: 'layers' },
+  { label: 'Code artifacts', sub: 'Shared source, decompiled code, PoCs, patches and notes — versioned with ZIP export', href: '#/code-artifacts', icon: 'code' },
   { label: 'Evidence', sub: 'Content-addressed request / response / state blobs', href: '#/evidence', icon: 'archive' },
   { label: 'Graph explorer', sub: 'Asset + exploration graph', href: '#/graph', icon: 'graph' },
   { label: 'Skills library', sub: 'Playbooks and tradecraft', href: '#/skills', icon: 'book' },
@@ -2950,7 +3015,7 @@ function renderSearchGroups(groups) {
     html += '</div>';
   }
   if (!html) html = `<div class="search-empty">No matches for “${esc(search.q)}”. Try a finding code (FDA-C-001), a vector id, a run goal or a keyword.</div>`;
-  html += `<div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span style="margin-left:auto">${esc(search.mode === 'links' ? 'quick jump' : 'findings · vectors · runs · assets')}</span></div>`;
+  html += `<div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span style="margin-left:auto">${esc(search.mode === 'links' ? 'quick jump' : 'findings · vectors · runs · assets · code artifacts')}</span></div>`;
   pop.innerHTML = html;
   pop.hidden = false;
   search.index = search.items.length ? 0 : -1;
@@ -2985,14 +3050,16 @@ function showSearchLinks() {
 async function ensureSearchData(force = false) {
   const now = Date.now();
   if (!force && state.searchCache.at && now - state.searchCache.at < 20000) return state.searchCache;
-  const [findings, vectors, runs, assetsRes] = await Promise.all([
+  const [findings, vectors, runs, assetsRes, codeArtifactsRes] = await Promise.all([
     api.get('/api/findings').catch(() => []),
     api.get('/api/vectors').catch(() => []),
     api.get('/api/runs?limit=100').catch(() => []),
     api.get('/api/assets').catch(() => ({ assets: [] })),
+    api.get('/api/code-artifacts?limit=200').catch(() => ({ artifacts: [] })),
   ]);
   const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
-  state.searchCache = { at: Date.now(), findings: safeArray(findings), vectors: safeArray(vectors), runs: safeArray(runs), assets };
+  const codeArtifacts = safeArray(codeArtifactsRes && codeArtifactsRes.artifacts ? codeArtifactsRes.artifacts : codeArtifactsRes);
+  state.searchCache = { at: Date.now(), findings: safeArray(findings), vectors: safeArray(vectors), runs: safeArray(runs), assets, codeArtifacts };
   return state.searchCache;
 }
 
@@ -3025,8 +3092,22 @@ function buildSearchGroups(q, data) {
     a,
     s: score([a.id, a.name, a.kind, a.description, ...(a.tags || [])]) + (a.name && String(a.name).toLowerCase().includes(needle) ? 12 : 0),
   })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 5);
+  const codeArtifacts = safeArray(data.codeArtifacts).map((a) => ({
+    a,
+    s: score([a.id, a.name, a.description, a.kind, a.language, ...(a.tags || []), a.asset_id, a.finding_id, a.latest_message]) + (a.name && String(a.name).toLowerCase().includes(needle) ? 12 : 0),
+  })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 5);
 
   return [
+    {
+      title: 'Code artifacts',
+      items: codeArtifacts.map(({ a }) => ({
+        icon: 'code',
+        href: `#/code-artifacts/${enc(a.id)}`,
+        titleHtml: highlight(a.name || a.id, q),
+        subHtml: `${esc(codeArtifactKindMeta(a.kind).label)}${a.language ? ' · ' + esc(a.language) : ''} · ${esc(fmtBytes(Number(a.total_size) || 0))}${a.asset ? ' · ' + esc(a.asset.name || a.asset.id) : ''}`,
+        tag: a.latest_version != null ? `v${a.latest_version}` : 'artifact',
+      })),
+    },
     {
       title: 'Contract assets',
       items: assets.map(({ a }) => ({
@@ -3082,7 +3163,7 @@ const onSearchInput = debounce(async () => {
   const fresh = state.searchCache.at && Date.now() - state.searchCache.at < 20000;
   if (!fresh) {
     const pop = $('#search-results');
-    if (pop) { pop.hidden = false; pop.innerHTML = `<div class="search-loading">${spinner()}<span>Searching findings, vectors, runs and assets…</span></div>`; }
+    if (pop) { pop.hidden = false; pop.innerHTML = `<div class="search-loading">${spinner()}<span>Searching findings, vectors, runs, assets and code artifacts…</span></div>`; }
   }
   let data;
   try { data = await ensureSearchData(); } catch { data = { findings: [], vectors: [], runs: [] }; }
@@ -3263,6 +3344,11 @@ function eventPresentation(ev) {
   }
   if (kind === 'evidence') {
     return { icon: 'archive', tone: 'k-evidence', title: 'Evidence', text: d.label || d.kind || d.id || 'captured', href: d.id ? `#/evidence/${enc(d.id)}` : '#/evidence' };
+  }
+  if (kind === 'code_artifact') {
+    const aid = d.artifact_id || d.id;
+    const action = String(d.action || 'updated').replace(/_/g, ' ');
+    return { icon: 'code', tone: 'k-tool', title: 'Code artifact', text: `${d.name || aid || 'artifact'} — ${action}${d.latest_version != null ? ' · v' + d.latest_version : ''}`, href: aid ? `#/code-artifacts/${enc(aid)}` : '#/code-artifacts' };
   }
   if (kind === 'intent') {
     const rid = d.run_id || ev.run_id;
@@ -4112,7 +4198,7 @@ async function pageTestnet(view, token) {
         ${running.length ? '' : `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">No running testnet</span>Start a testnet first, then import a contract onto its nodes. <a href="#/testnet" data-close-modal>Back to testnet</a>.</div></div>`}
         ${artifacts.length ? '' : `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">No contract artifacts</span><a href="#/contracts" data-close-modal>Register a contract</a> first, then import it here.</div></div>`}
         <div class="form-grid">
-          <div class="field span-2"><label class="field-label" for="imp-testnet">Target testnet <span class="req">*</span></label><select class="select" id="imp-testnet" name="testnet">${tnOptions}</select></div>
+          <div class="field span-2"><label class="field-label" for="imp-testnet">Target testnet cluster <span class="req">*</span></label><select class="select" id="imp-testnet" name="testnet">${tnOptions}</select></div>
           <div class="field span-2"><label class="field-label" for="imp-artifact">Contract artifact <span class="req">*</span></label><select class="select" id="imp-artifact" name="artifact">${artifacts.length ? artifacts.map((a) => `<option value="${esc(a.id)}"${defaultArt && a.id === defaultArt.id ? ' selected' : ''}>${esc(a.name)} — ${esc(a.kind)} (${esc(a.source || 'artifact')})</option>`).join('') : '<option value="">No artifacts</option>'}</select><div class="hint" id="imp-artifact-info"></div></div>
           <div class="field span-2"><label class="field-label" for="imp-name">Instance name <span class="field-optional">optional</span></label><input class="input" id="imp-name" name="name" type="text" placeholder="e.g. calliope-board-lab" maxlength="80" autocomplete="off"></div>
           <div class="field"><label class="field-label" for="imp-params">Params hex override <span class="field-optional">optional</span></label><textarea class="textarea" id="imp-params" name="params" rows="2" placeholder="Leave blank for artifact defaults" spellcheck="false"></textarea></div>
@@ -4921,7 +5007,7 @@ function openVectorRunModal(vector, opts = {}) {
       body: `<form id="vector-run-form" class="stack-sm" novalidate>
         <div class="alert alert-info">${icon('info')}<div class="alert-body"><span class="alert-title">${esc(vector.summary || vector.name || vector.id)}</span>${esc(vector.description ? truncate(vector.description, 260) : 'Runs on live testnet nodes, records evidence and returns the finding when finished.')}</div></div>
         <div class="form-grid">
-          <div class="field"><label class="field-label" for="vr-testnet">Target testnet</label><select class="select" id="vr-testnet">
+          <div class="field"><label class="field-label" for="vr-testnet">Target testnet cluster</label><select class="select" id="vr-testnet">
             <option value="">Auto — first running testnet</option>
             ${testnets.map((t) => `<option value="${esc(t.id)}"${defaultTn && t.id === defaultTn.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}${t.status === 'running' ? ` · ${safeArray(t.nodes).length} node(s)` : ' (not running)'}</option>`).join('')}
           </select>${defaultTn ? '' : `<p class="hint" style="color:var(--amber)">No running testnet detected. <a href="#/testnet" data-vr-goto-testnet>Start one first</a> if the vector needs live nodes.</p>`}</div>
@@ -5045,11 +5131,27 @@ function runMatchesFilter(run, key) {
   return run.status === key;
 }
 
+// Display a testnet target as "cluster name · short id" (the testnet object's `name` is the
+// cluster name; `id` is `tn_…`). Falls back to the short id when /api/testnets is unavailable.
+function testnetClusterRef(testnets, id) {
+  const raw = String(id || '');
+  if (!raw) return { id: '', name: '', chip: '', title: '' };
+  const t = safeArray(testnets).find((x) => x && String(x.id) === raw) || null;
+  const name = t && t.name ? String(t.name) : '';
+  return {
+    id: raw,
+    name,
+    chip: name ? `${name} · ${shortId(raw, 10)}` : shortId(raw, 14),
+    title: name ? `${name} (${raw})` : raw,
+  };
+}
+
 async function pageRuns(view, token) {
   const q = (sel) => view.querySelector(sel);
   const filters = { status: 'all', q: '' };
   let allRuns = [];
   let vectorCodes = new Map();
+  let testnets = [];
   let loaded = false;
 
   view.innerHTML = `${pageHead({
@@ -5080,7 +5182,8 @@ async function pageRuns(view, token) {
     const needle = filters.q.trim().toLowerCase();
     const items = allRuns.filter((r) => runMatchesFilter(r, filters.status)).filter((r) => {
       if (!needle) return true;
-      return [r.id, r.goal, r.status, r.planner, r.model, r.target_testnet_id, ...(r.vector_ids || [])].join(' ').toLowerCase().includes(needle);
+      const tnName = r.target_testnet_id ? testnetClusterRef(testnets, r.target_testnet_id).name : '';
+      return [r.id, r.goal, r.status, r.planner, r.model, r.target_testnet_id, tnName, ...(r.vector_ids || [])].join(' ').toLowerCase().includes(needle);
     });
     if (!allRuns.length) {
       panel.innerHTML = emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'Create a run to turn a goal into intents, execute exploit vectors with parallel workers, and project findings and evidence from the event log.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-runs-new' }, { label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }] });
@@ -5097,11 +5200,12 @@ async function pageRuns(view, token) {
         const steps = Number(r.steps_used) || 0;
         const maxSteps = Number(r.max_steps) || 0;
         const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
+        const tnRef = r.target_testnet_id ? testnetClusterRef(testnets, r.target_testnet_id) : null;
         return `<tr>
           <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${r.kind === 'autonomous' ? pill('autonomous', 'cyan', { iconName: 'cpu' }) + ' ' : ''}${esc(r.id)}${r.parent_run_id ? ` · fork of ${esc(shortId(r.parent_run_id, 10))}` : ''}</span></div></td>
           <td class="run-status-cell">${runStatusPill(r.status)}</td>
           <td><div class="cell-main" style="font-size:12px">${esc(plannerLabel(r.planner))}</div><div class="cell-sub mono">${esc(r.model || (r.planner === 'llm' ? 'llm' : r.planner === 'auto' ? 'deterministic fallback' : 'rule-based'))}</div></td>
-          <td><span class="mono" style="font-size:10px;color:var(--muted)" title="${esc(r.target_testnet_id || '')}">${r.target_testnet_id ? esc(shortId(r.target_testnet_id, 12)) : 'auto'}</span>${r.target_instance_id ? `<div class="cell-sub mono">${esc(shortId(r.target_instance_id, 12))}</div>` : ''}</td>
+          <td><span class="mono" style="font-size:10px;color:var(--muted)" title="${tnRef ? `Target testnet cluster: ${esc(tnRef.title)}` : 'Auto — first running testnet cluster'}">${tnRef ? esc(tnRef.chip) : 'auto'}</span>${r.target_instance_id ? `<div class="cell-sub mono" title="Target instance ${esc(r.target_instance_id)}">${esc(shortId(r.target_instance_id, 12))}</div>` : ''}</td>
           <td><div class="run-vectors">${vids.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(vectorCodes.get(v) || v.split('.').pop() || v)}</span>`).join('')}${vids.length > 2 ? `<span class="tag">+${vids.length - 2}</span>` : ''}${!vids.length ? '<span class="dim">goal-driven</span>' : ''}</div></td>
           <td><div class="run-steps-cell"><span class="mono">${steps}${maxSteps ? ` / ${maxSteps}` : ''}</span>${maxSteps ? `<div class="meter"><span style="width:${pct}%"></span></div>` : ''}</div></td>
           <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(r.started_at || r.created_at || '')}">${esc(timeAgo(r.started_at || r.created_at))}</span></td>
@@ -5113,12 +5217,14 @@ async function pageRuns(view, token) {
 
   async function load() {
     try {
-      const [runs, vectorsRaw] = await Promise.all([
+      const [runs, vectorsRaw, tns] = await Promise.all([
         api.get('/api/runs?limit=100'),
         api.get('/api/vectors').catch(() => []),
+        api.get('/api/testnets').catch(() => []),
       ]);
       if (!isCurrent(token)) return;
       vectorCodes = new Map(safeArray(vectorsRaw).map((v) => [v.id, v.code || v.id]));
+      testnets = safeArray(tns);
       allRuns = safeArray(runs);
       loaded = true;
       renderChips();
@@ -5201,10 +5307,8 @@ function openCreateRunModal(opts = {}) {
     };
     const defaultWorkers = budgetDefault(aset.default_workers, 3) || 3;
     const bTokens = budgetDefault(aset.agent_default_token_budget, 1200000);
-    const bCalls = budgetDefault(aset.agent_default_max_tool_calls, 150);
     const bWall = budgetDefault(aset.agent_default_max_wall_secs, 1800);
     const bRounds = budgetDefault(aset.agent_default_max_rounds, 8);
-    const bAgents = budgetDefault(aset.agent_default_max_agents, 8);
     const running = testnets.filter((t) => t.status === 'running');
     const defaultTn = opts.testnetId || (running[0] && running[0].id) || '';
     const implemented = vectors.filter((v) => v.implemented);
@@ -5236,12 +5340,11 @@ function openCreateRunModal(opts = {}) {
             <div class="field"><label class="field-label" for="run-allow-nix">Nix in sandbox</label><select class="select" id="run-allow-nix"><option value="false">Off</option><option value="true">On — pinned nixpkgs via host daemon</option></select><p class="hint">Web egress and testnet relay are free; no approval needed.</p></div>
           </div>
           <div class="run-form-section-title" style="margin-top:12px">${icon('sliders')} Run budgets <span class="dim" style="font-weight:400;font-size:10.5px">— 0 = unlimited; defaults come from Settings → Autonomous agent budgets</span></div>
+          <p class="hint" style="margin:2px 0 9px">There is no subagent-spawn or tool-call cap: the planner can spawn as many workers and make as many tool calls as its token budget allows. Work is bounded by the token budget, max wall seconds and max re-prompts (plus the per-agent token budgets in Settings).</p>
           <div class="form-grid cols-3">
             <div class="field"><label class="field-label" for="run-token-budget">Token budget</label><input class="input" id="run-token-budget" type="number" min="0" step="1000" value="${esc(String(bTokens))}"><p class="hint">Prompt + completion tokens across all agents (0 = unlimited).</p></div>
-            <div class="field"><label class="field-label" for="run-max-tool-calls">Max tool calls</label><input class="input" id="run-max-tool-calls" type="number" min="0" step="1" value="${esc(String(bCalls))}"><p class="hint">Executed tool calls before wrap-up (0 = unlimited).</p></div>
             <div class="field"><label class="field-label" for="run-max-wall">Max wall seconds</label><input class="input" id="run-max-wall" type="number" min="0" step="30" value="${esc(String(bWall))}"><p class="hint">Wall-clock cap, pause time included (0 = unlimited).</p></div>
             <div class="field"><label class="field-label" for="run-max-rounds">Max re-prompts</label><input class="input" id="run-max-rounds" type="number" min="0" step="1" value="${esc(String(bRounds))}"><p class="hint">Planner continue rounds when goals remain open (0 = unlimited).</p></div>
-            <div class="field"><label class="field-label" for="run-max-agents">Max agents</label><input class="input" id="run-max-agents" type="number" min="0" step="1" value="${esc(String(bAgents))}"><p class="hint">Total agents incl. goals + planner (0 = unlimited).</p></div>
           </div>
         </div>
         <div class="field">
@@ -5255,10 +5358,10 @@ function openCreateRunModal(opts = {}) {
           <p class="hint">Optional. Scopes the run to these contract assets (<span class="mono">run_context.assets</span>, planner context, finding/retest links). Leave empty for the whole catalog.</p>
         </div>
         <div class="form-grid" style="margin-top:13px">
-          <div class="field"><label class="field-label" for="run-testnet">Target testnet</label><select class="select" id="run-testnet">
-            <option value="">Auto — first running testnet</option>
+          <div class="field"><label class="field-label" for="run-testnet">Target testnet cluster</label><select class="select" id="run-testnet">
+            <option value="">Auto — first running testnet cluster</option>
             ${testnets.map((t) => `<option value="${esc(t.id)}"${defaultTn === t.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}${t.status === 'running' ? ` · ${safeArray(t.nodes).length} node(s)` : ' (not running)'}</option>`).join('')}
-          </select><p class="hint" id="run-testnet-hint">${running.length ? 'Vectors on live nodes need a running testnet; auto picks the first one.' : 'No running testnet detected. Workers may fail when they need live nodes — start one from the Test network page.'}</p></div>
+          </select><p class="hint" id="run-testnet-hint">${running.length ? 'Vectors on live nodes need a running testnet cluster; auto picks the first one.' : 'No running testnet cluster detected. Workers may fail when they need live nodes — start one from the Test network page.'}</p></div>
           <div class="field"><label class="field-label" for="run-instance">Target instance <span class="field-optional">optional</span></label><select class="select" id="run-instance"></select><p class="hint">Optional. Leave on auto to let vectors create their own preset instances.</p></div>
         </div>
         <div class="run-form-divider"></div>
@@ -5280,7 +5383,7 @@ function openCreateRunModal(opts = {}) {
           <p class="hint" style="margin-top:5px">${llmReady ? 'LLM is configured — auto uses it when a goal needs custom intents, and always falls back to deterministic planning.' : 'No LLM API key configured — auto and deterministic use the built-in planner. Add a key in Settings for LLM planning.'}</p>
         </div>
         <div class="form-grid cols-3">
-          <div class="field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="0" max="16" step="1" value="${esc(String(defaultWorkers))}"><p class="hint">Autonomous: 1–8 (0 = unlimited, bounded by planner max children). Vector: 1–16.</p></div>
+          <div class="field" id="run-workers-field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="1" max="16" step="1" value="${esc(String(defaultWorkers))}"><p class="hint">Vector pipeline only: 1–16 parallel worker agents. Autonomous runs have no subagent-spawn cap (no worker field is sent).</p></div>
           <div class="field"><label class="field-label" for="run-max-steps">Max steps</label><input class="input" id="run-max-steps" type="number" min="1" max="512" step="1" value="64"><p class="hint">Budget cap before the run stops.</p></div>
           <div class="field"><label class="field-label" for="run-autonomy">Autonomy</label><select class="select" id="run-autonomy"><option value="full">Full — act autonomously</option><option value="destructive_only">Destructive only — gate state writes</option><option value="ask">Ask first — confirm before acting</option></select><p class="hint">Policy hint passed to the run.</p></div>
         </div>
@@ -5298,9 +5401,11 @@ function openCreateRunModal(opts = {}) {
         const filterEl = m.el.querySelector('#run-vec-filter');
         const cancelBtn = m.el.querySelector('[data-run-cancel]');
         const autoFields = m.el.querySelector('#run-auto-fields');
+        const workersField = m.el.querySelector('#run-workers-field');
         const syncMode = () => {
           const mode = (m.el.querySelector('input[name="run-mode"]:checked') || {}).value || 'vector';
           if (autoFields) autoFields.hidden = mode !== 'autonomous';
+          if (workersField) workersField.hidden = mode === 'autonomous';
         };
         m.el.querySelectorAll('input[name="run-mode"]').forEach((r) => r.addEventListener('change', syncMode));
         syncMode();
@@ -5348,13 +5453,11 @@ function openCreateRunModal(opts = {}) {
           const workers = Number(m.el.querySelector('#run-workers').value);
           const maxSteps = Number(m.el.querySelector('#run-max-steps').value);
           const autonomy = m.el.querySelector('#run-autonomy').value;
-          if (!Number.isInteger(workers) || workers < 0 || workers > 16) { showErr('Worker agents must be a whole number between 0 and 16.'); return; }
           if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 512) { showErr('Max steps must be a whole number between 1 and 512.'); return; }
           const mode = (m.el.querySelector('input[name="run-mode"]:checked') || {}).value || 'vector';
           let body;
           if (mode === 'autonomous') {
             if (!llmReady) { showErr('Autonomous runs need an LLM API key — configure one in Settings first.'); return; }
-            if (!Number.isInteger(workers) || workers < 0 || workers > 8) { showErr('Autonomous runs support 0–8 worker agents (0 = unlimited).'); return; }
             const bnum = (sel, name, max) => {
               const raw = (m.el.querySelector(sel) || {}).value;
               if (raw === undefined || raw === '') return undefined;
@@ -5366,14 +5469,13 @@ function openCreateRunModal(opts = {}) {
             try {
               budgets = {
                 token_budget: bnum('#run-token-budget', 'Token budget', 20000000),
-                max_tool_calls: bnum('#run-max-tool-calls', 'Max tool calls', 1000),
                 max_wall_secs: bnum('#run-max-wall', 'Max wall seconds', 28800),
                 max_rounds: bnum('#run-max-rounds', 'Max re-prompts', 50),
-                max_agents: bnum('#run-max-agents', 'Max agents', 64),
               };
             } catch (err) { showErr(err.message); return; }
             body = {
-              goal, mode: 'autonomous', worker_count: workers,
+              // No subagent-spawn cap: worker_count/max_agents/max_tool_calls are intentionally omitted.
+              goal, mode: 'autonomous',
               goal_mode: (m.el.querySelector('#run-goal-mode') || {}).value || 'decompose',
               network_default: (m.el.querySelector('#run-network') || {}).value || 'lab+web',
               allow_nix: (m.el.querySelector('#run-allow-nix') || {}).value === 'true',
@@ -5436,7 +5538,7 @@ function openForkModal(run) {
       body: `<form id="fork-form" class="stack-sm" novalidate>
         <div class="field"><label class="field-label" for="fork-goal">Goal <span class="req">*</span></label><textarea class="textarea" id="fork-goal" rows="2" required>${esc(run.goal || '')}</textarea></div>
         <div class="form-grid">
-          <div class="field"><label class="field-label" for="fork-testnet">Target testnet</label><select class="select" id="fork-testnet"><option value="">Keep auto — first running testnet</option>${testnets.map((t) => `<option value="${esc(t.id)}"${run.target_testnet_id === t.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="fork-testnet">Target testnet cluster</label><select class="select" id="fork-testnet"><option value="">Keep auto — first running testnet cluster</option>${testnets.map((t) => `<option value="${esc(t.id)}"${run.target_testnet_id === t.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}</option>`).join('')}</select></div>
           <div class="field"><label class="field-label" for="fork-instance">Target instance <span class="field-optional">optional</span></label><select class="select" id="fork-instance"><option value="">Auto</option>${instances.map((i) => `<option value="${esc(i.id)}"${run.target_instance_id === i.id ? ' selected' : ''}>${esc(i.name || i.id)} · ${esc(i.kind || 'contract')}</option>`).join('')}</select></div>
         </div>
         <div>
@@ -5815,7 +5917,7 @@ async function pageRunDetail(view, token, runId) {
   view.innerHTML = runDetailSkeleton();
   const q = (sel) => view.querySelector(sel);
   const local = {
-    detail: null, evidence: [], graph: null,
+    detail: null, evidence: [], graph: null, testnets: [],
     activeAgent: 'all', seen: new Set(), lastEventId: 0,
     autoScroll: true, loading: false, refreshQueued: false, loadingPoll: false,
     terminal: false, syncTick: 0,
@@ -6101,10 +6203,11 @@ async function pageRunDetail(view, token, runId) {
   }
 
   async function fetchAll() {
-    const [detail, evidence, graph] = await Promise.all([
+    const [detail, evidence, graph, tns] = await Promise.all([
       api.get(`/api/runs/${enc(runId)}`),
       api.get('/api/evidence').catch(() => []),
       api.get(`/api/graph?run_id=${enc(runId)}`).catch(() => null),
+      api.get('/api/testnets').catch(() => local.testnets || []),
     ]);
     if (!detail || !detail.run) throw new ApiError('Run not found', 404, `/api/runs/${runId}`);
     const findingIds = new Set(safeArray(detail.findings).map((f) => f.id));
@@ -6126,6 +6229,7 @@ async function pageRunDetail(view, token, runId) {
       },
       evidence: ev,
       graph: graph && typeof graph === 'object' ? { nodes: safeArray(graph.nodes), edges: safeArray(graph.edges) } : null,
+      testnets: safeArray(tns),
     };
   }
 
@@ -6167,7 +6271,7 @@ async function pageRunDetail(view, token, runId) {
     </div>
     <div class="run-progress-row">
       <div class="meter-wrap"><div class="meter"><span style="width:${pct}%"></span></div><div class="run-progress-meta"><span><b>${done}</b> / ${total || '—'} intents done</span><span><b>${steps}</b> / ${maxSteps || '—'} steps</span><span>${run.tokens_used ? `${fmtNum(run.tokens_used)} tokens${run.token_budget ? ' / ' + fmtNum(run.token_budget) : ''}` : 'no token use'}</span><span>${esc(statusText)}</span></div></div>
-      <div class="run-target">${run.target_testnet_id ? `<a class="target-chip" href="#/testnet" title="Target testnet ${esc(run.target_testnet_id)}">${icon('network')} ${esc(shortId(run.target_testnet_id, 14))}</a>` : `<span class="target-chip">${icon('network')} auto testnet</span>`}${run.target_instance_id ? `<span class="target-chip" title="Target instance ${esc(run.target_instance_id)}">${icon('box')} ${esc(shortId(run.target_instance_id, 14))}</span>` : ''}<span class="target-chip" title="${esc(fmtDateTime(run.created_at, true))}">${icon('clock')} started ${esc(timeAgo(run.started_at || run.created_at))}</span></div>
+      <div class="run-target">${run.target_testnet_id ? (() => { const tn = testnetClusterRef(local.testnets, run.target_testnet_id); return `<a class="target-chip" href="#/testnet" title="Target testnet cluster: ${esc(tn.title)}">${icon('network')} ${esc(tn.chip)}</a>`; })() : `<span class="target-chip" title="No explicit target — the first running testnet cluster is used automatically">${icon('network')} auto testnet cluster</span>`}${run.target_instance_id ? `<span class="target-chip" title="Target instance ${esc(run.target_instance_id)}">${icon('box')} ${esc(shortId(run.target_instance_id, 14))}</span>` : ''}<span class="target-chip" title="${esc(fmtDateTime(run.created_at, true))}">${icon('clock')} started ${esc(timeAgo(run.started_at || run.created_at))}</span></div>
     </div>
     ${run.error ? `<div class="alert alert-error run-note">${icon('alert')}<div class="alert-body"><span class="alert-title">Run error</span>${esc(run.error)}</div></div>` : ''}
     ${run.summary ? `<div class="run-summary"><b>Run summary</b>${esc(run.summary)}</div>` : ''}`;
@@ -6863,6 +6967,7 @@ async function pageRunDetail(view, token, runId) {
     local.detail = next;
     local.evidence = loaded.evidence;
     local.graph = loaded.graph;
+    if (loaded.testnets) local.testnets = safeArray(loaded.testnets);
     local.seen = new Set(next.events.map(agentEventKey));
     local.lastEventId = next.events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
     local.terminal = isTerminalStatus(next.run.status);
@@ -7611,6 +7716,49 @@ async function pageFindingDetail(view, token, findingId) {
     return { finding: f, evidence: ev, vector: vec, assets: fassets, retests: rts };
   }
 
+  // ---- code artifacts panel (lazy; never blocks the finding page) ----
+  let findingArtifacts = [];
+  let findingArtifactsTotal = 0;
+  let findingArtifactsSeq = 0;
+  function bindFindingArtifactRefreshButtons(root) {
+    Array.from((root || view).querySelectorAll('[data-finding-artifact-refresh]')).forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); loadFindingArtifacts(); }));
+  }
+  function renderFindingArtifactsPanel() {
+    const f = finding;
+    const host = view.querySelector('#fd-artifacts-body');
+    const countEl = view.querySelector('#fd-artifacts-count');
+    if (countEl) countEl.textContent = `${fmtNum(findingArtifacts.length)}${findingArtifactsTotal > findingArtifacts.length ? ` of ${fmtNum(findingArtifactsTotal)}` : ''}`;
+    if (!host || !f) return;
+    if (!findingArtifacts.length) {
+      host.innerHTML = emptyState({ iconName: 'code', title: 'No code artifacts linked yet', text: 'Attach the PoC, patch, decompiled code or notes that reproduce or fix this finding. Each artifact keeps immutable versions, a file tree and a ZIP download.', actions: [{ label: 'New artifact', icon: 'plus', href: `#/code-artifacts?new=1&finding_id=${enc(f.id)}` }, { label: 'Browse library', icon: 'code', variant: 'btn-secondary', href: `#/code-artifacts?finding_id=${enc(f.id)}` }], inline: true });
+      return;
+    }
+    host.innerHTML = codeArtifactPanelRowsHTML(findingArtifacts);
+  }
+  async function loadFindingArtifacts() {
+    const seq = ++findingArtifactsSeq;
+    const f = finding;
+    const fid = (f && f.id) || findingId;
+    if (!fid) return;
+    try {
+      const res = await api.get(codeArtifactListPath({ finding_id: fid, limit: 200 }));
+      if (seq !== findingArtifactsSeq || !isCurrent(token)) return;
+      const norm = normalizeArtifactList(res);
+      findingArtifacts = norm.artifacts;
+      findingArtifactsTotal = norm.total;
+      renderFindingArtifactsPanel();
+    } catch (err) {
+      if (seq !== findingArtifactsSeq || !isCurrent(token)) return;
+      const host = view.querySelector('#fd-artifacts-body');
+      const countEl = view.querySelector('#fd-artifacts-count');
+      if (countEl) countEl.textContent = '—';
+      if (!host) return;
+      host.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('code')}</div><div class="empty-title">Could not load code artifacts</div><p class="empty-text">${esc(err.message || 'Unknown error')}</p><div class="empty-actions"><button class="btn btn-xs btn-secondary" type="button" data-finding-artifact-refresh>${icon('refresh')} Retry</button></div></div>`;
+      bindFindingArtifactRefreshButtons(host);
+    }
+  }
+  const findingArtifactsSoon = debounce(() => { if (isCurrent(token)) loadFindingArtifacts(); }, 450);
+
   function renderFindingPage() {
     const f = finding;
     if (!f) return;
@@ -7669,6 +7817,13 @@ async function pageFindingDetail(view, token, findingId) {
             <section class="panel" id="fd-retests">
               <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('refresh')} Verification</div><div class="panel-title">Retests <span class="muted" style="font-weight:500;font-size:12px">· ${retests.length}</span></div><div class="panel-sub">Clean-room re-verification (a restricted loophole-retester agent sees only the retest context) and fix/regression retests (the finding's oracle re-run against a chosen/fixed asset version in a fresh lab testnet). Verdicts update this finding.</div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" id="fd-retest-clean">${icon('lock')} Clean-room retest</button><button class="btn btn-xs btn-secondary" type="button" id="fd-retest-fix">${icon('check')} Fix retest</button></div></div>
               ${retests.length ? `<div class="retest-list">${retests.map((r) => retestCardHTML(r, { showCancel: true, showTranscript: true })).join('')}</div>` : emptyState({ iconName: 'refresh', title: 'No retests yet', text: 'Start a clean-room retest for an independent re-verification, or a fix retest to re-run the oracle against a fixed/captured version. Auto clean-room retests can be enabled in Settings.', inline: true })}
+            </section>
+            <section class="panel" id="fd-artifacts">
+              <div class="panel-head">
+                <div class="panel-head-main"><div class="panel-kicker">${icon('code')} Code artifacts</div><div class="panel-title">Code artifacts <span class="muted" style="font-weight:500;font-size:12px">· <span id="fd-artifacts-count">…</span></span></div><div class="panel-sub">PoCs, patches, decompiled code and notes linked to this finding — each with immutable versions, a file tree and a ZIP export.</div></div>
+                <div class="panel-actions"><a class="btn btn-xs btn-secondary" href="#/code-artifacts?new=1&finding_id=${enc(f.id)}">${icon('plus')} New artifact</a><a class="btn btn-xs btn-ghost" href="#/code-artifacts?finding_id=${enc(f.id)}">View all ${icon('arrow-right')}</a><button class="btn btn-xs btn-ghost" type="button" data-finding-artifact-refresh title="Refresh code artifacts">${icon('refresh')} Refresh</button></div>
+              </div>
+              <div id="fd-artifacts-body"><div class="dim" style="font-size:11.5px">Loading code artifacts…</div></div>
             </section>
           </div>
           <div class="fd-side">
@@ -7772,6 +7927,8 @@ async function pageFindingDetail(view, token, findingId) {
       const tr = e.target.closest('[data-retest-transcript]');
       if (tr) openRetestTranscriptModal(tr.getAttribute('data-retest-transcript'));
     });
+    bindFindingArtifactRefreshButtons(view);
+    loadFindingArtifacts();
   }
 
   // Re-fetch finding + retests/assets and re-render without a full page navigation.
@@ -7815,9 +7972,10 @@ async function pageFindingDetail(view, token, findingId) {
     if (ev.kind === 'finding' && ev.data && ev.data.id === findingId) reloadSoon();
     else if (ev.kind === 'evidence' && finding && ev.run_id && finding.run_id && ev.run_id === finding.run_id) reloadSoon();
     else if (ev.kind === 'retest' || ev.kind === 'asset') reloadSoon();
+    else if (ev.kind === 'code_artifact') findingArtifactsSoon();
   };
   const retestPoll = setInterval(() => { if (retests.some(isRetestActive)) reloadSoon(); }, 3500);
-  onLeave(() => { clearInterval(retestPoll); reloadSoon.cancel(); reloadFindingSoon.cancel(); });
+  onLeave(() => { clearInterval(retestPoll); reloadSoon.cancel(); reloadFindingSoon.cancel(); findingArtifactsSoon.cancel(); });
 
   await load();
 }
@@ -8992,6 +9150,1656 @@ async function pageReports(view, token, reportId) {
   await load();
 }
 
+// ---------------------------------------------------------------------------
+// 6l-bis. Code artifacts (artifact library, detail, upload/version/edit modals)
+// ---------------------------------------------------------------------------
+
+const CODE_ARTIFACT_KINDS = ['code', 'decompiled', 'source', 'script', 'patch', 'notes', 'other'];
+const CODE_ARTIFACT_KIND_META = {
+  code: { label: 'Code', tone: 'cyan', icon: 'code' },
+  decompiled: { label: 'Decompiled', tone: 'violet', icon: 'cpu' },
+  source: { label: 'Source', tone: 'blue', icon: 'file' },
+  script: { label: 'Script', tone: 'amber', icon: 'terminal' },
+  patch: { label: 'Patch', tone: 'green', icon: 'branch' },
+  notes: { label: 'Notes', tone: 'gray', icon: 'book' },
+  other: { label: 'Other', tone: 'gray', icon: 'box' },
+};
+const CA_MAX_FILE_BYTES = 4 * 1024 * 1024;
+const CA_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const CA_MAX_FILES = 200;
+const CA_LINE_CAP = 2000;
+const CA_BYTE_CAP = 300 * 1024;
+
+function codeArtifactKindMeta(kind) {
+  const k = String(kind || '').toLowerCase();
+  return CODE_ARTIFACT_KIND_META[k] || { label: k || 'Code', tone: 'gray', icon: 'code' };
+}
+function codeArtifactKindPill(kind) {
+  const m = codeArtifactKindMeta(kind);
+  return pill(m.label, m.tone, { iconName: m.icon, cls: 'ca-kind-pill' });
+}
+function invalidateCodeArtifactCaches() {
+  // Global search caches the artifact list for 20 s; refresh it after mutations.
+  try { state.searchCache.at = 0; } catch { /* noop */ }
+}
+function codeArtifactListPath(params = {}) {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v == null || v === '' || v === 'all') continue;
+    sp.set(k, String(v));
+  }
+  const qs = sp.toString();
+  return `/api/code-artifacts${qs ? `?${qs}` : ''}`;
+}
+function normalizeArtifactList(res) {
+  if (Array.isArray(res)) return { artifacts: res.filter((a) => a && typeof a === 'object'), total: res.length };
+  const obj = asObject(res);
+  const artifacts = safeArray(obj.artifacts).filter((a) => a && typeof a === 'object');
+  const total = obj.total != null && Number.isFinite(Number(obj.total)) ? Number(obj.total) : artifacts.length;
+  return { artifacts, total };
+}
+function codeArtifactZipURL(id, version = null) {
+  if (version == null || version === '') return `/api/code-artifacts/${enc(id)}/download`;
+  return `/api/code-artifacts/${enc(id)}/versions/${enc(version)}/download`;
+}
+function codeArtifactFileURL(id, version, path) {
+  const encPath = String(path || '').split('/').map(enc).join('/');
+  return `/api/code-artifacts/${enc(id)}/versions/${enc(version)}/files/${encPath}`;
+}
+function codeArtifactFileDownloadURL(id, version, path) {
+  return `${codeArtifactFileURL(id, version, path)}?download=1`;
+}
+function normalizeArtifactPath(raw) {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(input)) return '';
+  if (input.includes(':')) return '';
+  let norm = input.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!norm) return '';
+  const parts = norm.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return '';
+  if (parts.length > 32) return '';
+  return parts.join('/');
+}
+function codeArtifactByteLength(str) {
+  const s = String(str ?? '');
+  try { return new TextEncoder().encode(s).length; } catch { return s.length; }
+}
+
+// ---- code artifact display helpers ----------------------------------------
+
+function codeArtifactActorPill(by, role) {
+  const isAgent = String(by || '').toLowerCase() === 'agent';
+  if (isAgent) return pill(role ? `agent · ${role}` : 'agent', 'violet', { iconName: 'cpu' });
+  return pill('operator', 'gray', { iconName: 'lock' });
+}
+function codeArtifactProvenanceHTML({ by = '', role = '', runId = '', agentId = '', at = '' } = {}) {
+  const parts = [];
+  parts.push(codeArtifactActorPill(by, role));
+  if (agentId) parts.push(`<span class="ca-prov-agent mono" title="Agent ${esc(agentId)}">${icon('cpu')} ${esc(shortId(agentId, 14))}</span>`);
+  if (runId) parts.push(`<a class="ca-run-link" href="#/runs/${enc(runId)}" title="${esc(runId)}">${icon('activity')} run ${esc(shortId(runId, 14))}</a>`);
+  if (at) parts.push(`<span class="ca-prov-time" title="${esc(fmtDateTime(at, true))}">${icon('clock')} ${esc(timeAgo(at))}</span>`);
+  return `<span class="ca-prov">${parts.join('<span class="sep">·</span>')}</span>`;
+}
+function codeArtifactAssetHTML(a) {
+  if (!a || typeof a !== 'object') return '';
+  const asset = a.asset && a.asset.id ? a.asset : (a.asset_id ? a.asset_id : null);
+  if (!asset) return '';
+  const ver = a.asset_version && typeof a.asset_version === 'object' ? a.asset_version : null;
+  const bits = [assetChipHTML(asset)];
+  if (ver) {
+    if (ver.source) bits.push(assetSourcePill(ver.source));
+    bits.push(`<span class="ca-ver-label mono" title="${esc(ver.id || '')}">${esc(truncate(ver.label || ver.id || 'version', 36))}</span>`);
+  } else if (a.asset_version_id) {
+    bits.push(`<span class="ca-ver-label mono" title="${esc(a.asset_version_id)}">version ${esc(shortId(a.asset_version_id, 12))}</span>`);
+  }
+  return `<span class="ca-link-pills">${bits.join('')}</span>`;
+}
+function codeArtifactFindingHTML(a) {
+  if (!a || typeof a !== 'object') return '';
+  const f = a.finding && a.finding.id ? a.finding : null;
+  const fid = (f && f.id) || a.finding_id;
+  if (!fid) return '';
+  if (!f) {
+    return `<a class="ca-finding-link" href="#/findings/${enc(fid)}" title="Open finding">${icon('shield')}<span class="ca-finding-title mono">${esc(shortId(fid, 16))}</span></a>`;
+  }
+  const sev = SEVERITIES.includes(f.severity) ? f.severity : 'info';
+  return `<a class="ca-finding-link" href="#/findings/${enc(fid)}" title="${esc(f.title || fid)}">${sevBadge(sev)}${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''}<span class="ca-finding-title">${esc(truncate(f.title || fid, 56))}</span></a>`;
+}
+function codeArtifactFilterLinksHTML(a) {
+  const out = [];
+  if (a && a.asset_id) out.push(`<a href="#/code-artifacts?asset_id=${enc(a.asset_id)}">${icon('layers')} All artifacts for this asset</a>`);
+  if (a && a.finding_id) out.push(`<a href="#/code-artifacts?finding_id=${enc(a.finding_id)}">${icon('shield')} All artifacts for this finding</a>`);
+  return out.length ? `<div class="ca-side-links">${out.join('')}</div>` : '';
+}
+function caVersionMetaHTML(vi, version, latest) {
+  const v = asObject(vi);
+  const isLatest = Number(version) === Number(latest);
+  return `<div class="ca-version-meta">
+    <span class="ca-ver-pill mono">v${esc(String(version))}${isLatest ? ' · latest' : ''}</span>
+    ${codeArtifactProvenanceHTML({ by: v.created_by, role: v.agent_role, runId: v.run_id, agentId: v.agent_id, at: v.created_at })}
+    ${v.message ? `<span class="ca-version-msg" title="${esc(v.message)}">${esc(v.message)}</span>` : ''}
+  </div>`;
+}
+function codeArtifactPanelRowsHTML(items) {
+  return `<div class="asset-links-list">${safeArray(items).map((a) => `<div class="asset-link-row">
+    <a href="#/code-artifacts/${enc(a.id)}" class="asset-link-main">${codeArtifactKindPill(a.kind)}${a.language ? `<span class="ca-lang">${esc(a.language)}</span>` : ''}<span class="asset-link-title">${esc(a.name || a.id)}</span></a>
+    <span class="asset-link-meta">${a.latest_version != null ? `<span class="mono">v${esc(String(a.latest_version))}</span>` : ''}<span>${icon('file')} ${fmtNum(Number(a.file_count) || 0)} file${Number(a.file_count) === 1 ? '' : 's'}</span><span>${esc(fmtBytes(Number(a.total_size) || 0))}</span><span>${esc(timeAgo(a.updated_at || a.created_at))}</span></span>
+    <a class="icon-btn" href="${esc(codeArtifactZipURL(a.id))}" download title="Download latest ZIP" aria-label="Download ${esc(a.name || a.id)} ZIP">${icon('download')}</a>
+  </div>`).join('')}</div>`;
+}
+
+// ---- file tree + bounded line-numbered code viewer -------------------------
+
+function caBuildFileTree(files) {
+  const root = { name: '', path: '', file: null, children: new Map() };
+  for (const f of safeArray(files)) {
+    const parts = String((f && f.path) || '').split('/').filter(Boolean);
+    if (!parts.length) continue;
+    let node = root;
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      if (!node.children.has(seg)) node.children.set(seg, { name: seg, path: parts.slice(0, i + 1).join('/'), file: null, children: new Map() });
+      const child = node.children.get(seg);
+      if (i === parts.length - 1) child.file = f;
+      node = child;
+    }
+  }
+  return root;
+}
+function caFileTreeHTML(files, selectedPath) {
+  const root = caBuildFileTree(files);
+  const sortChildren = (node) => Array.from(node.children.values()).sort((a, b) => {
+    const aDir = a.children.size > 0, bDir = b.children.size > 0;
+    if (aDir !== bDir) return aDir ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  const fileBtn = (node) => {
+    const active = node.path === selectedPath;
+    return `<button class="ca-tree-file${active ? ' is-active' : ''}" type="button" data-ca-file="${esc(node.path)}" title="${esc(node.path)}" aria-current="${active ? 'true' : 'false'}">${icon('file')}<span class="ca-tree-name">${esc(node.name)}</span></button>`;
+  };
+  const renderNode = (node) => {
+    const hasKids = node.children.size > 0;
+    if (!hasKids) return node.file ? `<li class="ca-tree-node">${fileBtn(node)}</li>` : '';
+    const kids = sortChildren(node).map(renderNode).join('');
+    const head = node.file ? fileBtn(node) : `<div class="ca-tree-dir">${icon('folder')}<span>${esc(node.name)}</span></div>`;
+    return `<li class="ca-tree-node">${head}<ul class="ca-tree-list">${kids}</ul></li>`;
+  };
+  const rows = sortChildren(root).map(renderNode).join('');
+  return rows ? `<ul class="ca-tree-list" role="tree" aria-label="Files in this version">${rows}</ul>` : `<div class="ca-tree-empty">No files in this version.</div>`;
+}
+function caCodeLinesHTML(text) {
+  const src = String(text ?? '');
+  let shown = src;
+  let truncatedBy = '';
+  if (src.length > CA_BYTE_CAP) { shown = src.slice(0, CA_BYTE_CAP); truncatedBy = 'bytes'; }
+  let lines = shown.split('\n');
+  if (lines.length > CA_LINE_CAP) { lines = lines.slice(0, CA_LINE_CAP); truncatedBy = 'lines'; }
+  if (truncatedBy === 'bytes' && src.slice(0, CA_BYTE_CAP).split('\n').length > CA_LINE_CAP) truncatedBy = 'lines';
+  const html = lines.map((ln, i) => `<span class="ca-line"><span class="ca-ln" aria-hidden="true">${i + 1}</span><span class="ca-lc">${esc(ln)}</span></span>`).join('');
+  return { html, truncated: !!truncatedBy, truncatedBy, lineCount: lines.length, totalLines: src.split('\n').length, totalChars: src.length };
+}
+
+function caVersionHistoryHTML(detail) {
+  const versions = safeArray(detail.versions).slice().sort((a, b) => Number(b.version) - Number(a.version));
+  const latest = Number(detail.latest_version);
+  const current = Number(detail.version);
+  if (!versions.length) return emptyState({ iconName: 'layers', title: 'No versions yet', text: 'Add a version to store files for this artifact.', inline: true });
+  return `<div class="table-wrap"><table class="data ca-version-table">
+    <thead><tr><th>Version</th><th>Message</th><th>Files</th><th>Size</th><th>Created / by</th><th>Download</th></tr></thead>
+    <tbody>${versions.map((v) => `<tr class="${Number(v.version) === current ? 'is-selected' : ''}">
+      <td><button class="btn btn-xs ${Number(v.version) === current ? 'btn-primary' : 'btn-secondary'}" type="button" data-ca-version-view="${esc(String(v.version))}" title="View v${esc(String(v.version))}">v${esc(String(v.version))}${Number(v.version) === latest ? ' · latest' : ''}</button></td>
+      <td><div class="ca-version-row-msg">${v.message ? esc(v.message) : '<span class="dim">—</span>'}</div></td>
+      <td class="mono">${esc(String(v.file_count ?? '—'))}</td>
+      <td class="mono">${esc(fmtBytes(Number(v.total_size) || 0))}</td>
+      <td><div class="ca-version-who">${codeArtifactProvenanceHTML({ by: v.created_by, role: v.agent_role, runId: v.run_id, agentId: v.agent_id, at: v.created_at })}</div></td>
+      <td><div class="row-actions"><a class="btn btn-xs btn-ghost" href="${esc(codeArtifactZipURL(detail.artifact.id, v.version))}" download title="Download v${esc(String(v.version))} ZIP">${icon('download')} ZIP</a></div></td>
+    </tr>`).join('')}</tbody>
+  </table></div>`;
+}
+
+// ---- staged file input (multi-file upload + paste) -------------------------
+
+function caFileArrayBuffer(file) {
+  if (file && typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Could not read the selected file'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+async function caReadStagedFile(file) {
+  let bytes;
+  try { bytes = new Uint8Array(await caFileArrayBuffer(file)); } catch { throw new Error('Could not read the selected file'); }
+  // Text files are sent as UTF-8 content; anything NUL-containing or invalid UTF-8 goes as base64.
+  let text = null;
+  if (!bytes.includes(0)) {
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = null; }
+  }
+  if (text != null) return { path: file.name || 'file', size: bytes.length, encoding: 'utf-8', content: text };
+  const b64 = await fileToBase64(file);
+  return { path: file.name || 'file', size: bytes.length, encoding: 'binary', content_base64: b64 };
+}
+function makeCodeArtifactStager({ listEl, fileInput, addPathEl = null, addContentEl = null, addTextBtn = null, onError = null, onClearError = null, onCount = null }) {
+  let items = [];
+  const err = (msg) => { if (typeof onError === 'function') onError(msg); };
+  const clearErr = () => { if (typeof onClearError === 'function') onClearError(); };
+  const total = () => items.reduce((n, it) => n + (Number(it.size) || 0), 0);
+  const indexOfPath = (path) => items.findIndex((it) => it.path === path);
+  const notify = () => { if (typeof onCount === 'function') onCount({ count: items.length, total: total() }); };
+  const upsert = (item) => { const idx = indexOfPath(item.path); if (idx >= 0) items[idx] = item; else items.push(item); };
+  function render() {
+    if (!listEl) return;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="ca-stage-empty">No files staged yet — choose files above or add a text file.</div>`;
+    } else {
+      listEl.innerHTML = `<div class="ca-stage-head"><span>${items.length} file${items.length === 1 ? '' : 's'} staged</span><span class="spacer"></span><span class="mono">${esc(fmtBytes(total()))} / ${esc(fmtBytes(CA_MAX_TOTAL_BYTES))}</span></div>` + items.map((it, i) => `<div class="ca-stage-row" data-ca-stage-row="${i}">
+        <input class="input mono" type="text" data-ca-stage-path="${i}" value="${esc(it.path)}" aria-label="File path ${i + 1}" spellcheck="false" autocomplete="off">
+        <span class="ca-stage-tag">${it.encoding === 'binary' ? 'binary' : 'text'}</span>
+        <span class="ca-stage-size">${esc(fmtBytes(Number(it.size) || 0))}</span>
+        <button class="icon-btn ca-stage-remove" type="button" data-ca-stage-remove="${i}" title="Remove ${esc(it.path)}" aria-label="Remove ${esc(it.path)}">${icon('x')}</button>
+      </div>`).join('');
+    }
+    notify();
+  }
+  async function addFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    clearErr();
+    for (const file of files) {
+      const size = Number(file.size) || 0;
+      if (size > CA_MAX_FILE_BYTES) { err(`${file.name || 'File'} is ${fmtBytes(size)} — the per-file limit is ${fmtBytes(CA_MAX_FILE_BYTES)}.`); continue; }
+      if (items.length >= CA_MAX_FILES) { err(`A version can contain at most ${CA_MAX_FILES} files.`); continue; }
+      let item;
+      try { item = await caReadStagedFile(file); } catch (e) { err(`Could not read ${file.name || 'the selected file'}: ${e.message || 'read error'}.`); continue; }
+      const rawPath = file.webkitRelativePath || file.name || 'file';
+      const path = normalizeArtifactPath(rawPath);
+      if (!path) { err(`Skipped ${rawPath}: not a valid relative POSIX path.`); continue; }
+      const existing = indexOfPath(path);
+      const existingSize = existing >= 0 ? (Number(items[existing].size) || 0) : 0;
+      if (total() - existingSize + item.size > CA_MAX_TOTAL_BYTES) { err(`Adding ${path} would exceed the ${fmtBytes(CA_MAX_TOTAL_BYTES)} per-version limit.`); continue; }
+      item.path = path;
+      upsert(item);
+    }
+    if (fileInput) fileInput.value = '';
+    render();
+  }
+  function addPasted() {
+    if (!addPathEl || !addContentEl) return false;
+    clearErr();
+    const path = normalizeArtifactPath(addPathEl.value);
+    if (!path) { err(`Path "${addPathEl.value}" is not a valid relative POSIX path (no leading '/', '..', ':' or empty segments).`); return false; }
+    const content = addContentEl.value;
+    const size = codeArtifactByteLength(content);
+    if (size > CA_MAX_FILE_BYTES) { err(`The pasted file is ${fmtBytes(size)} — the per-file limit is ${fmtBytes(CA_MAX_FILE_BYTES)}.`); return false; }
+    const existing = indexOfPath(path);
+    if (existing < 0 && items.length >= CA_MAX_FILES) { err(`A version can contain at most ${CA_MAX_FILES} files.`); return false; }
+    const existingSize = existing >= 0 ? (Number(items[existing].size) || 0) : 0;
+    if (total() - existingSize + size > CA_MAX_TOTAL_BYTES) { err(`Adding ${path} would exceed the ${fmtBytes(CA_MAX_TOTAL_BYTES)} per-version limit.`); return false; }
+    upsert({ path, size, encoding: 'utf-8', content });
+    addPathEl.value = '';
+    addContentEl.value = '';
+    render();
+    return true;
+  }
+  function validatedItems() {
+    const list = [];
+    for (const it of items) {
+      const path = normalizeArtifactPath(it.path);
+      if (!path) return { error: `File path "${it.path || '(empty)'}" is not valid (relative POSIX path, no leading '/', '..' or ':').` };
+      if (list.some((x) => x.path.toLowerCase() === path.toLowerCase())) return { error: `Duplicate file path "${it.path}".` };
+      list.push({ ...it, path });
+    }
+    if (total() > CA_MAX_TOTAL_BYTES) return { error: `Total size exceeds ${fmtBytes(CA_MAX_TOTAL_BYTES)}.` };
+    return { items: list };
+  }
+  function validate({ allowEmpty = false } = {}) {
+    if (!items.length) return allowEmpty ? '' : 'Add at least one file.';
+    const checked = validatedItems();
+    return checked.error || '';
+  }
+  function payload() {
+    const checked = validatedItems();
+    if (checked.error || !checked.items) return [];
+    return checked.items.map((it) => it.encoding === 'binary'
+      ? { path: it.path, content_base64: it.content_base64, encoding: 'binary' }
+      : { path: it.path, content: it.content ?? '', encoding: 'utf-8' });
+  }
+  function normalizedPaths() {
+    const checked = validatedItems();
+    return checked.items ? checked.items.map((it) => it.path) : [];
+  }
+  if (fileInput) fileInput.addEventListener('change', () => { addFiles(fileInput.files); });
+  if (listEl) {
+    listEl.addEventListener('input', (e) => {
+      const inp = e.target.closest('[data-ca-stage-path]');
+      if (!inp) return;
+      const idx = Number(inp.getAttribute('data-ca-stage-path'));
+      if (items[idx]) items[idx].path = inp.value;
+    });
+    listEl.addEventListener('click', (e) => {
+      const rm = e.target.closest('[data-ca-stage-remove]');
+      if (!rm) return;
+      const idx = Number(rm.getAttribute('data-ca-stage-remove'));
+      if (Number.isFinite(idx)) { items.splice(idx, 1); render(); }
+    });
+  }
+  if (addTextBtn) addTextBtn.addEventListener('click', (e) => { e.preventDefault(); addPasted(); });
+  render();
+  return { addFiles, addPasted, validate, payload, normalizedPaths, render, count: () => items.length, total };
+}
+
+// ---- modal helpers: asset/finding selects ----------------------------------
+
+async function caLoadAssetOptions() {
+  const res = await api.get('/api/assets').catch(() => ({ assets: [] }));
+  return safeArray(res && res.assets ? res.assets : res).filter((a) => a && a.id);
+}
+async function caLoadFindingOptions() {
+  const res = await api.get('/api/findings').catch(() => []);
+  return safeArray(res && res.findings ? res.findings : res).filter((f) => f && f.id);
+}
+function caAssetOptionsHTML(assets, selectedId = '') {
+  const list = safeArray(assets).slice();
+  if (selectedId && !list.some((a) => a.id === selectedId)) list.push({ id: selectedId, name: shortId(selectedId, 18), kind: '' });
+  return `<option value="">— none —</option>` + list.map((a) => `<option value="${esc(a.id)}"${a.id === selectedId ? ' selected' : ''}>${esc(a.name || a.id)}${a.kind ? ` · ${esc(a.kind)}` : ''}</option>`).join('');
+}
+function caFindingOptionsHTML(findings, selectedId = '') {
+  const list = safeArray(findings).slice();
+  if (selectedId && !list.some((f) => f.id === selectedId)) list.push({ id: selectedId, title: shortId(selectedId, 18), code: '', status: '' });
+  return `<option value="">— none —</option>` + list.map((f) => `<option value="${esc(f.id)}"${f.id === selectedId ? ' selected' : ''}>${esc((f.code ? f.code + ' · ' : '') + truncate(f.title || f.id, 78))}${f.status ? ` · ${esc(f.status)}` : ''}</option>`).join('');
+}
+async function caPopulateVersionSelect(assetId, verSel, selectedId = '', seqRef = null) {
+  if (!verSel) return;
+  const none = `<option value="">— none / unspecified —</option>`;
+  if (!assetId) { verSel.innerHTML = none; return; }
+  const seq = seqRef ? ++seqRef.value : 0;
+  let versions = [];
+  try { const d = await api.get(`/api/assets/${enc(assetId)}`); versions = safeArray(d && d.versions); } catch { versions = []; }
+  if (seqRef && seq !== seqRef.value) return;
+  let html = none + versions.map((v) => `<option value="${esc(v.id)}">${esc(v.label || v.id)} · ${esc(v.source || '')}</option>`).join('');
+  if (selectedId) {
+    if (!versions.some((v) => v.id === selectedId)) html += `<option value="${esc(selectedId)}">${esc(shortId(selectedId, 18))} · linked version</option>`;
+  }
+  verSel.innerHTML = html;
+  if (selectedId) verSel.value = selectedId;
+}
+
+// ---- create / edit-metadata / add-version modals ---------------------------
+
+function openCreateArtifactModal({ assetId = '', findingId = '', onDone = null } = {}) {
+  Promise.all([caLoadAssetOptions(), caLoadFindingOptions()]).then(([assets, findings]) => {
+    const modal = openModal({
+      kicker: 'CODE ARTIFACTS',
+      title: 'New code artifact',
+      subtitle: 'Create a versioned, downloadable bundle of source, decompiled code, scripts, patches or notes. Upload files or paste a text file; optionally link a contract asset/version and a finding.',
+      size: 'xl',
+      body: `<form id="cac-create-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="cac-name">Name <span class="req">*</span></label><input class="input" id="cac-name" type="text" placeholder="e.g. Calliope eviction PoC" required autocomplete="off" maxlength="120"></div>
+          <div class="field"><label class="field-label" for="cac-kind">Kind</label><select class="select" id="cac-kind">${CODE_ARTIFACT_KINDS.map((k) => `<option value="${esc(k)}">${esc(codeArtifactKindMeta(k).label)} (${esc(k)})</option>`).join('')}</select></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="cac-language">Language <span class="field-optional">optional</span></label><input class="input" id="cac-language" type="text" placeholder="e.g. JavaScript, Rust, WAT, Python, JSON" autocomplete="off" maxlength="40"></div>
+          <div class="field"><label class="field-label" for="cac-tags">Tags <span class="field-optional">optional</span></label><input class="input" id="cac-tags" type="text" placeholder="comma separated, e.g. calliope, eviction" autocomplete="off"><p class="hint">Tags are searchable and shown as chips.</p></div>
+        </div>
+        <div class="field"><label class="field-label" for="cac-desc">Description <span class="field-optional">optional</span></label><textarea class="textarea" id="cac-desc" rows="2" placeholder="What does this code do, where did it come from, how is it used?"></textarea></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="cac-asset">Contract asset <span class="field-optional">optional</span></label><select class="select" id="cac-asset">${caAssetOptionsHTML(assets, assetId)}</select></div>
+          <div class="field"><label class="field-label" for="cac-asset-version">Asset version <span class="field-optional">optional</span></label><select class="select" id="cac-asset-version"><option value="">— none / unspecified —</option></select></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="cac-finding">Finding <span class="field-optional">optional</span></label><select class="select" id="cac-finding">${caFindingOptionsHTML(findings, findingId)}</select></div>
+          <div class="field"><label class="field-label" for="cac-message">Initial version message <span class="field-optional">optional</span></label><input class="input" id="cac-message" type="text" placeholder="e.g. initial PoC" autocomplete="off" maxlength="200"></div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="cac-files">Files <span class="req">*</span></label>
+          <input class="input" id="cac-files" type="file" multiple>
+          <p class="hint">Text files are sent as UTF-8 and stay editable; binary files are stored as bytes. Limits: ${esc(fmtBytes(CA_MAX_FILE_BYTES))} per file, ${esc(fmtBytes(CA_MAX_TOTAL_BYTES))} per version, ${CA_MAX_FILES} files. File paths are editable below.</p>
+          <div class="ca-stage" id="cac-staged"></div>
+        </div>
+        <div class="ca-paste">
+          <div class="ca-paste-title">${icon('code')} Add a text file (paste code)</div>
+          <div class="form-grid">
+            <div class="field"><label class="field-label" for="cac-paste-path">File path</label><input class="input mono" id="cac-paste-path" type="text" placeholder="e.g. src/poc.js" autocomplete="off" spellcheck="false"></div>
+            <div class="field"><label class="field-label" for="cac-paste-content">Content</label><textarea class="textarea mono" id="cac-paste-content" rows="4" placeholder="Paste file content…" spellcheck="false"></textarea></div>
+          </div>
+          <div class="cluster"><button class="btn btn-xs btn-secondary" type="button" id="cac-paste-add">${icon('plus')} Add text file</button><span class="hint">Staged in the upload list above; edit its path or remove it before creating.</span></div>
+        </div>
+        <div id="cac-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Files are content-addressed and immutable; creating a new version never overwrites v1.</span><button class="btn btn-secondary" type="button" data-ca-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="cac-create-form" id="cac-submit">${icon('upload')} Create artifact</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#cac-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not create the artifact</span>${esc(msg)}</div></div>`; };
+        const clearErr = () => { errBox.hidden = true; errBox.innerHTML = ''; };
+        const assetSel = m.el.querySelector('#cac-asset');
+        const verSel = m.el.querySelector('#cac-asset-version');
+        const findingSel = m.el.querySelector('#cac-finding');
+        const verSeq = { value: 0 };
+        const loadVersions = () => caPopulateVersionSelect(assetSel.value, verSel, '', verSeq);
+        assetSel.addEventListener('change', () => { clearErr(); loadVersions(); });
+        m.el.querySelector('#cac-files').addEventListener('change', clearErr);
+        m.el.querySelector('[data-ca-cancel]').addEventListener('click', () => m.close());
+        if (assetId) assetSel.value = assetId;
+        if (findingId) findingSel.value = findingId;
+        loadVersions();
+        const stager = makeCodeArtifactStager({
+          listEl: m.el.querySelector('#cac-staged'),
+          fileInput: m.el.querySelector('#cac-files'),
+          addPathEl: m.el.querySelector('#cac-paste-path'),
+          addContentEl: m.el.querySelector('#cac-paste-content'),
+          addTextBtn: m.el.querySelector('#cac-paste-add'),
+          onError: showErr,
+          onClearError: clearErr,
+        });
+        m.el.querySelector('#cac-create-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          clearErr();
+          const name = m.el.querySelector('#cac-name').value.trim();
+          if (!name) { showErr('A name is required.'); return; }
+          const files = stager.payload();
+          const check = stager.validate();
+          if (check) { showErr(check); return; }
+          if (!files.length) { showErr('Add at least one file.'); return; }
+          const body = {
+            name,
+            kind: m.el.querySelector('#cac-kind').value || 'code',
+            description: m.el.querySelector('#cac-desc').value.trim(),
+            language: m.el.querySelector('#cac-language').value.trim(),
+            tags: parseTagsInput(m.el.querySelector('#cac-tags').value),
+            files,
+          };
+          if (assetSel.value) body.asset_id = assetSel.value;
+          if (verSel.value) body.asset_version_id = verSel.value;
+          if (findingSel.value) body.finding_id = findingSel.value;
+          const msg = m.el.querySelector('#cac-message').value.trim();
+          if (msg) body.message = msg;
+          m.setClosable(false);
+          await withBusy(m.el.querySelector('#cac-submit'), 'Creating…', async () => {
+            try {
+              const detail = await api.post('/api/code-artifacts', body);
+              invalidateCodeArtifactCaches();
+              const id = detail && detail.artifact && detail.artifact.id;
+              toast({ type: 'success', title: 'Code artifact created', message: `${name}${id ? ` · ${shortId(id, 14)}` : ''}${files.length ? ` · ${files.length} file${files.length === 1 ? '' : 's'}` : ''}`, timeout: 5000 });
+              m.close();
+              if (typeof onDone === 'function') onDone(detail);
+              else if (id) navigate(`#/code-artifacts/${enc(id)}`);
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Could not create the artifact.');
+            }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare the artifact form', message: err.message || 'Unknown error' }));
+}
+
+function openEditArtifactModal(summary, onDone) {
+  const a = asObject(summary);
+  if (!a.id) return;
+  Promise.all([caLoadAssetOptions(), caLoadFindingOptions()]).then(([assets, findings]) => {
+    openModal({
+      kicker: 'CODE ARTIFACT METADATA',
+      title: `Edit ${a.name || a.id}`,
+      subtitle: 'Update the name, description, kind, language, tags and links to a contract asset/version or finding. Version contents are immutable and are not changed here.',
+      size: 'lg',
+      body: `<form id="ca-edit-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ca-e-name">Name <span class="req">*</span></label><input class="input" id="ca-e-name" type="text" value="${esc(a.name || '')}" required autocomplete="off" maxlength="120"></div>
+          <div class="field"><label class="field-label" for="ca-e-kind">Kind</label><select class="select" id="ca-e-kind">${CODE_ARTIFACT_KINDS.map((k) => `<option value="${esc(k)}"${String(a.kind || 'code') === k ? ' selected' : ''}>${esc(codeArtifactKindMeta(k).label)} (${esc(k)})</option>`).join('')}</select></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ca-e-language">Language <span class="field-optional">optional</span></label><input class="input" id="ca-e-language" type="text" value="${esc(a.language || '')}" autocomplete="off" maxlength="40"></div>
+          <div class="field"><label class="field-label" for="ca-e-tags">Tags <span class="field-optional">optional</span></label><input class="input" id="ca-e-tags" type="text" value="${esc(safeArray(a.tags).join(', '))}" placeholder="comma separated" autocomplete="off"><p class="hint">Clear the field to remove all tags.</p></div>
+        </div>
+        <div class="field"><label class="field-label" for="ca-e-desc">Description <span class="field-optional">optional</span></label><textarea class="textarea" id="ca-e-desc" rows="3">${esc(a.description || '')}</textarea><p class="hint">Clear the field to remove the description.</p></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="ca-e-asset">Contract asset</label><select class="select" id="ca-e-asset">${caAssetOptionsHTML(assets, a.asset_id || '')}</select></div>
+          <div class="field"><label class="field-label" for="ca-e-asset-version">Asset version</label><select class="select" id="ca-e-asset-version"><option value="">— none / unspecified —</option></select></div>
+        </div>
+        <div class="field"><label class="field-label" for="ca-e-finding">Finding</label><select class="select" id="ca-e-finding">${caFindingOptionsHTML(findings, a.finding_id || '')}</select><p class="hint">Leaving a link empty clears it; changing the asset clears its version unless a new version is chosen.</p></div>
+        <div id="ca-e-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Use Add version on the artifact page to change file contents.</span><button class="btn btn-secondary" type="button" data-ca-e-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="ca-edit-form" id="ca-e-submit">${icon('check')} Save metadata</button>`,
+      onMount: (m) => {
+        const errBox = m.el.querySelector('#ca-e-error');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not update the artifact</span>${esc(msg)}</div></div>`; };
+        const clearErr = () => { errBox.hidden = true; errBox.innerHTML = ''; };
+        const assetSel = m.el.querySelector('#ca-e-asset');
+        const verSel = m.el.querySelector('#ca-e-asset-version');
+        const findingSel = m.el.querySelector('#ca-e-finding');
+        const initialVersion = a.asset_version_id || '';
+        // Seq-aware loader so an asset change cannot be overwritten by an older response.
+        let localSeq = 0;
+        async function loadVersionsSafe(selected = '') {
+          const seq = ++localSeq;
+          if (!assetSel.value) { verSel.innerHTML = `<option value="">— none / unspecified —</option>`; return; }
+          let versions = [];
+          try { const d = await api.get(`/api/assets/${enc(assetSel.value)}`); versions = safeArray(d && d.versions); } catch { versions = []; }
+          if (seq !== localSeq) return;
+          let html = `<option value="">— none / unspecified —</option>` + versions.map((v) => `<option value="${esc(v.id)}">${esc(v.label || v.id)} · ${esc(v.source || '')}</option>`).join('');
+          if (selected && !versions.some((v) => v.id === selected)) html += `<option value="${esc(selected)}">${esc(shortId(selected, 18))} · linked version</option>`;
+          verSel.innerHTML = html;
+          if (selected) verSel.value = selected;
+        }
+        assetSel.addEventListener('change', () => { clearErr(); loadVersionsSafe(''); });
+        m.el.querySelector('[data-ca-e-cancel]').addEventListener('click', () => m.close());
+        loadVersionsSafe(initialVersion);
+        m.el.querySelector('#ca-edit-form').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          clearErr();
+          const name = m.el.querySelector('#ca-e-name').value.trim();
+          if (!name) { showErr('A name is required.'); return; }
+          // Link fields are always sent. NOTE: the backend's Option<Option<String>> link
+          // fields clear on an empty string (JSON null deserializes as "absent" with plain
+          // serde); empty string is accepted by resolve_updated_links for explicit clears.
+          const body = {
+            name,
+            description: m.el.querySelector('#ca-e-desc').value.trim(),
+            kind: m.el.querySelector('#ca-e-kind').value || 'code',
+            language: m.el.querySelector('#ca-e-language').value.trim(),
+            tags: parseTagsInput(m.el.querySelector('#ca-e-tags').value),
+            asset_id: assetSel.value || '',
+            asset_version_id: verSel.value || '',
+            finding_id: findingSel.value || '',
+          };
+          m.setClosable(false);
+          await withBusy(m.el.querySelector('#ca-e-submit'), 'Saving…', async () => {
+            try {
+              const detail = await api.patch(`/api/code-artifacts/${enc(a.id)}`, body);
+              invalidateCodeArtifactCaches();
+              toast({ type: 'success', title: 'Artifact metadata updated', message: name });
+              m.close();
+              if (typeof onDone === 'function') onDone(detail);
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Could not update the artifact.');
+            }
+          });
+        });
+      },
+    });
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare the metadata form', message: err.message || 'Unknown error' }));
+}
+
+function openAddArtifactVersionModal(detail, selectedVersion, onDone) {
+  if (!detail || !detail.artifact || !detail.artifact.id) return;
+  const artifactId = detail.artifact.id;
+  const latest = Number(detail.latest_version) || 1;
+  const versions = safeArray(detail.versions).slice().sort((a, b) => Number(b.version) - Number(a.version));
+  const baseDefault = Number(selectedVersion) || Number(detail.version) || latest;
+  const versionOptions = versions.map((v) => `<option value="${esc(String(v.version))}"${Number(v.version) === baseDefault ? ' selected' : ''}>v${esc(String(v.version))}${Number(v.version) === latest ? ' (latest)' : ''} — ${esc(fmtDateTime(v.created_at))}${v.message ? ` · ${esc(truncate(v.message, 44))}` : ''}</option>`).join('');
+  const modal = openModal({
+    kicker: 'CODE ARTIFACT VERSION',
+    title: `Add a version to ${detail.artifact.name || artifactId}`,
+    subtitle: 'A version is an immutable full snapshot: the chosen base version plus file adds/replacements minus removed files. Identical content is rejected; at most 100 versions per artifact.',
+    size: 'xl',
+    body: `<form id="ca-ver-form" class="stack-sm" novalidate>
+      <div class="form-grid">
+        <div class="field"><label class="field-label" for="ca-ver-base">Base version</label><select class="select" id="ca-ver-base">${versionOptions}</select><p class="hint" id="ca-ver-base-hint"></p></div>
+        <div class="field"><label class="field-label" for="ca-ver-message">Version message <span class="field-optional">optional</span></label><input class="input" id="ca-ver-message" type="text" placeholder="What changed?" autocomplete="off" maxlength="200"></div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="ca-ver-files">Add / replace files <span class="field-optional">optional</span></label>
+        <input class="input" id="ca-ver-files" type="file" multiple>
+        <p class="hint">Uploaded files are upserted onto the base version by path (existing paths are replaced). Limits: ${esc(fmtBytes(CA_MAX_FILE_BYTES))} per file, ${esc(fmtBytes(CA_MAX_TOTAL_BYTES))} total. File paths are editable below.</p>
+        <div class="ca-stage" id="ca-ver-staged"></div>
+      </div>
+      <div class="field">
+        <label class="field-label">Remove files from the base version <span class="field-optional">optional</span></label>
+        <div id="ca-ver-remove"><div class="ca-stage-empty">Loading base files…</div></div>
+      </div>
+      <div id="ca-ver-error" hidden></div>
+    </form>`,
+    footer: `<span class="foot-note">${icon('info')} New versions are appended; the base version stays immutable and downloadable.</span><button class="btn btn-secondary" type="button" data-ca-ver-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="ca-ver-form" id="ca-ver-submit">${icon('layers')} Add version</button>`,
+    onMount: (m) => {
+      const errBox = m.el.querySelector('#ca-ver-error');
+      const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not add the version</span>${esc(msg)}</div></div>`; };
+      const clearErr = () => { errBox.hidden = true; errBox.innerHTML = ''; };
+      const baseSel = m.el.querySelector('#ca-ver-base');
+      const baseHint = m.el.querySelector('#ca-ver-base-hint');
+      const removeHost = m.el.querySelector('#ca-ver-remove');
+      let baseManifest = [];
+      let manifestSeq = 0;
+      function updateBaseHint() {
+        const base = Number(baseSel.value);
+        if (base === latest) baseHint.textContent = `Based on the latest version (v${latest}).`;
+        else baseHint.textContent = `Based on v${base}; latest is v${latest}. Changes made in v${base + 1}${latest > base + 1 ? `–v${latest}` : ''} are not included unless you add them here.`;
+      }
+      function renderRemoveList() {
+        if (!baseManifest.length) { removeHost.innerHTML = `<div class="ca-stage-empty">The base version has no files.</div>`; return; }
+        removeHost.innerHTML = `<div class="ca-remove-list">${baseManifest.map((f) => `<label class="ca-remove-opt"><input type="checkbox" data-ca-remove-path="${esc(f.path)}"><span class="mono">${esc(f.path)}</span><span class="dim">${esc(fmtBytes(Number(f.size) || 0))}</span></label>`).join('')}</div><p class="hint" style="margin-top:5px">Checked files are removed in the new version. A path cannot be both added and removed.</p>`;
+      }
+      async function loadBaseManifest() {
+        const base = Number(baseSel.value);
+        const seq = ++manifestSeq;
+        if (base === Number(detail.version)) {
+          baseManifest = safeArray(detail.files);
+          renderRemoveList();
+          return;
+        }
+        removeHost.innerHTML = `<div class="ca-stage-empty">Loading v${esc(String(base))} files…</div>`;
+        let files = [];
+        try {
+          const d = await api.get(`/api/code-artifacts/${enc(artifactId)}?version=${enc(base)}`);
+          files = safeArray(d && d.files);
+        } catch {
+          if (seq === manifestSeq) removeHost.innerHTML = `<div class="hint">Could not load files for v${esc(String(base))}.</div>`;
+          return;
+        }
+        if (seq !== manifestSeq) return;
+        baseManifest = files;
+        renderRemoveList();
+      }
+      const stager = makeCodeArtifactStager({
+        listEl: m.el.querySelector('#ca-ver-staged'),
+        fileInput: m.el.querySelector('#ca-ver-files'),
+        onError: showErr,
+        onClearError: clearErr,
+      });
+      m.el.querySelector('#ca-ver-files').addEventListener('change', clearErr);
+      baseSel.addEventListener('change', () => { clearErr(); updateBaseHint(); loadBaseManifest(); });
+      m.el.querySelector('[data-ca-ver-cancel]').addEventListener('click', () => m.close());
+      updateBaseHint();
+      loadBaseManifest();
+      m.el.querySelector('#ca-ver-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        clearErr();
+        const base = Number(baseSel.value);
+        const removePaths = Array.from(m.el.querySelectorAll('[data-ca-remove-path]:checked')).map((cb) => cb.getAttribute('data-ca-remove-path') || '').filter(Boolean);
+        const files = stager.payload();
+        const check = stager.validate({ allowEmpty: true });
+        if (check) { showErr(check); return; }
+        if (!files.length && !removePaths.length) { showErr('No changes: add/replace at least one file or remove one from the base version.'); return; }
+        const added = new Set(stager.normalizedPaths().map((p) => p.toLowerCase()));
+        const conflict = removePaths.find((p) => added.has(String(p).toLowerCase()));
+        if (conflict) { showErr(`"${conflict}" cannot be both added/replaced and removed in the same version.`); return; }
+        const body = { base_version: base, files, remove_paths: removePaths };
+        const msg = m.el.querySelector('#ca-ver-message').value.trim();
+        if (msg) body.message = msg;
+        m.setClosable(false);
+        await withBusy(m.el.querySelector('#ca-ver-submit'), 'Adding version…', async () => {
+          try {
+            const res = await api.post(`/api/code-artifacts/${enc(artifactId)}/versions`, body);
+            invalidateCodeArtifactCaches();
+            const newVersion = res && res.version != null ? res.version : (res && res.latest_version);
+            toast({ type: 'success', title: 'Version added', message: `${detail.artifact.name || artifactId} · v${newVersion != null ? newVersion : '?'}${msg ? ` · ${truncate(msg, 48)}` : ''}`, timeout: 5000 });
+            m.close();
+            if (typeof onDone === 'function') onDone(res);
+          } catch (err) {
+            m.setClosable(true);
+            showErr(err.message || 'Could not add the version.');
+          }
+        });
+      });
+    },
+  });
+  return modal;
+}
+
+// ---- library list page -----------------------------------------------------
+
+function codeArtifactCardHTML(a, q = '') {
+  const id = String(a.id || '');
+  const name = a.name || id;
+  const tags = safeArray(a.tags);
+  const latest = a.latest_version != null ? Number(a.latest_version) : null;
+  const versionCount = Number(a.version_count) || 0;
+  const latestMsg = a.latest_message || '';
+  const latestAt = a.latest_created_at || a.updated_at || a.created_at;
+  const latestBy = a.latest_created_by || a.created_by;
+  const latestRole = a.latest_agent_role || a.created_agent_role;
+  const latestRun = a.latest_run_id || a.created_run_id;
+  const latestAgent = a.latest_agent_id || a.created_agent_id;
+  return `<article class="panel ca-card reveal">
+    <div class="ca-card-top">
+      ${codeArtifactKindPill(a.kind)}
+      ${a.language ? `<span class="ca-lang">${esc(a.language)}</span>` : ''}
+      <a class="ca-card-name" href="#/code-artifacts/${enc(id)}">${highlight(name, q)}</a>
+      <span class="ca-card-id mono" title="${esc(id)}">${esc(shortId(id, 12))}</span>
+      <button class="icon-btn" type="button" data-copy="${esc(id)}" title="Copy artifact id" aria-label="Copy artifact id">${icon('copy')}</button>
+    </div>
+    ${a.description ? `<p class="ca-card-desc">${esc(truncate(a.description, 230))}</p>` : ''}
+    <div class="ca-card-stats">
+      <span>${icon('file')} ${fmtNum(Number(a.file_count) || 0)} file${Number(a.file_count) === 1 ? '' : 's'}</span>
+      <span>${icon('layers')} v${esc(String(latest ?? 1))}${versionCount > 1 ? ` · ${fmtNum(versionCount)} versions` : ''}</span>
+      <span>${icon('database')} ${esc(fmtBytes(Number(a.total_size) || 0))}</span>
+      ${latestMsg ? `<span class="ca-card-msg" title="${esc(latestMsg)}">${icon('terminal')} ${esc(truncate(latestMsg, 44))}</span>` : ''}
+    </div>
+    ${(a.asset_id || a.finding_id) ? `<div class="ca-card-links">${codeArtifactAssetHTML(a)}${codeArtifactFindingHTML(a)}</div>` : ''}
+    ${tags.length ? `<div class="cluster ca-card-tags">${tags.slice(0, 6).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}${tags.length > 6 ? `<span class="tag">+${tags.length - 6}</span>` : ''}</div>` : ''}
+    <div class="ca-card-prov">${codeArtifactProvenanceHTML({ by: latestBy, role: latestRole, runId: latestRun, agentId: latestAgent, at: latestAt })}</div>
+    <div class="ca-card-foot">
+      <a class="btn btn-xs btn-secondary" href="#/code-artifacts/${enc(id)}">${icon('code')} Open</a>
+      <a class="btn btn-xs btn-ghost" href="${esc(codeArtifactZipURL(id))}" download title="Download latest version as ZIP">${icon('download')} Download ZIP</a>
+      <button class="btn btn-xs btn-ghost" type="button" data-ca-card-edit="${esc(id)}">${icon('sliders')} Edit metadata</button>
+      <button class="btn btn-xs btn-danger-ghost" type="button" data-ca-card-delete="${esc(id)}" aria-label="Delete ${esc(name)}">${icon('trash')}</button>
+    </div>
+  </article>`;
+}
+
+async function pageCodeArtifacts(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const query = asObject(state.route.query);
+  const wantsNew = String(query.new || '') === '1';
+  const prefill = { assetId: query.asset_id || '', findingId: query.finding_id || '' };
+  const filters = {
+    q: query.q || '',
+    kind: CODE_ARTIFACT_KINDS.includes(query.kind) ? query.kind : 'all',
+    language: query.language || 'all',
+    // `new=1` deep links clear the query, so do not keep the prefill as a list filter.
+    assetId: wantsNew ? '' : (query.asset_id || ''),
+    findingId: wantsNew ? '' : (query.finding_id || ''),
+  };
+  let all = [];
+  let total = 0;
+  let loadedOnce = false;
+  let loadSeq = 0;
+  let languageCatalog = [];
+  const filterLabels = { asset: null, finding: null };
+  const activeFilterCount = () => (filters.q.trim() ? 1 : 0) + (filters.kind !== 'all' ? 1 : 0) + (filters.language !== 'all' ? 1 : 0) + (filters.assetId ? 1 : 0) + (filters.findingId ? 1 : 0);
+
+  view.innerHTML = `${pageHead({
+    kicker: 'CODE ARTIFACTS',
+    title: 'Code artifacts',
+    sub: 'A workbench-wide library of source, decompiled code, scripts, patches and notes linked to contract assets and findings. Every artifact keeps immutable versions, a searchable file tree and a ZIP export.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="ca-refresh-btn">${icon('refresh')} Refresh</button><button class="btn btn-sm btn-primary" type="button" id="ca-new-btn">${icon('upload')} New artifact</button>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="filter-search">${icon('search')}<input class="input" id="ca-search" type="search" placeholder="Search name, description, kind, language, tag, path…" aria-label="Search code artifacts" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+    <select class="select filter-select" id="ca-kind" aria-label="Filter by artifact kind"><option value="all">All kinds</option>${CODE_ARTIFACT_KINDS.map((k) => `<option value="${esc(k)}"${filters.kind === k ? ' selected' : ''}>${esc(codeArtifactKindMeta(k).label)}</option>`).join('')}</select>
+    <select class="select filter-select" id="ca-language" aria-label="Filter by language"><option value="all">All languages</option></select>
+    <span class="spacer" style="flex:1"></span>
+    <span class="result-count" id="ca-count" aria-live="polite">loading…</span>
+  </div>
+  <div class="chips-scroll reveal" id="ca-filter-chips" style="margin-bottom:12px" role="group" aria-label="Active filters"></div>
+  <div id="ca-body"><div class="ca-card-grid">${Array.from({ length: 6 }, () => '<div class="sk" style="height:190px;border-radius:8px"></div>').join('')}</div></div>`;
+
+  const searchInput = q('#ca-search');
+  const kindSel = q('#ca-kind');
+  const languageSel = q('#ca-language');
+  const chipsEl = q('#ca-filter-chips');
+  const bodyEl = q('#ca-body');
+  const countEl = q('#ca-count');
+
+  if (wantsNew) {
+    try { history.replaceState(null, '', '#/code-artifacts'); } catch { /* noop */ }
+    state.route = { ...state.route, name: 'codeArtifacts', id: null, query: {} };
+  }
+
+  function syncListUrl() {
+    const sp = new URLSearchParams();
+    if (filters.q.trim()) sp.set('q', filters.q.trim());
+    if (filters.kind !== 'all') sp.set('kind', filters.kind);
+    if (filters.language !== 'all') sp.set('language', filters.language);
+    if (filters.assetId) sp.set('asset_id', filters.assetId);
+    if (filters.findingId) sp.set('finding_id', filters.findingId);
+    const qs = sp.toString();
+    const hash = `#/code-artifacts${qs ? `?${qs}` : ''}`;
+    if (location.hash !== hash) { try { history.replaceState(null, '', hash); } catch { /* noop */ } }
+    state.route = { ...state.route, name: 'codeArtifacts', id: null, query: Object.fromEntries(sp.entries()) };
+  }
+  function addLanguage(lang) {
+    const l = String(lang || '').trim();
+    if (!l) return;
+    if (!languageCatalog.some((x) => x.toLowerCase() === l.toLowerCase())) languageCatalog.push(l);
+  }
+  function renderLanguageOptions() {
+    if (filters.language !== 'all') addLanguage(filters.language);
+    languageCatalog.sort((a, b) => a.localeCompare(b));
+    const current = filters.language;
+    languageSel.innerHTML = `<option value="all">All languages</option>` + languageCatalog.map((l) => `<option value="${esc(l)}"${current.toLowerCase() === l.toLowerCase() ? ' selected' : ''}>${esc(l)}</option>`).join('');
+    languageSel.value = current === 'all' ? 'all' : (languageCatalog.find((l) => l.toLowerCase() === current.toLowerCase()) || current);
+  }
+  function renderFilterChips() {
+    const chips = [];
+    if (filters.assetId) {
+      const a = filterLabels.asset;
+      const label = a ? (a.name || a.id) : shortId(filters.assetId, 16);
+      chips.push(`<button class="chip is-active ca-filter-chip" type="button" data-ca-clear-filter="asset_id" aria-label="Remove asset filter">${icon('layers')}<span>asset: ${esc(label)}</span>${icon('x')}</button>`);
+    }
+    if (filters.findingId) {
+      const f = filterLabels.finding;
+      const label = f ? ((f.code ? f.code + ' · ' : '') + truncate(f.title || f.id || filters.findingId, 44)) : shortId(filters.findingId, 16);
+      chips.push(`<button class="chip is-active ca-filter-chip" type="button" data-ca-clear-filter="finding_id" aria-label="Remove finding filter">${icon('shield')}<span>finding: ${esc(label)}</span>${icon('x')}</button>`);
+    }
+    if (filters.assetId || filters.findingId) {
+      chips.push(`<button class="chip" type="button" data-ca-clear-filters>${icon('x')} Clear filters</button>`);
+    }
+    chipsEl.innerHTML = chips.join('');
+  }
+  async function resolveFilterLabels() {
+    let changed = false;
+    if (filters.assetId && !filterLabels.asset) {
+      try {
+        const res = await api.get(`/api/assets/${enc(filters.assetId)}`);
+        const a = res && res.asset ? res.asset : res;
+        if (a && a.id) { filterLabels.asset = { id: a.id, name: a.name, kind: a.kind }; changed = true; }
+      } catch { /* ignore */ }
+      if (!filterLabels.asset) { filterLabels.asset = { id: filters.assetId, name: shortId(filters.assetId, 16) }; changed = true; }
+    }
+    if (filters.findingId && !filterLabels.finding) {
+      try {
+        const res = await api.get(`/api/findings/${enc(filters.findingId)}`);
+        const f = res && res.finding ? res.finding : res;
+        if (f && f.id) { filterLabels.finding = { id: f.id, code: f.code, title: f.title, severity: f.severity }; changed = true; }
+      } catch { /* ignore */ }
+      if (!filterLabels.finding) { filterLabels.finding = { id: filters.findingId, title: shortId(filters.findingId, 16) }; changed = true; }
+    }
+    if (changed && isCurrent(token) && chipsEl) renderFilterChips();
+  }
+  function renderBody() {
+    if (!bodyEl) return;
+    if (!all.length) {
+      if (!loadedOnce) return;
+      if (activeFilterCount() > 0) {
+        bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No code artifacts match these filters', text: 'Try a broader search, another kind or language, or clear the active filters to see the whole library.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-ca-clear-filters' }], inline: true })}</div>`;
+      } else {
+        bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'code', title: 'No code artifacts yet', text: 'Upload source files, decompiled output, scripts, patches or notes — alone or linked to a contract asset or finding. Pasted text files work too.', actions: [{ label: 'New artifact', icon: 'upload', attrs: 'data-ca-new' }] })}</div>`;
+      }
+      return;
+    }
+    const more = total > all.length ? `<div class="hint" style="margin-bottom:8px">Showing the first ${fmtNum(all.length)} of ${fmtNum(total)} artifacts — narrow the search or filters to see more.</div>` : '';
+    bodyEl.innerHTML = `${more}<div class="ca-card-grid reveal">${all.map((a) => codeArtifactCardHTML(a, filters.q)).join('')}</div>`;
+  }
+  async function load() {
+    const seq = ++loadSeq;
+    try {
+      const params = { limit: 500 };
+      if (filters.q.trim()) params.q = filters.q.trim();
+      if (filters.kind !== 'all') params.kind = filters.kind;
+      if (filters.language !== 'all') params.language = filters.language;
+      if (filters.assetId) params.asset_id = filters.assetId;
+      if (filters.findingId) params.finding_id = filters.findingId;
+      const res = await api.get(codeArtifactListPath(params));
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      const norm = normalizeArtifactList(res);
+      all = norm.artifacts;
+      total = norm.total;
+      loadedOnce = true;
+      for (const a of all) addLanguage(a.language);
+      if (filters.assetId && !filterLabels.asset) {
+        const hit = all.find((x) => x.asset && x.asset.id === filters.assetId);
+        if (hit) filterLabels.asset = hit.asset;
+      }
+      if (filters.findingId && !filterLabels.finding) {
+        const hit = all.find((x) => x.finding && x.finding.id === filters.findingId);
+        if (hit) filterLabels.finding = hit.finding;
+      }
+      renderLanguageOptions();
+      renderFilterChips();
+      countEl.textContent = `${all.length} of ${total} artifact${total === 1 ? '' : 's'}`;
+      renderBody();
+    } catch (err) {
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      all = [];
+      total = 0;
+      loadedOnce = true;
+      countEl.textContent = '—';
+      renderFilterChips();
+      bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load code artifacts', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(bodyEl, () => load());
+    }
+  }
+  async function openCreate() {
+    openCreateArtifactModal({
+      assetId: prefill.assetId,
+      findingId: prefill.findingId,
+      onDone: (detail) => {
+        const id = detail && detail.artifact && detail.artifact.id;
+        if (id) navigate(`#/code-artifacts/${enc(id)}`);
+        else load();
+      },
+    });
+    // The prefill is one-shot: a second "New artifact" opens an unlinked form.
+    prefill.assetId = '';
+    prefill.findingId = '';
+  }
+  function clearFilters() {
+    filters.q = '';
+    filters.kind = 'all';
+    filters.language = 'all';
+    filters.assetId = '';
+    filters.findingId = '';
+    searchInput.value = '';
+    kindSel.value = 'all';
+    languageSel.value = 'all';
+    syncListUrl();
+    renderLanguageOptions();
+    renderFilterChips();
+    load();
+  }
+  async function clearFilterKey(key) {
+    if (key === 'asset_id') filters.assetId = '';
+    else if (key === 'finding_id') filters.findingId = '';
+    else return;
+    syncListUrl();
+    renderFilterChips();
+    await load();
+  }
+
+  const loadSoon = debounce(() => { if (isCurrent(token)) load(); }, 500);
+  searchInput.addEventListener('input', debounce(() => {
+    filters.q = searchInput.value;
+    syncListUrl();
+    load();
+  }, 220));
+  kindSel.addEventListener('change', () => { filters.kind = kindSel.value || 'all'; syncListUrl(); load(); });
+  languageSel.addEventListener('change', () => { filters.language = languageSel.value || 'all'; syncListUrl(); load(); });
+  chipsEl.addEventListener('click', (e) => {
+    const clearKey = e.target.closest('[data-ca-clear-filter]');
+    if (clearKey) { e.preventDefault(); clearFilterKey(clearKey.getAttribute('data-ca-clear-filter')); return; }
+    if (e.target.closest('[data-ca-clear-filters]')) { e.preventDefault(); clearFilters(); }
+  });
+  bodyEl.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-ca-new]')) { e.preventDefault(); openCreate(); return; }
+    if (e.target.closest('[data-ca-clear-filters]')) { e.preventDefault(); clearFilters(); return; }
+    const editBtn = e.target.closest('[data-ca-card-edit]');
+    if (editBtn) {
+      const a = all.find((x) => x.id === editBtn.getAttribute('data-ca-card-edit'));
+      if (!a) return;
+      openEditArtifactModal(a, () => { load(); });
+      return;
+    }
+    const delBtn = e.target.closest('[data-ca-card-delete]');
+    if (delBtn) {
+      const id = delBtn.getAttribute('data-ca-card-delete');
+      const a = all.find((x) => x.id === id);
+      if (!a) return;
+      const ok = await confirmDialog({
+        kicker: 'DELETE CODE ARTIFACT',
+        title: `Delete ${a.name || a.id}?`,
+        message: `Removes ${Number(a.version_count) || 1} version(s), all stored file blobs and the links to its asset/finding. This cannot be undone.`,
+        confirmLabel: 'Delete artifact',
+        cancelLabel: 'Keep artifact',
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const res = await api.del(`/api/code-artifacts/${enc(id)}`);
+        invalidateCodeArtifactCaches();
+        toast({ type: 'success', title: 'Code artifact deleted', message: `${a.name || a.id}${res && res.versions_removed != null ? ` · ${res.versions_removed} version(s) removed` : ''}` });
+        await load();
+      } catch (err) {
+        toast({ type: 'error', title: 'Could not delete code artifact', message: err.message || 'Unknown error' });
+      }
+    }
+  });
+  q('#ca-new-btn').addEventListener('click', () => openCreate());
+  q('#ca-refresh-btn').addEventListener('click', async (e) => { await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); }); });
+  state.pageEventHandler = (ev) => { if (ev && ev.kind === 'code_artifact') loadSoon(); };
+  onLeave(() => loadSoon.cancel());
+
+  syncListUrl();
+  renderLanguageOptions();
+  renderFilterChips();
+  await load();
+  if (filters.assetId || filters.findingId) resolveFilterLabels();
+  if (wantsNew && isCurrent(token)) openCreate();
+}
+
+// ---- artifact detail page --------------------------------------------------
+
+async function pageCodeArtifact(view, token, artifactId) {
+  const q = (sel) => view.querySelector(sel);
+  if (!artifactId) { view.innerHTML = `<div class="panel">${errorState(new Error('No artifact id in the URL'), { title: 'Missing artifact id', retry: false })}</div>`; return; }
+  view.innerHTML = `${backLink('#/code-artifacts', 'All code artifacts')}<div class="sk sk-panel" style="height:170px;margin-bottom:14px;border-radius:18px"></div><div class="sk sk-tall"></div>`;
+
+  let detail = null;
+  let selectedVersion = null;
+  let selectedPath = null;
+  let fileState = null; // { key, loading, ...result }
+  const fileCache = new Map(); // key `${version}:${path}` -> result
+  let editing = null; // { path, content, original, message, dirty }
+  let editorSaving = false;
+  let deleting = false;
+  let deferredReload = false;
+  let loadSeq = 0;
+  let fileSeq = 0;
+  let filePromise = null;
+  let filePromiseKey = '';
+  let editGuardActive = false;
+  let editGuardBusy = false;
+
+  const qv = Number(state.route.query && state.route.query.version);
+  const initialVersion = Number.isFinite(qv) && qv > 0 ? qv : null;
+
+  // ---- state helpers ----
+  function currentFile() {
+    if (!detail || !selectedPath) return null;
+    return safeArray(detail.files).find((f) => f.path === selectedPath) || null;
+  }
+  function fileKey() { return detail ? `${detail.version}:${selectedPath || ''}` : ''; }
+  function loadedFile() {
+    if (!detail || !selectedPath) return null;
+    const key = fileKey();
+    if (fileState && fileState.key === key) return fileState.loading ? null : fileState;
+    return fileCache.get(key) || null;
+  }
+  function clearEditState() {
+    editing = null;
+    uninstallEditGuard();
+  }
+  async function confirmDiscardEdit() {
+    if (!editing || !editing.dirty) return true;
+    return confirmDialog({
+      kicker: 'UNSAVED EDIT',
+      title: 'Discard unsaved changes?',
+      message: `Your edit to ${editing.path} has not been saved as a new version. Leaving this file discards those changes.`,
+      confirmLabel: 'Discard changes',
+      cancelLabel: 'Keep editing',
+      danger: true,
+    });
+  }
+  function syncVersionUrl(version) {
+    if (!detail) return;
+    const latest = Number(detail.latest_version);
+    const v = Number(version);
+    const nonLatest = Number.isFinite(v) && Number.isFinite(latest) && v !== latest;
+    const want = nonLatest ? `#/code-artifacts/${enc(artifactId)}?version=${enc(v)}` : `#/code-artifacts/${enc(artifactId)}`;
+    if (location.hash !== want) { try { history.replaceState(null, '', want); } catch { /* noop */ } }
+    state.route = { ...state.route, name: 'codeArtifact', id: artifactId, query: nonLatest ? { version: String(v) } : {} };
+  }
+  async function fetchArtifact(version) {
+    const v = version == null || version === '' ? null : Number(version);
+    const path = v != null && Number.isFinite(v) && v > 0
+      ? `/api/code-artifacts/${enc(artifactId)}?version=${enc(v)}`
+      : `/api/code-artifacts/${enc(artifactId)}`;
+    const d = await api.get(path);
+    if (!d || !d.artifact || !d.artifact.id) throw new ApiError('Code artifact not found', 404, path);
+    return d;
+  }
+  function applyDetail(d) {
+    detail = d;
+    selectedVersion = Number(d.version);
+    syncVersionUrl(d.version);
+    const files = safeArray(d.files);
+    if (selectedPath && !files.some((f) => f.path === selectedPath)) selectedPath = null;
+    if (!selectedPath && files.length) selectedPath = files[0].path;
+    fileState = null;
+    if (isCurrent(token)) {
+      renderArtifactPage();
+      ensureFileLoaded();
+    }
+  }
+  async function loadDetail(version) {
+    const seq = ++loadSeq;
+    try {
+      const d = await fetchArtifact(version);
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      clearEditState();
+      applyDetail(d);
+    } catch (err) {
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      const hint = err && err.status === 404 ? 'It may have been removed, or the version does not exist.' : 'It may have been removed, or the API server is still starting.';
+      view.innerHTML = `${backLink('#/code-artifacts', 'All code artifacts')}<div class="panel">${errorState(err, { title: 'Could not load this code artifact', hint })}</div>`;
+      bindRetry(view, () => renderRoute());
+    }
+  }
+
+  async function ensureFileLoaded({ force = false } = {}) {
+    if (!detail || !selectedPath) return;
+    const file = currentFile();
+    if (!file) return;
+    const key = fileKey();
+    const cached = fileCache.get(key);
+    if (cached && !force) {
+      if (!(fileState && fileState.key === key && fileState.loading !== true)) {
+        fileState = { key, loading: false, ...cached };
+        renderArtifactPage();
+      }
+      return;
+    }
+    if (filePromise && filePromiseKey === key && !force) { await filePromise; return; }
+    fileState = { key, loading: true };
+    renderArtifactPage();
+    const seq = ++fileSeq;
+    const artId = detail.artifact.id;
+    const version = detail.version;
+    const path = file.path;
+    const encoding = file.encoding;
+    const p = (async () => {
+      let result;
+      try {
+        const res = await api.request(codeArtifactFileURL(artId, version, path), { raw: true });
+        if (encoding === 'binary') {
+          const buf = await res.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          const dump = hexDump(bytes);
+          result = { kind: 'binary', dumpHtml: dump.html, truncated: dump.truncated, shown: dump.shown, size: bytes.length };
+        } else {
+          const text = await res.text();
+          result = { kind: 'text', text };
+        }
+      } catch (err) {
+        result = { error: err };
+      }
+      fileCache.set(key, result);
+      if (seq === fileSeq && fileKey() === key) {
+        fileState = { key, loading: false, ...result };
+        if (isCurrent(token)) renderArtifactPage();
+      }
+    })();
+    filePromise = p;
+    filePromiseKey = key;
+    try { await p; } finally { if (filePromise === p) { filePromise = null; filePromiseKey = ''; } }
+  }
+
+  // ---- edit guard (unsaved changes vs. links / unload) ----
+  function onEditGuardBeforeUnload(e) {
+    if (editing && editing.dirty) { e.preventDefault(); e.returnValue = ''; }
+  }
+  async function onEditGuardClick(e) {
+    if (!editing || !editing.dirty || editGuardBusy) return;
+    if (!e.target || typeof e.target.closest !== 'function') return;
+    const a = e.target.closest('a[href]');
+    const refreshBtn = e.target.closest('#refresh-btn');
+    const searchItem = e.target.closest('.search-item');
+    let href = '';
+    let action = '';
+    if (a) {
+      const h = a.getAttribute('href') || '';
+      if (!h.startsWith('#/') || h === location.hash) return;
+      href = h;
+      action = 'leave';
+    } else if (refreshBtn) {
+      action = 'refresh';
+    } else if (searchItem) {
+      action = 'search';
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    editGuardBusy = true;
+    try {
+      const ok = await confirmDialog({
+        kicker: 'UNSAVED EDIT',
+        title: 'Discard unsaved changes?',
+        message: `Your edit to ${editing.path} has not been saved as a new version. ${action === 'refresh' ? 'Refreshing' : action === 'search' ? 'Opening another view' : 'Leaving'} this page discards those changes.`,
+        confirmLabel: action === 'refresh' ? 'Discard & refresh' : action === 'search' ? 'Discard & open' : 'Discard & leave',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      });
+      if (ok) {
+        clearEditState();
+        deferredReload = false;
+        if (action === 'refresh') triggerRefresh();
+        else if (action === 'search') {
+          const idx = Number(searchItem.getAttribute('data-search-index'));
+          const item = search.items[idx];
+          if (item) goSearchItem(item);
+        } else if (location.hash === href) renderRoute();
+        else location.hash = href;
+      }
+    } finally {
+      editGuardBusy = false;
+    }
+  }
+  function installEditGuard() {
+    if (editGuardActive) return;
+    editGuardActive = true;
+    document.addEventListener('click', onEditGuardClick, true);
+    window.addEventListener('beforeunload', onEditGuardBeforeUnload);
+  }
+  function uninstallEditGuard() {
+    if (!editGuardActive) return;
+    editGuardActive = false;
+    document.removeEventListener('click', onEditGuardClick, true);
+    window.removeEventListener('beforeunload', onEditGuardBeforeUnload);
+  }
+
+  // ---- editing ----
+  async function startEditing() {
+    if (!detail || !selectedPath) return;
+    const file = currentFile();
+    if (!file) return;
+    if (file.encoding !== 'utf-8') { toast({ type: 'info', title: 'Binary file', message: 'Only text files can be edited inline — add a new version to replace a binary file.' }); return; }
+    if (Number(detail.version) !== Number(detail.latest_version)) {
+      toast({ type: 'info', title: 'Viewing an older version', message: `Editing is only available on the latest version (v${detail.latest_version}). Use Edit latest, or add a version based on v${detail.version}.` });
+      return;
+    }
+    if (editing && editing.path === selectedPath) { return; }
+    if (editing) { if (!(await confirmDiscardEdit())) return; clearEditState(); }
+    await ensureFileLoaded();
+    const data = loadedFile();
+    if (!data || data.error) {
+      toast({ type: 'error', title: 'Could not load the file for editing', message: (data && data.error && data.error.message) || 'The raw file could not be read.' });
+      return;
+    }
+    if (data.kind !== 'text') { toast({ type: 'info', title: 'Binary file', message: 'Only text files can be edited inline.' }); return; }
+    editing = { path: selectedPath, content: data.text, original: data.text, message: `Edit ${selectedPath}`, dirty: false };
+    installEditGuard();
+    renderArtifactPage();
+    requestAnimationFrame(() => {
+      const ta = view.querySelector('#ca-editor');
+      if (!ta) return;
+      // Never steal focus the user already moved to the message field (or elsewhere in the view).
+      const ae = document.activeElement;
+      if (ae === ta) return;
+      if (ae && ae !== document.body && view.contains(ae)) return;
+      ta.focus({ preventScroll: false });
+    });
+  }
+  async function cancelEdit() {
+    if (!editing) return;
+    if (editing.dirty) {
+      const ok = await confirmDialog({
+        kicker: 'DISCARD EDIT',
+        title: 'Discard this edit?',
+        message: `Your changes to ${editing.path} will be lost. They have not been saved as a new version.`,
+        confirmLabel: 'Discard changes',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    const wasDeferred = deferredReload;
+    deferredReload = false;
+    clearEditState();
+    renderArtifactPage();
+    ensureFileLoaded();
+    if (wasDeferred) refreshFromSse();
+  }
+  async function saveEdit() {
+    if (!editing || editorSaving || !detail) return;
+    if (!editing.dirty) { toast({ type: 'info', title: 'No changes to save', message: 'Edit the file content before saving a new version.' }); return; }
+    const a = detail.artifact;
+    const path = editing.path;
+    const content = editing.content;
+    const message = String(editing.message || '').trim();
+    const baseVersion = Number(detail.latest_version);
+    const errBox = view.querySelector('#ca-edit-error');
+    const btn = view.querySelector('[data-ca-edit-save]');
+    if (errBox) { errBox.hidden = true; errBox.innerHTML = ''; }
+    editorSaving = true;
+    try {
+      await withBusy(btn, 'Saving…', async () => {
+        try {
+          const body = { base_version: baseVersion, files: [{ path, content }] };
+          if (message) body.message = message;
+          const res = await api.post(`/api/code-artifacts/${enc(a.id)}/versions`, body);
+          invalidateCodeArtifactCaches();
+          const newVersion = res && res.version != null ? res.version : (res && res.latest_version);
+          clearEditState();
+          selectedPath = path;
+          toast({ type: 'success', title: 'Saved as a new version', message: `${a.name || a.id}${newVersion != null ? ` · v${newVersion}` : ''} · ${path}`, timeout: 5500, iconName: 'check' });
+          if (res && res.artifact) applyDetail(res);
+          else await loadDetail(newVersion);
+          if (deferredReload) { deferredReload = false; refreshFromSse(); }
+        } catch (err) {
+          if (errBox) {
+            errBox.hidden = false;
+            errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not save the new version</span>${esc(err.message || 'Unknown error')}</div></div>`;
+          }
+          toast({ type: 'error', title: 'Could not save the new version', message: err.message || 'Unknown error' });
+        }
+      });
+    } finally {
+      editorSaving = false;
+    }
+  }
+  async function leaveEditForAction() {
+    if (!editing) return true;
+    if (editing.dirty && !(await confirmDiscardEdit())) return false;
+    const wasDeferred = deferredReload;
+    deferredReload = false;
+    clearEditState();
+    renderArtifactPage();
+    ensureFileLoaded();
+    if (wasDeferred) refreshFromSse();
+    return true;
+  }
+  async function editLatest() {
+    if (!detail || !selectedPath) return;
+    const latest = Number(detail.latest_version);
+    if (Number(selectedVersion) !== latest) {
+      if (editing && editing.dirty && !(await confirmDiscardEdit())) return;
+      clearEditState();
+      await loadDetail(latest);
+    }
+    await startEditing();
+  }
+  async function switchVersion(version) {
+    const v = Number(version);
+    if (!Number.isFinite(v) || v < 1 || !detail || Number(detail.version) === v) return;
+    if (editing) {
+      if (!(await confirmDiscardEdit())) return false;
+      clearEditState();
+    }
+    deferredReload = false;
+    await loadDetail(v);
+    return true;
+  }
+  async function deleteArtifact() {
+    if (!detail) return;
+    const a = detail.artifact;
+    const ok = await confirmDialog({
+      kicker: 'DELETE CODE ARTIFACT',
+      title: `Delete ${a.name || a.id}?`,
+      message: `Removes ${Number(a.version_count) || safeArray(detail.versions).length || 1} version(s), all stored file blobs and the links to its asset/finding. This cannot be undone.`,
+      confirmLabel: 'Delete artifact',
+      cancelLabel: 'Keep artifact',
+      danger: true,
+    });
+    if (!ok) return;
+    deleting = true;
+    try {
+      const res = await api.del(`/api/code-artifacts/${enc(a.id)}`);
+      invalidateCodeArtifactCaches();
+      deferredReload = false;
+      clearEditState();
+      toast({ type: 'success', title: 'Code artifact deleted', message: `${a.name || a.id}${res && res.versions_removed != null ? ` · ${res.versions_removed} version(s) removed` : ''}` });
+      navigate('#/code-artifacts');
+    } catch (err) {
+      deleting = false;
+      toast({ type: 'error', title: 'Could not delete code artifact', message: err.message || 'Unknown error' });
+    }
+  }
+  async function refreshFromSse() {
+    if (!isCurrent(token) || !detail) return;
+    if (editing && editing.dirty) { deferredReload = true; return; }
+    const seq = ++loadSeq;
+    const wasLatest = Number(detail.version) === Number(detail.latest_version);
+    try {
+      const d = await fetchArtifact(wasLatest ? undefined : selectedVersion);
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      const files = safeArray(d.files);
+      if (editing && !files.some((f) => f.path === editing.path)) clearEditState();
+      applyDetail(d);
+    } catch (err) {
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      if (err && err.status === 404) {
+        deferredReload = false;
+        clearEditState();
+        toast({ type: 'error', title: 'Code artifact removed', message: 'It was deleted by another session.' });
+        navigate('#/code-artifacts');
+      }
+    }
+  }
+
+  // ---- rendering ----
+  function renderArtifactPage() {
+    if (!detail || !detail.artifact) return;
+    const a = detail.artifact;
+    const version = Number(detail.version);
+    const latest = Number(detail.latest_version);
+    const vi = asObject(detail.version_info);
+    const files = safeArray(detail.files);
+    const versions = safeArray(detail.versions);
+    const viewingLatest = version === latest;
+    const file = selectedPath ? files.find((f) => f.path === selectedPath) || null : null;
+    const loaded = loadedFile();
+    const totalSize = Number(vi.total_size) || files.reduce((n, f) => n + (Number(f.size) || 0), 0);
+    const tags = safeArray(a.tags);
+    const assetLink = codeArtifactAssetHTML(a);
+    const findingLink = codeArtifactFindingHTML(a);
+    const versionOptions = versions.slice().sort((x, y) => Number(y.version) - Number(x.version)).map((v) => `<option value="${esc(String(v.version))}"${Number(v.version) === version ? ' selected' : ''}>v${esc(String(v.version))}${Number(v.version) === latest ? ' (latest)' : ''} — ${esc(fmtDateTime(v.created_at))}${v.message ? ` · ${esc(truncate(v.message, 44))}` : ''}</option>`).join('');
+
+    // file viewer
+    let viewer = '';
+    if (editing && editing.path === selectedPath) {
+      viewer = `<div class="ca-viewer-head">
+          <span class="ca-path mono">${icon('file')} ${esc(editing.path)}</span>
+          <span class="ca-key">editing v${esc(String(version))}</span>
+          <span class="spacer"></span>
+          <span class="ca-viewer-actions"><button class="btn btn-xs btn-secondary" type="button" data-ca-edit-cancel>${icon('x')} Cancel</button><button class="btn btn-xs btn-primary" type="button" data-ca-edit-save>${icon('check')} Save as new version</button></span>
+        </div>
+        <div class="ca-viewer-body">
+          <textarea class="textarea mono ca-editor" id="ca-editor" spellcheck="false" autocomplete="off" aria-label="Edit ${esc(editing.path)}">${esc(editing.content)}</textarea>
+          <div class="ca-editor-bar">
+            <div class="field ca-editor-msg"><label class="field-label" for="ca-edit-message">Version message <span class="field-optional">optional</span></label><input class="input" id="ca-edit-message" type="text" placeholder="What changed?" value="${esc(editing.message || '')}" maxlength="200" autocomplete="off"></div>
+            <span class="hint">Saving appends v${esc(String(latest + 1))} on top of v${esc(String(latest))}; v${esc(String(latest))} stays immutable.${editing.dirty ? '' : ' Make a change to enable saving.'}</span>
+          </div>
+          <div id="ca-edit-error" hidden></div>
+        </div>`;
+    } else if (!file) {
+      viewer = `<div class="ca-viewer-placeholder">Select a file from the tree to view it.</div>`;
+    } else {
+      const downloadHref = codeArtifactFileDownloadURL(a.id, version, file.path);
+      const headBase = `<span class="ca-path mono">${icon('file')} ${esc(file.path)}</span><span class="ca-key">${esc(fmtBytes(Number(file.size) || 0))}</span>${file.blake3 ? `<span class="copyable"><span class="ca-key mono" title="${esc(file.blake3)}">blake3 ${esc(shortId(file.blake3, 14))}</span>${copyBtn(file.blake3, 'Copy blake3 digest')}</span>` : ''}`;
+      const downloadBtn = `<a class="icon-btn" href="${esc(downloadHref)}" download="${esc(String(file.path).split('/').pop() || 'file')}" title="Download raw file" aria-label="Download raw file">${icon('download')}</a>`;
+      let actions = '';
+      if (file.encoding === 'utf-8') {
+        actions += `<button class="btn btn-xs btn-ghost" type="button" data-ca-copy-raw title="Copy raw text">${icon('copy')} Copy</button>`;
+        actions += viewingLatest
+          ? `<button class="btn btn-xs btn-secondary" type="button" data-ca-edit>${icon('sliders')} Edit</button>`
+          : `<button class="btn btn-xs btn-secondary" type="button" data-ca-edit-latest title="Editing is only available on the latest version (v${esc(String(latest))})">${icon('sliders')} Edit latest</button>`;
+      }
+      actions += downloadBtn;
+      const head = `<div class="ca-viewer-head">${headBase}<span class="spacer"></span><span class="ca-viewer-actions">${actions}</span></div>`;
+      if (!loaded) {
+        viewer = `${head}<div class="ca-viewer-body"><div class="evv-loading">${spinner()}<span>Loading ${esc(file.path)}…</span></div></div>`;
+      } else if (loaded.error) {
+        viewer = `${head}<div class="ca-viewer-body"><div class="empty empty--inline"><div class="empty-icon">${icon('alert')}</div><div class="empty-title">Could not load ${esc(file.path)}</div><p class="empty-text">${esc(loaded.error.message || 'Unknown error')}</p><div class="empty-actions"><button class="btn btn-xs btn-secondary" type="button" data-ca-retry-file>${icon('refresh')} Retry</button></div></div></div>`;
+      } else if (loaded.kind === 'binary') {
+        viewer = `${head}<div class="ca-viewer-body"><pre class="ca-pre ca-hex">${loaded.dumpHtml || ''}</pre></div><div class="ca-viewer-note">${icon('info')}<span>Binary file — shown as a hex dump${loaded.truncated ? ` (first ${esc(fmtBytes(Number(loaded.shown) || 0))} of ${esc(fmtBytes(Number(loaded.size) || Number(file.size) || 0))})` : ''}. Editing is disabled; download the raw bytes or add a new version to replace it.</span></div>`;
+      } else {
+        const code = caCodeLinesHTML(loaded.text);
+        let notes = '';
+        if (code.truncated) {
+          notes += `<div class="ca-viewer-note">${icon('alert')}<span>Showing ${esc(fmtNum(code.lineCount))} of ${esc(fmtNum(code.totalLines))} line${code.totalLines === 1 ? '' : 's'}${code.truncatedBy === 'lines' ? ` (first ${fmtNum(CA_LINE_CAP)} lines)` : ` (first ${esc(fmtBytes(CA_BYTE_CAP))})`} — download the raw file for the full content.</span></div>`;
+        }
+        if (!viewingLatest) {
+          notes += `<div class="ca-viewer-note">${icon('info')}<span>Viewing v${esc(String(version))} — editing is only available on the latest version (v${esc(String(latest))}). Use “Edit latest” to switch, or “Add version” to base a new version on v${esc(String(version))}.</span></div>`;
+        }
+        viewer = `${head}<div class="ca-viewer-body"><pre class="ca-pre" tabindex="0" aria-label="Contents of ${esc(file.path)}">${code.html}</pre></div>${notes}`;
+      }
+    }
+
+    const filesPanel = `<section class="panel" id="artifact-files">
+      <div class="panel-head">
+        <div class="panel-head-main"><div class="panel-kicker">${icon('code')} Contents</div><div class="panel-title">Files <span class="muted" style="font-weight:500;font-size:12px">· ${files.length}</span></div><div class="panel-sub">Immutable snapshots: pick a version to view, copy or download its files. Editing a text file saves a new version on top of the latest.</div></div>
+        <div class="panel-actions"><label class="ca-key" for="ca-version-select">Version</label><select class="select ca-version-select" id="ca-version-select" aria-label="Select artifact version">${versionOptions}</select></div>
+      </div>
+      ${caVersionMetaHTML(vi, version, latest)}
+      <div class="ca-layout" style="margin-top:10px">
+        <aside class="ca-tree" aria-label="File tree">${caFileTreeHTML(files, selectedPath)}</aside>
+        <div class="ca-viewer" role="region" aria-label="File viewer">${viewer}</div>
+      </div>
+    </section>`;
+
+    const versionsPanel = `<section class="panel" id="artifact-versions">
+      <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} History</div><div class="panel-title">Versions <span class="muted" style="font-weight:500;font-size:12px">· ${versions.length}</span></div><div class="panel-sub">Every version is an immutable snapshot with its own message, digest and ZIP. Click a version to view it.</div></div><div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" data-ca-add-version>${icon('plus')} Add version</button></div></div>
+      ${caVersionHistoryHTML(detail)}
+    </section>`;
+
+    const provPanel = `<section class="panel">
+      <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('clock')} Provenance</div><div class="panel-title">Who &amp; when</div></div></div>
+      <div class="ca-prov-list">
+        <div class="ca-prov-block"><div class="ca-prov-block-title">${icon('plus')} Created</div>${codeArtifactProvenanceHTML({ by: a.created_by, role: a.created_agent_role, runId: a.created_run_id, agentId: a.created_agent_id, at: a.created_at })}</div>
+        <div class="ca-prov-block"><div class="ca-prov-block-title">${icon('layers')} Latest version v${esc(String(latest))}</div>${codeArtifactProvenanceHTML({ by: a.latest_created_by, role: a.latest_agent_role, runId: a.latest_run_id, agentId: a.latest_agent_id, at: a.latest_created_at })}${a.latest_message ? `<div class="ca-prov-msg">${esc(a.latest_message)}</div>` : ''}</div>
+        ${version !== latest ? `<div class="ca-prov-block"><div class="ca-prov-block-title">${icon('eye')} Viewing v${esc(String(version))}</div>${codeArtifactProvenanceHTML({ by: vi.created_by, role: vi.agent_role, runId: vi.run_id, agentId: vi.agent_id, at: vi.created_at })}${vi.message ? `<div class="ca-prov-msg">${esc(vi.message)}</div>` : ''}</div>` : ''}
+      </div>
+    </section>`;
+
+    const linksPanel = `<section class="panel">
+      <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('link')} Linked</div><div class="panel-title">Asset &amp; finding</div></div></div>
+      ${(assetLink || findingLink) ? `<div class="ca-link-list">${a.asset_id ? `<div class="ca-link-row"><span class="ca-key">Asset</span><div>${assetLink}</div></div>` : ''}${a.finding_id ? `<div class="ca-link-row"><span class="ca-key">Finding</span><div>${findingLink}</div></div>` : ''}</div>` : '<p class="hint">Not linked to a contract asset or finding yet. Use Edit metadata to link one.</p>'}
+      ${codeArtifactFilterLinksHTML(a)}
+    </section>`;
+
+    const identityPanel = `<section class="panel">
+      <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('hash')} Identity</div><div class="panel-title">Metadata</div></div></div>
+      <div class="prov-kv kv">
+        <div class="kv-row"><span class="kv-key">Artifact ID</span><span class="kv-val mono">${esc(a.id)} ${copyBtn(a.id, 'Copy artifact id')}</span></div>
+        <div class="kv-row"><span class="kv-key">Kind</span><span class="kv-val">${codeArtifactKindPill(a.kind)}</span></div>
+        <div class="kv-row"><span class="kv-key">Language</span><span class="kv-val">${a.language ? esc(a.language) : '<span class="dim">—</span>'}</span></div>
+        <div class="kv-row"><span class="kv-key">Version digest</span><span class="kv-val mono" title="${esc(vi.digest || '')}">${esc(shortId(vi.digest || '', 22) || '—')}${vi.digest ? ' ' + copyBtn(vi.digest, 'Copy version digest') : ''}</span></div>
+        <div class="kv-row"><span class="kv-key">Created</span><span class="kv-val">${esc(fmtDateTime(a.created_at, true))}</span></div>
+        <div class="kv-row"><span class="kv-key">Updated</span><span class="kv-val">${esc(fmtDateTime(a.updated_at || a.created_at, true))}</span></div>
+      </div>
+      ${tags.length ? `<div class="cluster" style="margin-top:10px">${tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>` : ''}
+      <div class="ca-side-links" style="margin-top:10px"><a class="btn btn-xs btn-secondary" href="#/code-artifacts">${icon('arrow-left')} All code artifacts</a></div>
+    </section>`;
+
+    const header = `<section class="panel fd-head">
+      <div class="fd-title-row">
+        <div class="fd-title-main">
+          <div class="kicker">${icon('code')} Code artifact${a.kind ? ` · ${esc(codeArtifactKindMeta(a.kind).label)}` : ''}</div>
+          <h1 class="fd-title">${codeArtifactKindPill(a.kind)} ${esc(a.name || a.id)}</h1>
+          <div class="fd-meta">
+            <span class="meta-item">${icon('hash')} <span class="mono">${esc(a.id)}</span> ${copyBtn(a.id, 'Copy artifact id')}</span>
+            ${a.language ? `<span class="meta-item">${icon('terminal')} ${esc(a.language)}</span>` : ''}
+            <span class="meta-item">${icon('clock')} updated ${esc(timeAgo(a.updated_at || a.created_at))}</span>
+            ${tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
+          </div>
+          ${a.description ? `<p class="fd-summary">${esc(a.description)}</p>` : ''}
+        </div>
+        <div class="fd-actions">
+          <a class="btn btn-sm btn-secondary" href="${esc(codeArtifactZipURL(a.id, viewingLatest ? null : version))}" download title="${viewingLatest ? 'Download the latest version as a ZIP' : `Download v${version} as a ZIP`}">${icon('download')} Download ZIP</a>
+          <button class="btn btn-sm btn-primary" type="button" data-ca-add-version>${icon('upload')} Add version</button>
+          <button class="btn btn-sm btn-secondary" type="button" data-ca-edit-meta>${icon('sliders')} Edit metadata</button>
+          <button class="btn btn-sm btn-danger-ghost" type="button" data-ca-delete>${icon('trash')} Delete</button>
+        </div>
+      </div>
+      <div class="asset-detail-stats">
+        <span class="run-stat"><span class="run-stat-val">${fmtNum(files.length)}</span><span class="run-stat-label">Files</span></span>
+        <span class="run-stat"><span class="run-stat-val">${fmtNum(versions.length)}</span><span class="run-stat-label">Versions</span></span>
+        <span class="run-stat"><span class="run-stat-val">${esc(fmtBytes(totalSize))}</span><span class="run-stat-label">Version size</span></span>
+        <span class="run-stat"><span class="run-stat-val">v${esc(String(latest))}</span><span class="run-stat-label">Latest</span></span>
+      </div>
+    </section>`;
+
+    view.innerHTML = `${backLink('#/code-artifacts', 'All code artifacts')}
+      <article class="paper reveal">
+        ${header}
+        <div class="fd-grid" style="margin-top:14px">
+          <div class="fd-main">${filesPanel}${versionsPanel}</div>
+          <div class="fd-side">${provPanel}${linksPanel}${identityPanel}</div>
+        </div>
+      </article>`;
+  }
+
+  // ---- delegated handlers (view survives innerHTML replacement) ----
+  async function onViewClick(e) {
+    if (!detail) return;
+    const t = e.target;
+    if (!t || typeof t.closest !== 'function') return;
+    const fileBtn = t.closest('[data-ca-file]');
+    if (fileBtn) {
+      const path = fileBtn.getAttribute('data-ca-file') || '';
+      if (!path || path === selectedPath) return;
+      if (editing) {
+        if (!(await confirmDiscardEdit())) return;
+        clearEditState();
+      }
+      const wasDeferred = deferredReload;
+      deferredReload = false;
+      selectedPath = path;
+      fileState = null;
+      renderArtifactPage();
+      ensureFileLoaded();
+      if (wasDeferred) refreshFromSse();
+      return;
+    }
+    if (t.closest('[data-ca-edit]')) { await startEditing(); return; }
+    if (t.closest('[data-ca-edit-latest]')) { await editLatest(); return; }
+    if (t.closest('[data-ca-edit-save]')) { await saveEdit(); return; }
+    if (t.closest('[data-ca-edit-cancel]')) { await cancelEdit(); return; }
+    if (t.closest('[data-ca-copy-raw]')) {
+      const data = loadedFile();
+      if (data && data.kind === 'text') copyText(data.text);
+      return;
+    }
+    if (t.closest('[data-ca-retry-file]')) {
+      const key = fileKey();
+      fileCache.delete(key);
+      fileState = null;
+      renderArtifactPage();
+      ensureFileLoaded({ force: true });
+      return;
+    }
+    if (t.closest('[data-ca-add-version]')) {
+      if (!(await leaveEditForAction())) return;
+      openAddArtifactVersionModal(detail, selectedVersion, (res) => {
+        if (res && res.artifact) applyDetail(res);
+        else loadDetail(selectedVersion);
+      });
+      return;
+    }
+    if (t.closest('[data-ca-edit-meta]')) {
+      if (!(await leaveEditForAction())) return;
+      const keepVersion = selectedVersion;
+      openEditArtifactModal(detail.artifact, (res) => {
+        if (res && res.artifact) {
+          if (keepVersion != null && Number(keepVersion) !== Number(res.version)) loadDetail(keepVersion);
+          else applyDetail(res);
+        } else loadDetail(keepVersion);
+      });
+      return;
+    }
+    if (t.closest('[data-ca-delete]')) { await deleteArtifact(); return; }
+    const verBtn = t.closest('[data-ca-version-view]');
+    if (verBtn) {
+      const v = Number(verBtn.getAttribute('data-ca-version-view'));
+      if (Number.isFinite(v)) await switchVersion(v);
+      return;
+    }
+  }
+  async function onViewChange(e) {
+    if (!detail) return;
+    const sel = e.target && e.target.closest ? e.target.closest('#ca-version-select') : null;
+    if (!sel) return;
+    const v = Number(sel.value);
+    if (!Number.isFinite(v) || v < 1 || v === Number(detail.version)) return;
+    const ok = await switchVersion(v);
+    if (!ok && isCurrent(token)) {
+      // confirm dialog was cancelled: restore the selector to the version actually shown
+      const sel2 = view.querySelector('#ca-version-select');
+      if (sel2 && detail) sel2.value = String(detail.version);
+    }
+  }
+  function onViewInput(e) {
+    const t = e.target;
+    if (!t || !t.id) return;
+    if (t.id === 'ca-editor' && editing) {
+      editing.content = t.value;
+      editing.dirty = editing.content !== editing.original;
+    } else if (t.id === 'ca-edit-message' && editing) {
+      editing.message = t.value;
+    }
+  }
+
+  const scheduleSseReload = debounce(() => { if (isCurrent(token)) refreshFromSse(); }, 450);
+  view.addEventListener('click', onViewClick);
+  view.addEventListener('change', onViewChange);
+  view.addEventListener('input', onViewInput);
+  state.pageEventHandler = (ev) => {
+    if (!ev || ev.kind !== 'code_artifact') return;
+    const d = asObject(ev.data);
+    if (d.artifact_id && d.artifact_id !== artifactId) return;
+    if (d.action === 'deleted') {
+      // Our own delete click already handles the toast + navigation; avoid a duplicate.
+      if (deleting) return;
+      deferredReload = false;
+      clearEditState();
+      toast({ type: 'error', title: 'Code artifact removed', message: 'It was deleted by another session.' });
+      navigate('#/code-artifacts');
+      return;
+    }
+    scheduleSseReload();
+  };
+  onLeave(() => {
+    view.removeEventListener('click', onViewClick);
+    view.removeEventListener('change', onViewChange);
+    view.removeEventListener('input', onViewInput);
+    uninstallEditGuard();
+    scheduleSseReload.cancel();
+    loadSeq++;
+    fileSeq++;
+    filePromise = null;
+    deferredReload = false;
+  });
+
+  await loadDetail(initialVersion);
+}
+
 // @@ASSET_UI_INSERT@@
 // ---------------------------------------------------------------------------
 // 6m. Settings
@@ -9087,24 +10895,21 @@ async function pageSettings(view, token) {
           <div class="settings-grid">
             <div class="field"><label class="field-label" for="set-gateways">Default gateways</label><input class="input" id="set-gateways" type="number" min="1" max="5" step="1" value="${esc(s.default_gateways ?? 1)}"><p class="hint">Gateway nodes per testnet (1–5).</p></div>
             <div class="field"><label class="field-label" for="set-peers">Default peers</label><input class="input" id="set-peers" type="number" min="0" max="12" step="1" value="${esc(s.default_peers ?? 2)}"><p class="hint">Regular peers per testnet (0–12).</p></div>
-            <div class="field"><label class="field-label" for="set-workers">Default workers</label><input class="input" id="set-workers" type="number" min="1" max="16" step="1" value="${esc(s.default_workers ?? 3)}"><p class="hint">Parallel worker agents for new runs.</p></div>
+            <div class="field"><label class="field-label" for="set-workers">Default workers</label><input class="input" id="set-workers" type="number" min="1" max="16" step="1" value="${esc(s.default_workers ?? 3)}"><p class="hint">Vector pipeline: parallel worker agents for new vector runs. Autonomous runs have no subagent-spawn cap.</p></div>
             <div class="field"><label class="field-label" for="set-max-steps">Default max steps</label><input class="input" id="set-max-steps" type="number" min="1" max="512" step="1" value="${esc(s.default_max_steps ?? 64)}"><p class="hint">Step budget ceiling for new runs.</p></div>
           </div>
         </section>
         <section class="panel settings-section">
-          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Agent budgets</div><div class="panel-title">Autonomous agent budgets</div><div class="panel-sub">Per-agent-type token budgets (in the generated cluster HCL) and default run budgets for new autonomous runs. Tick <b>Unlimited</b> (or set 0) to remove a cap. Changing these restarts the subagent-net sidecar when no autonomous run is active; per-run overrides are available on the run form.</div></div></div>
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Agent budgets</div><div class="panel-title">Autonomous agent budgets</div><div class="panel-sub">Per-agent-type token budgets (in the generated cluster HCL) and default run budgets for new autonomous runs. There is no subagent-spawn or tool-call cap — token budgets are the limit (the planner can spawn as many workers and make as many tool calls as its budget allows). Tick <b>Unlimited</b> (or set 0) to remove a cap. Changing these restarts the subagent-net sidecar when no autonomous run is active; per-run overrides are available on the run form.</div></div></div>
           <div class="settings-grid">
             ${budgetField('set-agent-goals', 'Goals agent tokens', s.agent_goals_token_budget, 5000000, 'Goal decomposition agent token budget.')}
             ${budgetField('set-agent-planner', 'Planner agent tokens', s.agent_planner_token_budget, 20000000, 'Planner tree token budget — workers\' budgets are carved out of it by subagent-net.')}
             ${budgetField('set-agent-worker', 'Worker agent tokens', s.agent_worker_token_budget, 10000000, 'Per-worker token budget (carved down by the planner\'s remaining budget).')}
             ${budgetField('set-agent-reverse', 'Reverse worker tokens', s.agent_reverse_token_budget, 10000000, 'Token budget for reverse-engineering workers (spawn_agent type="reverse"); carved from the planner tree like workers.')}
             ${budgetField('set-agent-retester', 'Retester agent tokens', s.agent_retester_token_budget, 10000000, 'Token budget for clean-room retester agents spawned by the retest runner (tenant retest:<id>).')}
-            ${budgetField('set-agent-children', 'Planner max children', s.agent_planner_max_children, 64, 'How many child workers the hub lets the planner hold at once. Default = default workers; unlimited = as many as the node allows.')}
             ${budgetField('set-run-tokens', 'Default run tokens', s.agent_default_token_budget, 20000000, 'Run-level token budget for new autonomous runs when the request omits it.')}
-            ${budgetField('set-run-calls', 'Default max tool calls', s.agent_default_max_tool_calls, 1000, 'Executed workbench tool calls (denied policy calls not counted) before the run wraps up.')}
             ${budgetField('set-run-wall', 'Default max wall seconds', s.agent_default_max_wall_secs, 28800, 'Wall-clock cap for a new autonomous run (pause time counts).')}
             ${budgetField('set-run-rounds', 'Default max re-prompts', s.agent_default_max_rounds, 50, 'Bounded supervisor `continue` re-prompts when the planner idles with open goals. 0/unlimited = keep re-prompting while budgets allow.')}
-            ${budgetField('set-run-agents', 'Default max agents', s.agent_default_max_agents, 64, 'Total agents incl. goals + planner (at least workers + 2).')}
             <div class="field span-all"><label class="field-label" for="set-clean-room">Automatic clean-room retests</label><select class="select" id="set-clean-room">${CLEAN_ROOM_MODES.map((m) => `<option value="${esc(m.value)}"${String(s.clean_room_retest || 'off') === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select><p class="hint">When a finding becomes confirmed, the workbench can spawn the restricted clean-room retester automatically: high/critical only, all confirmed findings, or off (default). This is separate from the manual Clean-room / Fix retest buttons on a finding; the retester only sees the redacted retest context.</p></div>
           </div>
         </section>
@@ -9248,12 +11053,9 @@ async function pageSettings(view, token) {
           agent_reverse_token_budget: budgetVal('#set-agent-reverse', 'Reverse worker tokens', 10000000),
           agent_retester_token_budget: budgetVal('#set-agent-retester', 'Retester agent tokens', 10000000),
           clean_room_retest: q('#set-clean-room')?.value || 'off',
-          agent_planner_max_children: budgetVal('#set-agent-children', 'Planner max children', 64),
           agent_default_token_budget: budgetVal('#set-run-tokens', 'Default run tokens', 20000000),
-          agent_default_max_tool_calls: budgetVal('#set-run-calls', 'Default max tool calls', 1000),
           agent_default_max_wall_secs: budgetVal('#set-run-wall', 'Default max wall seconds', 28800),
           agent_default_max_rounds: budgetVal('#set-run-rounds', 'Default max re-prompts', 50),
-          agent_default_max_agents: budgetVal('#set-run-agents', 'Default max agents', 64),
         };
       } catch (err) {
         toast({ type: 'error', title: 'Check the highlighted values', message: err.message });

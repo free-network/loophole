@@ -324,12 +324,16 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
 
     let autonomy = req.autonomy.unwrap_or(settings.autonomy);
     let max_steps = req.max_steps.unwrap_or(settings.default_max_steps).min(1000);
-    // Worker agents: 0 = unlimited for autonomous runs (bounded by the cluster's
-    // planner max_children and the run's max_agents); vector runs need 1..=16.
-    let worker_count = match (autonomous, req.worker_count) {
-        (true, Some(0)) => 0,
-        (_, Some(n)) => n.clamp(1, 16),
-        (_, None) => settings.default_workers.clamp(1, 16),
+    // Autonomous runs have no subagent-spawn limit: worker_count is stored as 0
+    // (unlimited) and the cluster's planner max_children is unlimited; a request
+    // worker_count is ignored for autonomous runs. Vector runs still use 1..=16
+    // parallel attack workers.
+    let worker_count = if autonomous {
+        0
+    } else {
+        req.worker_count
+            .unwrap_or(settings.default_workers)
+            .clamp(1, 16)
     };
     // Run token budget: for autonomous runs 0 = unlimited; the default comes from
     // the persisted agent_default_token_budget setting (unlimited when unset/"unlimited").
@@ -376,11 +380,8 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
     }
     // Run budgets: for autonomous runs 0 = unlimited (supervisor skips the cap);
     // defaults come from the persisted Settings and can be overridden per run.
-    let max_tool_calls = match req.max_tool_calls {
-        Some(0) => 0,
-        Some(n) => n.clamp(1, 1000),
-        None => settings.agent_default_max_tool_calls.unwrap_or(0).min(1000),
-    };
+    // Tool calls and subagent spawns are deliberately NOT capped: legacy
+    // `max_tool_calls`/`max_agents` request fields are ignored and stored as 0.
     let max_wall_secs = match req.max_wall_secs {
         Some(0) => 0,
         Some(n) => n.clamp(30, 28_800),
@@ -390,20 +391,6 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         Some(0) => 0,
         Some(n) => n.clamp(1, 50),
         None => settings.agent_default_max_rounds.unwrap_or(0).min(50),
-    };
-    let planner_children = settings.agent_planner_max_children.map(|c| c as u64).unwrap_or(0);
-    let structural_floor = if worker_count == 0 {
-        if planner_children == 0 { 0 } else { planner_children + 2 }
-    } else {
-        (worker_count as u64).max(planner_children.min(u64::from(u32::MAX))) + 2
-    };
-    let max_agents = match req.max_agents {
-        Some(0) => 0,
-        Some(n) => n.clamp(1, 64),
-        None => match settings.agent_default_max_agents {
-            None => 0,
-            Some(n) => (n as u64).max(structural_floor).min(64) as u32,
-        },
     };
     let run_id = new_id("run");
 
@@ -445,10 +432,10 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         } else {
             None
         },
-        max_tool_calls: if autonomous { max_tool_calls } else { 0 },
+        max_tool_calls: 0,
         max_wall_secs: if autonomous { max_wall_secs } else { 0 },
         max_rounds: if autonomous { max_rounds } else { 0 },
-        max_agents: if autonomous { max_agents } else { 0 },
+        max_agents: 0,
         asset_ids,
         ..Default::default()
     };
@@ -1457,6 +1444,7 @@ mod tests {
             goal_mode: Some("decompose".into()),
             allow_nix: Some(true),
             network_default: Some("lab+web".into()),
+            // Legacy limit fields are accepted but ignored for autonomous runs.
             worker_count: Some(2),
             max_tool_calls: Some(42),
             max_wall_secs: Some(600),
@@ -1484,11 +1472,11 @@ mod tests {
         assert_eq!(run.goal_mode.as_deref(), Some("decompose"));
         assert!(run.allow_nix);
         assert_eq!(run.network_default.as_deref(), Some("lab+web"));
-        assert_eq!(run.max_tool_calls, 42);
+        assert_eq!(run.max_tool_calls, 0, "no tool-call limit for autonomous runs");
         assert_eq!(run.max_wall_secs, 600);
         assert_eq!(run.max_rounds, 4);
-        assert_eq!(run.max_agents, 5);
-        assert_eq!(run.worker_count, 2);
+        assert_eq!(run.max_agents, 0, "no subagent-spawn limit for autonomous runs");
+        assert_eq!(run.worker_count, 0, "no worker concurrency cap for autonomous runs");
         assert_eq!(run.target_testnet_id.as_deref(), Some("tn_a"));
         assert_eq!(run.status, RunStatus::Queued);
         // Legacy pipeline planner agent is not spawned for autonomous runs.
@@ -1537,28 +1525,28 @@ mod tests {
             ..Default::default()
         };
 
-        // Defaults from Settings (agent_default_*).
+        // Defaults from Settings (agent_default_*); spawns and tool calls are unlimited.
         let run = create_run(&state, base.clone()).unwrap();
         assert_eq!(run.token_budget, crate::state::AGENT_RUN_TOKENS_DEFAULT as u32);
-        assert_eq!(run.max_tool_calls, crate::state::AGENT_RUN_TOOL_CALLS_DEFAULT);
         assert_eq!(run.max_wall_secs, crate::state::AGENT_RUN_WALL_SECS_DEFAULT);
         assert_eq!(run.max_rounds, crate::state::AGENT_RUN_ROUNDS_DEFAULT);
-        assert!(run.max_agents >= crate::state::AGENT_RUN_MAX_AGENTS_DEFAULT);
+        assert_eq!(run.max_tool_calls, 0);
+        assert_eq!(run.max_agents, 0);
+        assert_eq!(run.worker_count, 0);
 
-        // Finite custom settings.
+        // Finite custom settings for the remaining budgets.
         state.db.set_setting("agent_default_token_budget", "500000").unwrap();
-        state.db.set_setting("agent_default_max_tool_calls", "33").unwrap();
         state.db.set_setting("agent_default_max_wall_secs", "123").unwrap();
         state.db.set_setting("agent_default_max_rounds", "4").unwrap();
-        state.db.set_setting("agent_default_max_agents", "7").unwrap();
         let run = create_run(&state, base.clone()).unwrap();
         assert_eq!(run.token_budget, 500_000);
-        assert_eq!(run.max_tool_calls, 33);
         assert_eq!(run.max_wall_secs, 123);
         assert_eq!(run.max_rounds, 4);
-        assert_eq!(run.max_agents, 7);
+        assert_eq!(run.max_tool_calls, 0);
+        assert_eq!(run.max_agents, 0);
+        assert_eq!(run.worker_count, 0);
 
-        // Per-run overrides win, and 0 = unlimited for every budget.
+        // Per-run overrides win for token/wall/re-prompts; spawn/tool-call limits stay removed.
         let mut req = base.clone();
         req.token_budget = Some(0);
         req.max_tool_calls = Some(0);
@@ -1572,27 +1560,32 @@ mod tests {
         assert_eq!(run.max_wall_secs, 0);
         assert_eq!(run.max_rounds, 0);
         assert_eq!(run.max_agents, 0);
-        assert_eq!(run.worker_count, 0, "0 worker_count = unlimited for autonomous runs");
+        assert_eq!(run.worker_count, 0);
+        // Even an explicit worker/max limits request is ignored for autonomous runs.
+        let mut req = base.clone();
+        req.worker_count = Some(7);
+        req.max_tool_calls = Some(11);
+        req.max_agents = Some(9);
+        let run = create_run(&state, req).unwrap();
+        assert_eq!(run.worker_count, 0);
+        assert_eq!(run.max_tool_calls, 0);
+        assert_eq!(run.max_agents, 0);
 
-        // Settings "unlimited" makes omitted per-run budgets unlimited too.
+        // Settings "unlimited" makes omitted per-run token/wall/re-prompt budgets unlimited too.
         for k in [
             "agent_default_token_budget",
-            "agent_default_max_tool_calls",
             "agent_default_max_wall_secs",
             "agent_default_max_rounds",
-            "agent_default_max_agents",
-            "agent_planner_max_children",
         ] {
             state.db.set_setting(k, "unlimited").unwrap();
         }
         let run = create_run(&state, base.clone()).unwrap();
         assert_eq!(run.token_budget, 0);
-        assert_eq!(run.max_tool_calls, 0);
         assert_eq!(run.max_wall_secs, 0);
         assert_eq!(run.max_rounds, 0);
+        assert_eq!(run.max_tool_calls, 0);
         assert_eq!(run.max_agents, 0);
-        // Request defaults: worker_count still defaults to settings.default_workers (finite).
-        assert_eq!(run.worker_count, state.config.default_workers.clamp(1, 16));
+        assert_eq!(run.worker_count, 0);
 
         // Non-autonomous runs are unaffected: token budget keeps the legacy default.
         let vec_req = CreateRunRequest {

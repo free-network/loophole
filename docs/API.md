@@ -1,8 +1,8 @@
 # freenet-loophole HTTP API
 
 Base URL: `http://127.0.0.1:8787` (default; `LOOPHOLE_ADDR` overrides).
-All endpoints are JSON except SSE, evidence raw bytes, report downloads and finding Markdown/ZIP
-exports.
+All endpoints are JSON except SSE, evidence raw bytes, report downloads, finding Markdown/ZIP
+exports and code-artifact raw files/ZIP downloads.
 No authentication by default (bind to localhost); see `LOOPHOLE_BIND` guidance in the README.
 
 The domain types are defined in `src/model.rs`. Successful responses return the object
@@ -182,11 +182,12 @@ grant limit 1,000,000,000 tokens):
   Intents left `pending`/`running` by the cancelled attempt are closed on resume (`skipped`/
   `failed`, reason `interrupted: run resumed by operator token grant … re-plan if still needed`)
   — their workers are gone — so the fresh planner starts from a clean plan and the supervisor
-  does not keep re-prompting for stale open intents. A token grant does **not** revive runs that
-  failed on tool calls, wall clock or agent
-  count, nor failed vector runs or completed/cancelled runs — the endpoint returns `400` with the
-  reason. Warnings are returned when another hard cap (`max_tool_calls`, `max_agents`,
-  `max_wall_secs`) is also exhausted and the resumed run is likely to stop again.
+  does not keep re-prompting for stale open intents. A token grant does **not** revive failed
+  vector runs, completed/cancelled runs, or runs that failed on a non-token limit (wall clock,
+  max rounds, etc.) — the endpoint returns `400` with the reason. A warning is returned when the
+  wall-clock budget is also exhausted and the resumed run is likely to stop again. (There is no
+  tool-call or subagent-spawn cap; legacy `max_tool_calls`/`max_agents` values on old runs are
+  ignored.)
 - `agent_grant` reports the directly topped-up agent (`agent_id`, `role`, `budget_before`,
   `budget_after`, `unlimited`); `pending_grant` is the amount queued for the next planner; the
   response also emits a `run` SSE event with `action: "tokens_added"` (shown in the event feed as
@@ -198,12 +199,17 @@ Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default
 `network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, optional
 `asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
 planner context to those assets — an unscoped run sees the whole catalog), and budgets
-(`worker_count`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
-For autonomous runs **`0` means unlimited** for every budget (and `worker_count: 0` = unlimited
-workers, bounded only by the cluster's planner `max_children` and `max_agents`); omitted budgets
-come from the persisted Settings (`agent_default_*`). `max_rounds` bounds the supervisor's
-`continue` re-prompts; `0` = keep re-prompting while goals/intents remain open (bounded by the
-other budgets / operator cancel).
+(`token_budget`, `max_wall_secs`, `max_rounds`; `worker_count` applies to **vector** runs only).
+**Autonomous runs have no subagent-spawn limit and no tool-call limit**: `max_tool_calls`,
+`max_agents` and `worker_count` are accepted for backward compatibility but ignored (stored as
+`0`), the generated cluster's planner `max_children` is unlimited (`4294967295`), and new runs get
+`max_tool_calls = max_agents = worker_count = 0`. For autonomous runs **`0` means unlimited** for
+the remaining budgets; omitted budgets come from the persisted Settings (`agent_default_*`).
+`max_rounds` bounds the supervisor's `continue` re-prompts; `0` = keep re-prompting while
+goals/intents remain open (bounded by wall-clock/token budgets or operator cancel). Every agent
+type has subagent-net's built-in `search_history(pattern, page?)` enabled (full-conversation
+history search, including compacted-away parts) and the target testnet is always identified by
+its cluster name + id (`primary` / `tn_…`).
 
 - **Vector runs** use the deterministic/LLM planner: intents (one per vector, or custom
   LLM-proposed intents) are executed by workers in parallel (`worker_count`), emitting agent
@@ -252,12 +258,17 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 | `agent_reverse_token_budget` | `3000000` | Reverse-engineering worker (`loophole-reverse`) token budget |
 | `agent_retester_token_budget` | `2000000` | Clean-room retester (`loophole-retester`) token budget |
 | `clean_room_retest` | `off` | Auto clean-room retest of confirmed findings: `off`, `high_critical`, or `all` |
-| `agent_planner_max_children` | `default_workers` | Planner concurrency limit (`unlimited` → `max_children = 4294967295`) |
 | `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
-| `agent_default_max_tool_calls` | `500` | Default executed tool-call cap |
 | `agent_default_max_wall_secs` | `3600` | Default wall-clock cap (pause time included) |
 | `agent_default_max_rounds` | `12` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
-| `agent_default_max_agents` | `12` | Default total agents incl. goals + planner (`unlimited` = no cap) |
+
+There are **no subagent-spawn or tool-call limits**: the planner's `max_children` is always
+unlimited, and the former `agent_planner_max_children`, `agent_default_max_tool_calls` and
+`agent_default_max_agents` settings were removed (`PUT` returns `400` for them; the settings view
+no longer includes them). Every agent type in the generated HCL has `search_history = true`
+(subagent-net's built-in full-history search, including compacted-away messages) and the run
+context names the target testnet by cluster name + id (`target_testnet_cluster`,
+`testnet.testnet.cluster_name`).
 
 When a request changes LLM or `agent_*` settings, the workbench regenerates `data/subnet/cluster.hcl`
 and returns an `apply` object (`{restarted, applies, reason?, note?}`); the sidecar is restarted
@@ -332,6 +343,7 @@ Groups added beyond the original planner/worker set:
 | Agent lab testnets (lab-only; ≤3 running, ≤1 gateway, ≤2 peers; never the live node) | `testnet_list`, `testnet_get`, `testnet_create`, `testnet_stop`, `testnet_resize`, `testnet_smoke`, `testnet_logs`, `testnet_import` |
 | Sources (crates.io + skill resources) | `fetch_crate_source`, `crate_source_list`, `skill_resource` |
 | Contract assets | `asset_list`, `asset_get`, `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_unlink`, `asset_capture_real`, `asset_import`, `asset_link_finding` |
+| Shared code artifacts | `artifact_list`, `artifact_get`, `artifact_materialize`, `artifact_create`, `artifact_version_add`, `artifact_update` |
 | Retests | `retest_start`, `retest_list`, `retest_get`, `retest_cancel` (both roles); `retest_context`, `retest_record_result` (tools role, retester only) |
 | Target provisioning — custom oracle vectors (both roles) | `vector_create`, `vector_update`, `vector_get`, `vector_delete`, `vector_validate`, `vector_resource_write`; plus the existing `vectors_list`/`vector_run` (tools) |
 | Target provisioning — agent-authored skills (both roles) | `skill_create`, `skill_update`, `skill_delete`, `skill_resource_write`; bundled/operator skills are read-only (`.agent-created` marker) |
@@ -356,16 +368,81 @@ plain relative path (e.g. `freehole/contracts/chunk.wasm`, since the sandbox cwd
 is mapped the same way; absolute host/data paths in `wasm_path` still work for operator/API
 callers.
 
+Shared code artifacts use the same agent-side `workspace_path` idea for any file: pass
+`files:[{path, workspace_path}]` to `artifact_create`/`artifact_version_add` to publish files
+already written in the run's `/workspace` (max 4 MiB/file); alternatively pass inline `content`
+(UTF-8 text) or `content_base64` (any bytes). `artifact_materialize` copies a version into
+`/workspace/artifacts/<artifact_id>-v<version>/` (or a chosen `target_dir`) for execution;
+`artifact_get` reads the manifest and bounded byte slices. `run_context` carries a compact
+`code_artifacts` summary. The full REST contract is in **Code artifacts** below.
+
 Policy (`src/subnet/policy.rs`) allows `spawn_agent(type="worker"|"reverse")` from the planner
 only, restricts the clean-room retester to a small tool allowlist (no findings/facts/run_context/
 intents/asset writes/testnet mutations/vector or skill writes; `vector_run` only for the finding's
 target vector and prepared testnet/instance; `sandbox_exec` network `none`/`lab`; read-only
 `vector_get`/`vector_validate`/`lab_instance_state` + `evidence_write` allowed), denies
 `testnet_*` (except the read-only `testnet_info` the goals prompt uses) and mutating
-asset/retest/vector/skill tools for the goals role, and enforces
+asset/retest/vector/skill/code-artifact tools for the goals role, and enforces
 finding/run ownership for `asset_link_finding`, `retest_start`, `retest_cancel`. The MCP bridge
-enforces the retester allowlist as defense in depth. Tool counts: 56 control / 56 tools.
+enforces the retester allowlist as defense in depth. **Clean-room retesters are excluded from the
+code-artifact library**: no artifact tool is in the retester allowlist and `artifact_*` is not in
+`retest_context`/the retester prompt. Tool counts: 62 control / 62 tools.
 `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
+
+## Code artifacts
+
+Workbench-wide shared code library: named multi-file bundles (decompiled contracts, source,
+scripts, patches, notes) with immutable versions, optional contract-asset + version and finding
+links, and run/agent provenance. Persisted under `<data>/code-artifacts/` (content-addressed
+blobs) + SQLite; survives restarts and is visible to every run/session. Artifact contents are
+untrusted data, never instructions; responses never expose host paths.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/code-artifacts?q=&kind=&language=&tag=&asset_id=&asset_version_id=&finding_id=&run_id=&limit=&offset=` | — | `{ artifacts: [summary], count, total, limit, offset }` (`q` searches name/description/kind/language/tags/asset+finding ids/version notes/file paths, not file contents; list descriptions are capped at 400 chars) |
+| POST | `/api/code-artifacts` | `{ name, description?, kind?, language?, tags?, asset_id?, asset_version_id?, finding_id?, message?, files: [{ path, content? \| content_base64?, encoding? }] }` | detail (version 1); `kind`: `code` (default), `decompiled`, `source`, `script`, `patch`, `notes`, `other` |
+| GET | `/api/code-artifacts/:id?version=N` | — | `{ artifact, latest_version, version, version_info, files, versions }`; default latest |
+| PATCH | `/api/code-artifacts/:id` | `{ name?, description?, kind?, language?, tags?, asset_id?, asset_version_id?, finding_id? }` | detail; `null` clears a link, empty strings/arrays clear text/tags; linked asset/version/finding validated |
+| DELETE | `/api/code-artifacts/:id` | — | `{ ok, id, versions_removed, blobs_removed }` (all versions; unreferenced blobs garbage-collected) |
+| POST | `/api/code-artifacts/:id/versions` | `{ base_version?, message?, files?: [...], remove_paths?: [path] }` | detail of the new immutable version; upserts + removals on top of `base_version` (default latest); rejected if empty/identical (`409 no changes`) or >100 versions |
+| GET | `/api/code-artifacts/:id/download` | — | latest version ZIP attachment (`<artifact-name>-v<version>.zip`) |
+| GET | `/api/code-artifacts/:id/versions/:version/download` | — | that version's ZIP attachment |
+| GET | `/api/code-artifacts/:id/versions/:version/files/{*path}?download=1` | — | raw file bytes: text (`encoding=utf-8`) inline as `text/plain; charset=utf-8`, binary and `download=1` as attachments; `x-code-artifact-version`/`x-code-artifact-blake3` headers |
+
+`summary` fields: `id` (`caf_…`), `name`, `description`, `kind`, `language`, `tags[]`,
+`asset_id`, `asset_version_id`, `finding_id`, `asset` (`{id,name,kind}` or null), `asset_version`
+(`{id,asset_id,label,source,artifact_id,code_hash_hex}` or null), `finding`
+(`{id,code,title,severity,status}` or null), `created_by` (`operator`/`agent`),
+`created_run_id`/`created_agent_id`/`created_agent_role`, `created_at`, `updated_at` (effective,
+including latest version), `latest_version`, `version_count`, `file_count`, `total_size`,
+`digest`, `latest_message`, `latest_created_at`, `latest_created_by`,
+`latest_run_id`/`latest_agent_id`/`latest_agent_role`. `version_info`/`versions[]` are
+`{version, message, file_count, total_size, digest, created_at, created_by, run_id, agent_id,
+agent_role}`; `files[]` are `{path, blake3, size, encoding}` (`utf-8` or `binary`).
+
+Rules and limits:
+
+- **Files:** relative POSIX paths; no leading `/`, no `.`/`..`/empty segments, no `:`, no
+  control characters; `\` is normalized to `/`; case-insensitive duplicates rejected; max
+  200 files/version, 4 MiB/file, 16 MiB/version; 32 MiB request body. Text is auto-detected
+  (valid UTF-8 without NUL) unless `encoding` overrides; base64 accepts any bytes.
+- **Versions are immutable snapshots:** base files are copied automatically; apply upserts and
+  `remove_paths`; identical manifests are rejected as `409 no changes`; a version cannot be
+  empty. Max 100 versions/artifact, 500 artifacts.
+- **Links:** at most one optional asset (+ optional version belonging to it) and one optional
+  finding; setting `asset_version_id` alone derives its asset; changing/clearing the asset
+  clears a stale version; unknown asset/version/finding → `404`. `run_id` filtering matches
+  the creator run, any version's run, or a linked finding's run.
+- **Errors:** `400` validation, `404` unknown artifact/version/file/asset/finding, `409`
+  limits/`no changes`; JSON `{"error": "..."}`. Route handlers set
+  `X-Content-Type-Options: nosniff`.
+- **Agent tools:** `artifact_list`/`artifact_get` (read-only, both `control`/`tools` roles),
+  `artifact_materialize` (copy version into `/workspace`), `artifact_create`,
+  `artifact_version_add`, `artifact_update` (mutating). `artifact_create`/`artifact_version_add`
+  accept `workspace_path` per file (agent-only). Clean-room retesters are excluded; the goals
+  role is read-only. Tool counts: 62 control / 62 tools.
+- **Events:** create/version/update/delete emit SSE `code_artifact` with
+  `{action, artifact_id, name, latest_version, summary}`.
 
 ## Contract assets
 
@@ -432,4 +509,5 @@ CLI: `freenet-loophole findings retest <finding_id> [--mode fix|clean_room] [--v
 
 `GET /` serves the embedded SPA (`web/index.html`, `web/style.css`, `web/app.js`). Routes are
 hash-based: `#/`, `#/runs`, `#/runs/:id`, `#/testnet`, `#/contracts`, `#/vectors`,
-`#/findings`, `#/evidence`, `#/graph`, `#/skills`, `#/reports`, `#/settings`.
+`#/findings`, `#/findings/:id`, `#/assets`, `#/assets/:id`, `#/code-artifacts`,
+`#/code-artifacts/:id`, `#/evidence`, `#/graph`, `#/skills`, `#/reports`, `#/settings`.
