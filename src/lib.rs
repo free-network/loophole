@@ -6,6 +6,7 @@
 //! * agent pipeline: `agents`, `pipeline`, `llm`, `skills`, `report`, `demo`
 //! * product surface: `server` (REST/SSE/MCP), `ui` (embedded SPA)
 
+pub mod agent_mcp;
 pub mod agents;
 pub mod attacks;
 pub mod config;
@@ -22,5 +23,6 @@ pub mod sandbox;
 pub mod server;
 pub mod skills;
 pub mod state;
+pub mod subnet;
 pub mod ui;
 pub mod vectors;

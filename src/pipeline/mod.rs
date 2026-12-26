@@ -303,6 +303,7 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         summary: None,
         parent_run_id: None,
         model,
+        ..Default::default()
     };
     state.db.save_run(&run)?;
     init_run_records(state, &run, None)?;
@@ -585,6 +586,7 @@ pub fn run_detail(state: &AppState, run_id: &str) -> Result<Option<RunDetail>> {
         facts: state.db.list_facts(run_id)?,
         findings: state.db.list_findings_for_run(run_id)?,
         events: state.db.list_events(run_id, 0, 2000)?,
+        ..Default::default()
     }))
 }
 
@@ -664,6 +666,7 @@ pub async fn run_single_vector(
         worker_count: Some(1),
         token_budget: Some(0),
         model: None,
+        ..Default::default()
     };
     let run = create_run(state, run_req)?;
     let params = if req.params.is_null() { json!({}) } else { req.params.clone() };
@@ -829,6 +832,7 @@ pub fn build_fork_run(
         summary: None,
         parent_run_id: Some(source.id.clone()),
         model,
+        ..Default::default()
     })
 }
 
@@ -982,6 +986,7 @@ mod tests {
             summary: Some("old summary".into()),
             parent_run_id: None,
             model: None,
+            ..Default::default()
         }
     }
 

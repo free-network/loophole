@@ -63,6 +63,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Guards one-time bootstrap (preset artifacts + demo findings).
     pub bootstrap_lock: TokioMutex<()>,
+    /// Managed subagent-net `subnet dev` sidecar (hub + node + SQLite hub.db).
+    pub subnet: TokioMutex<Option<crate::subnet::Sidecar>>,
+    /// Active sandbox tool calls: key -> host PID, so run cancel can kill them.
+    pub active_sandboxes: Mutex<HashMap<String, u32>>,
 }
 
 impl AppState {
@@ -85,6 +89,8 @@ impl AppState {
             controls: Mutex::new(HashMap::new()),
             http,
             bootstrap_lock: TokioMutex::new(()),
+            subnet: TokioMutex::new(None),
+            active_sandboxes: Mutex::new(HashMap::new()),
         });
         Ok(state)
     }

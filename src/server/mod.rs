@@ -122,6 +122,9 @@ pub fn router(state: App) -> Router {
         .route("/api/reports", get(list_reports).post(generate_report))
         .route("/api/reports/{id}", get(get_report))
         .route("/api/reports/{id}/download", get(download_report))
+        // --- agent tools API (workbench-side MCP tools, bearer token) and local hooks/sidecar
+        .merge(crate::agent_mcp::http::router())
+        .merge(crate::subnet::http::router())
         // --- MCP
         .route("/mcp", get(mcp_info).post(mcp_rpc))
         .fallback(fallback)
@@ -668,6 +671,7 @@ async fn get_run(State(state): State<App>, Path(id): Path<String>) -> Result<Jso
         findings: state.db.list_findings_for_run(&id)?,
         events: state.db.list_events(&id, 0, 2000)?,
         run,
+        ..Default::default()
     };
     Ok(Json(detail))
 }
@@ -1150,6 +1154,9 @@ async fn mcp_call(state: &App, name: &str, args: Value) -> Result<Value, String>
 // ---------------------------------------------------------------------------
 
 pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
+    // Start the managed subagent-net sidecar (hub+node) if the binary is present.
+    // Autonomous runs fail closed if it is unavailable; vector runs are unaffected.
+    crate::subnet::ensure_started(&state).await;
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

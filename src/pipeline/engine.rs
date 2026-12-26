@@ -706,6 +706,7 @@ async fn run_intent_inner(
                     text,
                     source: Some(format!("vector:{vector_id}")),
                     created_at: now_iso(),
+        ..Default::default()
                 };
                 state.db.save_fact(&fact)?;
                 facts.push(fact);
@@ -807,6 +808,7 @@ async fn run_intent_inner(
                 ),
                 source: Some(format!("vector:{vector_id}:error")),
                 created_at: now_iso(),
+        ..Default::default()
             };
             let _ = state.db.save_fact(&fact);
             let _ = link_fact_graph(state, run_id, &it.id, &fact);
@@ -1079,6 +1081,7 @@ pub(super) async fn execute_run_inner(state: &Arc<AppState>, run_id: &str) -> Re
                 created_at: now_iso(),
                 started_at: None,
                 finished_at: None,
+        ..Default::default()
             };
             state.db.save_intent(&intent)?;
             emit_intent_created(state, run_id, &intent, &planned.skill_ids)?;

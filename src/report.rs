@@ -1106,6 +1106,7 @@ mod tests {
             summary: Some("1 intents, 1 proven findings".into()),
             parent_run_id: None,
             model: None,
+            ..Default::default()
         };
         let testnet = Testnet {
             id: "tn_1".into(),
@@ -1156,6 +1157,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             started_at: Some("2026-01-01T00:00:00Z".into()),
             finished_at: Some("2026-01-01T00:00:04Z".into()),
+            ..Default::default()
         };
         let agent = Agent {
             id: "agent_1".into(),
@@ -1179,6 +1181,7 @@ mod tests {
             text: "node 0 accepted the replacement state".into(),
             source: Some("vector:calliope.board-equal-bump-order".into()),
             created_at: "2026-01-01T00:00:02Z".into(),
+            ..Default::default()
         };
         let vector = crate::vectors::find("calliope.board-equal-bump-order");
         let finding = f.clone();

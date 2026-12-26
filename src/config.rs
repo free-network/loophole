@@ -4,6 +4,7 @@
 
 use crate::model::Autonomy;
 use anyhow::{anyhow, Context, Result};
+use rand::RngCore;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -30,6 +31,39 @@ pub struct Config {
     pub subnet_bin: String,
     /// Latest Freenet source reference checkout (scripts/fetch-freenet-source.sh; default data/freenet-source).
     pub freenet_src_dir: PathBuf,
+    /// Sidecar state dir: hub.db, generated cluster HCL, tokens, log (default data/subnet).
+    pub subnet_dir: PathBuf,
+    /// Bearer token for the internal agent tools API + stdio MCP bridge.
+    pub agent_mcp_token: String,
+    /// Bearer token for the subagent-net policy hook endpoint.
+    pub agent_hook_token: String,
+    /// Agent prompt directory (default prompts/agent).
+    pub prompts_dir: PathBuf,
+}
+
+/// Generate or load a random bearer token persisted with 0600 permissions.
+fn load_or_create_token(path: &Path) -> String {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let t = s.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    let token = hex::encode(buf);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(path, format!("{token}\n")) {
+        eprintln!("warning: could not write token file {}: {e}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    token
 }
 
 fn env_or(name: &str, default: impl Into<String>) -> String {
@@ -70,6 +104,22 @@ impl Config {
         let gateway_default = "stdio".to_string();
         let freenet_binary = env_or("FREENET_BIN", gateway_default.clone());
         let bind = env_or("LOOPHOLE_ADDR", "127.0.0.1:8787");
+        let subnet_dir = PathBuf::from(env_or(
+            "LOOPHOLE_SUBNET_DIR",
+            data_dir.join("subnet").to_string_lossy().to_string(),
+        ));
+        let agent_mcp_token = match std::env::var("LOOPHOLE_AGENT_MCP_TOKEN") {
+            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => load_or_create_token(&subnet_dir.join("agent-mcp.token")),
+        };
+        let agent_hook_token = match std::env::var("LOOPHOLE_AGENT_HOOK_TOKEN") {
+            Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => load_or_create_token(&subnet_dir.join("hook.token")),
+        };
+        let prompts_dir = PathBuf::from(env_or(
+            "LOOPHOLE_PROMPTS_DIR",
+            manifest_dir().join("prompts/agent").to_string_lossy().to_string(),
+        ));
         Self {
             data_dir,
             bind,
@@ -111,7 +161,31 @@ impl Config {
                     .to_string_lossy()
                     .to_string(),
             )),
+            subnet_dir,
+            agent_mcp_token,
+            agent_hook_token,
+            prompts_dir,
         }
+    }
+
+    /// Loopback URL of this workbench, derived from `bind` (for HCL / hooks).
+    pub fn workbench_url(&self) -> String {
+        let host = self
+            .bind
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or("127.0.0.1");
+        let host = if host.is_empty() || host == "0.0.0.0" || host == "[::]" || host == "::" {
+            "127.0.0.1"
+        } else {
+            host
+        };
+        let port = self
+            .bind
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .unwrap_or("8787");
+        format!("http://{host}:{port}")
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {

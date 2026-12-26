@@ -439,6 +439,7 @@ fn add_welcome_fact(state: &AppState, root: &Value, fallback_run_id: Option<&str
         text,
         source: Some("audit-archive".into()),
         created_at: now_iso(),
+        ..Default::default()
     };
     state.db.save_fact(&fact)?;
     let node_id = format!("fact:{}", fact.id);

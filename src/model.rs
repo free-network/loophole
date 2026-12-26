@@ -185,6 +185,44 @@ string_enum!(Autonomy {
     Ask => "ask",
 });
 
+string_enum!(RunKind {
+    Vector => "vector",
+    Autonomous => "autonomous",
+});
+
+string_enum!(GoalStatus {
+    Open => "open",
+    InProgress => "in_progress",
+    Proven => "proven",
+    Exhausted => "exhausted",
+    Abandoned => "abandoned",
+});
+
+impl GoalStatus {
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self,
+            GoalStatus::Proven | GoalStatus::Exhausted | GoalStatus::Abandoned
+        )
+    }
+}
+
+string_enum!(ToolCallStatus {
+    Running => "running",
+    Ok => "ok",
+    Error => "error",
+    Timeout => "timeout",
+    Cancelled => "cancelled",
+    Denied => "denied",
+});
+
+string_enum!(ApprovalStatus {
+    Pending => "pending",
+    Approved => "approved",
+    Denied => "denied",
+    Expired => "expired",
+});
+
 // ---------------------------------------------------------------------------
 // Test network / contracts
 // ---------------------------------------------------------------------------
@@ -353,6 +391,209 @@ pub struct Run {
     pub parent_run_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// `vector` (deterministic/vector pipeline) or `autonomous` (subagent-net agents).
+    #[serde(default)]
+    pub kind: RunKind,
+    /// Top-level subnet-net agent id (autonomous runs).
+    #[serde(default)]
+    pub subnet_planner_id: Option<String>,
+    /// Tenant used for the run's subnet agents (the run id).
+    #[serde(default)]
+    pub subnet_tenant: Option<String>,
+    /// Hub SQLite path used by the sidecar (diagnostics).
+    #[serde(default)]
+    pub subnet_db: Option<String>,
+    /// decompose | operator | autonomous
+    #[serde(default)]
+    pub goal_mode: Option<String>,
+    #[serde(default)]
+    pub allow_nix: bool,
+    #[serde(default)]
+    pub network_default: Option<String>,
+    #[serde(default)]
+    pub tool_profile: Option<String>,
+    /// Run budgets enforced by the supervisor (autonomous runs).
+    #[serde(default)]
+    pub max_tool_calls: u32,
+    #[serde(default)]
+    pub max_wall_secs: u64,
+    #[serde(default)]
+    pub max_rounds: u32,
+    #[serde(default)]
+    pub max_agents: u32,
+}
+
+/// A goal/subgoal of an autonomous run (ArTeX-style goals → intents → facts/findings).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Goal {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub acceptance: String,
+    pub status: GoalStatus,
+    #[serde(default)]
+    pub priority: i32,
+    /// operator | agent | planner
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
+    pub closing_intent_id: Option<String>,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
+/// An explicit allow/deny constraint on an autonomous run (injected into prompts + enforced).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Constraint {
+    pub id: String,
+    pub run_id: String,
+    /// allow | deny
+    pub kind: String,
+    pub text: String,
+    pub source: String,
+    pub created_at: String,
+}
+
+/// One agent tool invocation executed by the workbench (sandbox or domain/oracle).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ToolCall {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    #[serde(default)]
+    pub subnet_agent_id: String,
+    /// Tool call id from the MCP request / subagent-net.
+    #[serde(default)]
+    pub call_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub args_digest: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub status: ToolCallStatus,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub stdout_evidence_id: Option<String>,
+    #[serde(default)]
+    pub stderr_evidence_id: Option<String>,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Sandbox metadata: toolbox hash, mounts, relay targets, nix paths, egress events.
+    #[serde(default)]
+    pub sandbox: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+/// An approval request (operator decision on a sensitive agent action).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Approval {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub subnet_agent_id: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub args_digest: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub status: ApprovalStatus,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub decision_note: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+}
+
+/// Mirror of a subagent-net agent belonging to a run (planner, worker, goals).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SubnetAgent {
+    /// Subnet agent id (authoritative caller identity in `_meta`).
+    #[serde(rename = "agent_id")]
+    pub agent_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub parent_agent_id: Option<String>,
+    #[serde(rename = "type", default)]
+    pub type_name: String,
+    /// goals | planner | worker
+    pub role: String,
+    #[serde(default)]
+    pub mixture: Option<String>,
+    /// idle | thinking | tools | failed | cancelled | …
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub pause: Option<String>,
+    #[serde(default)]
+    pub budget_json: Value,
+    #[serde(default)]
+    pub usage_json: Value,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub transcript_cursor: i64,
+    #[serde(default)]
+    pub report: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Mirrored hub notice/event for replay/reporting.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SubnetEvent {
+    pub run_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub seq: i64,
+    pub event_json: Value,
+    pub at: String,
+}
+
+/// Record of the applied subnet cluster HCL (version, hash, model, prompts).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SubnetCluster {
+    #[serde(default)]
+    pub version: Option<i64>,
+    pub hash: String,
+    pub hcl_path: String,
+    pub applied_at: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompts_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -379,6 +620,25 @@ pub struct Intent {
     pub started_at: Option<String>,
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// Goal this intent serves (autonomous runs).
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// tool (autonomous) | vector
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub details: Option<Value>,
+    #[serde(default)]
+    pub success_criteria: Option<String>,
+    /// Subnet agent bound to this intent (`intent_assign`).
+    #[serde(default)]
+    pub assigned_agent_id: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -430,6 +690,12 @@ pub struct Fact {
     #[serde(default)]
     pub source: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -701,6 +967,18 @@ pub struct RunDetail {
     pub findings: Vec<Finding>,
     #[serde(default)]
     pub events: Vec<AgentEvent>,
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+    #[serde(default)]
+    pub constraints: Vec<Constraint>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub approvals: Vec<Approval>,
+    #[serde(default)]
+    pub subnet_agents: Vec<SubnetAgent>,
+    #[serde(default)]
+    pub cluster: Option<SubnetCluster>,
 }
 
 // ---------------------------------------------------------------------------
@@ -791,6 +1069,26 @@ pub struct CreateRunRequest {
     pub token_budget: Option<u32>,
     #[serde(default)]
     pub model: Option<String>,
+    /// "vector" (default) or "autonomous".
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// decompose (default) | operator | autonomous
+    #[serde(default)]
+    pub goal_mode: Option<String>,
+    #[serde(default)]
+    pub allow_nix: Option<bool>,
+    #[serde(default)]
+    pub network_default: Option<String>,
+    #[serde(default)]
+    pub tool_profile: Option<String>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+    #[serde(default)]
+    pub max_wall_secs: Option<u64>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    #[serde(default)]
+    pub max_agents: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -425,6 +425,7 @@ async fn finalize(
             text: text.clone(),
             source: Some("attack-engine".to_string()),
             created_at: now_iso(),
+        ..Default::default()
         };
         state.db.save_fact(&f)?;
         fact_rows.push(f);

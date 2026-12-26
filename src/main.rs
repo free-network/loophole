@@ -29,6 +29,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Internal: stdio MCP bridge spawned by the subagent-net node (not for humans).
+    AgentMcp {
+        /// Tool role: control | tools
+        #[arg(long, default_value = "tools")]
+        role: String,
+    },
     /// Initialize the data directory and built-in contract artifacts (no findings are imported).
     Init,
     /// Serve the web UI, REST API, SSE and MCP endpoint.
@@ -314,9 +320,15 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    // The MCP stdio bridge must not touch workbench state; it only forwards to the
+    // running workbench over loopback with LOOPHOLE_AGENT_MCP_TOKEN.
+    if let Cmd::AgentMcp { role } = &cli.cmd {
+        return freenet_loophole::agent_mcp::bridge::run_cli(role);
+    }
     let cfg = build_config(cli.data_dir.clone());
 
     match cli.cmd {
+        Cmd::AgentMcp { .. } => unreachable!(),
         Cmd::Init => {
             let state = build_state(cfg)?;
             let stats = state.db.list_artifacts()?.len();
@@ -364,6 +376,7 @@ async fn main() -> Result<()> {
                             worker_count: Some(3),
                             token_budget: None,
                             model: None,
+                            ..Default::default()
                         },
                     )?;
                     pipeline::start_run(state.clone(), run.id.clone()).await?;
@@ -441,6 +454,7 @@ async fn main() -> Result<()> {
                     worker_count: Some(3),
                     token_budget: None,
                     model: None,
+                    ..Default::default()
                 },
             )?;
             let run = pipeline::run_to_completion(state.clone(), &run.id).await?;

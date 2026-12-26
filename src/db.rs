@@ -4,6 +4,7 @@
 use crate::model::*;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -117,6 +118,41 @@ impl Db {
             );
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL,
+                status TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_goals_run ON goals(run_id, created_at);
+            CREATE TABLE IF NOT EXISTS constraints (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_constraints_run ON constraints(run_id);
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL,
+                call_id TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_calls_run ON tool_calls(run_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_tool_calls_call ON tool_calls(run_id, call_id);
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL,
+                status TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id, created_at);
+            CREATE TABLE IF NOT EXISTS subnet_agents (
+                agent_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_subnet_agents_run ON subnet_agents(run_id);
+            CREATE TABLE IF NOT EXISTS subnet_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+                agent_id TEXT, seq INTEGER NOT NULL, event_json TEXT NOT NULL, at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_subnet_events_run ON subnet_events(run_id, id);
+            CREATE TABLE IF NOT EXISTS subnet_cluster (
+                id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL
             );
             "#,
         )?;
@@ -691,5 +727,232 @@ impl Db {
             out.push(from_row::<ReportInfo>(r?)?);
         }
         Ok(out)
+    }
+
+    // ---- autonomous runs: goals / constraints ----------------------------
+
+    pub fn save_goal(&self, g: &Goal) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO goals(id, run_id, data, status, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status",
+            params![g.id, g.run_id, json(g)?, g.status.as_str(), g.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_goal(&self, id: &str) -> Result<Option<Goal>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM goals WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_goals(&self, run_id: &str) -> Result<Vec<Goal>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM goals WHERE run_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Goal>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_goal(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM goals WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn save_constraint(&self, c: &Constraint) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO constraints(id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            params![c.id, c.run_id, json(c)?, c.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_constraint(&self, id: &str) -> Result<Option<Constraint>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM constraints WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_constraints(&self, run_id: &str) -> Result<Vec<Constraint>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM constraints WHERE run_id = ?1 ORDER BY created_at ASC, id ASC")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Constraint>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_constraint(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM constraints WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- autonomous runs: tool calls / approvals --------------------------
+
+    pub fn save_tool_call(&self, t: &ToolCall) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO tool_calls(id, run_id, data, call_id, tool, status, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status, call_id = excluded.call_id",
+            params![t.id, t.run_id, json(t)?, t.call_id, t.tool, t.status.as_str(), t.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_tool_call(&self, id: &str) -> Result<Option<ToolCall>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM tool_calls WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_tool_calls(&self, run_id: &str) -> Result<Vec<ToolCall>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM tool_calls WHERE run_id = ?1 ORDER BY created_at ASC, rowid ASC")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<ToolCall>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_tool_call(&self, run_id: &str, call_id: &str) -> Result<Option<ToolCall>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM tool_calls WHERE run_id = ?1 AND call_id = ?2 ORDER BY created_at DESC LIMIT 1",
+                params![run_id, call_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn save_approval(&self, a: &Approval) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO approvals(id, run_id, data, status, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status",
+            params![a.id, a.run_id, json(a)?, a.status.as_str(), a.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_approval(&self, id: &str) -> Result<Option<Approval>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_approvals(&self, run_id: &str) -> Result<Vec<Approval>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM approvals WHERE run_id = ?1 ORDER BY created_at ASC, rowid ASC")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<Approval>(r?)?);
+        }
+        Ok(out)
+    }
+
+    // ---- autonomous runs: subnet mirror ----------------------------------
+
+    pub fn save_subnet_agent(&self, a: &SubnetAgent) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let created = if a.created_at.is_empty() { now_iso() } else { a.created_at.clone() };
+        conn.execute(
+            "INSERT INTO subnet_agents(agent_id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id) DO UPDATE SET data = excluded.data,
+               run_id = excluded.run_id,
+               created_at = CASE WHEN subnet_agents.created_at = '' THEN excluded.created_at ELSE subnet_agents.created_at END",
+            params![a.agent_id, a.run_id, json(a)?, created],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_subnet_agent(&self, agent_id: &str) -> Result<Option<SubnetAgent>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM subnet_agents WHERE agent_id = ?1", params![agent_id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_subnet_agents(&self, run_id: &str) -> Result<Vec<SubnetAgent>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM subnet_agents WHERE run_id = ?1 ORDER BY created_at ASC, rowid ASC")?;
+        let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<SubnetAgent>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn append_subnet_event(&self, e: &SubnetEvent) -> Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO subnet_events(run_id, agent_id, seq, event_json, at) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![e.run_id, e.agent_id, e.seq, json(&e.event_json)?, e.at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_subnet_events(&self, run_id: &str, after_id: i64, limit: usize) -> Result<Vec<SubnetEvent>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT run_id, agent_id, seq, event_json, at FROM subnet_events
+             WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![run_id, after_id, limit as i64], |r| {
+            Ok(SubnetEvent {
+                run_id: r.get(0)?,
+                agent_id: r.get(1)?,
+                seq: r.get(2)?,
+                event_json: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+                at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_subnet_cluster(&self, c: &SubnetCluster) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO subnet_cluster(id, data) VALUES(1, ?1)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            params![json(c)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_subnet_cluster(&self) -> Result<Option<SubnetCluster>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM subnet_cluster WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
     }
 }
