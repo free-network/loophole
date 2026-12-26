@@ -120,6 +120,16 @@ from the top bar (persisted under `loophole.theme`).
 | --- | --- |
 | ![Run](docs/screenshots/run.png) | ![Attack lab](docs/screenshots/attack-lab.png) |
 
+| Autonomous run — Overview tab (goal tree, agent tree, approvals) | Autonomous run — Tool calls & workspace tabs |
+| --- | --- |
+| ![Autonomous overview](docs/screenshots/run-autonomous-overview.png) | ![Autonomous tools](docs/screenshots/run-autonomous-tools.png) |
+
+A completed live run (real testnet + DeepSeek) is published as
+[`docs/reports/autonomous-e2e-report.md`](docs/reports/autonomous-e2e-report.md) (workbench report with
+goals/proofs, agent tree, tool-call appendix, approvals, reproducibility) and
+[`docs/reports/autonomous-e2e-agent-report.md`](docs/reports/autonomous-e2e-agent-report.md) (report
+written by the run's own worker agents into `/workspace/report`).
+
 | Test network | Graph explorer |
 | --- | --- |
 | ![Testnet](docs/screenshots/testnet.png) | ![Graph](docs/screenshots/graph.png) |

@@ -1,0 +1,87 @@
+{
+  "report": "report/calliope_board_report.md",
+  "run_id": "run_c14d98d5ec50",
+  "root_goal_id": "goal_5348632cf82a",
+  "deliverable_goal_id": "goal_d4b6e7fa47e0",
+  "recon_goal_id": "goal_7a6915b32f8f",
+  "date": "2026-12-26",
+  "target": "calliope_board",
+  "testnet": {
+    "id": "tn_1b3f99c563ba",
+    "name": "primary",
+    "nodes": [
+      {"index": 0, "id": "gw0", "role": "gateway", "ws_port": 47350, "ws_url": "ws://127.0.0.1:47350/v1/contract/command"},
+      {"index": 1, "id": "peer1", "role": "peer", "ws_port": 41199, "ws_url": "ws://127.0.0.1:41199/v1/contract/command"},
+      {"index": 2, "id": "peer2", "role": "peer", "ws_port": 38990, "ws_url": "ws://127.0.0.1:38990/v1/contract/command"}
+    ],
+    "pre_attack_instances": 0,
+    "production_node_7509_touched": false
+  },
+  "artifact": {
+    "name": "calliope_board.wasm",
+    "size_bytes": 303376,
+    "blake3_code_hash": "22ab1dd66e1128ccbe678b8a8203f39c9aebd06c6b45f12bef1a2c12a893ea36",
+    "freenet_stdlib": "0.8.5",
+    "hash_provenance": "documented in /skills; NOT re-derived locally (no board wasm in sandbox or /freenet-src)",
+    "instance_id_derivation": "blake3(code_hash || params); board params >= 33 B, byte0=1, params[1..33]=ed25519 owner pubkey",
+    "freenet_src_commit": "20b0f97871173254ff3d7735404942481d83c18d"
+  },
+  "confirmed_findings": [
+    {
+      "finding_id": "finding_d2c0ad151655", "code": "FDA-C-02", "vector_id": "calliope.board-cap-freeze",
+      "goal_id": "goal_ec2d528dfb12",
+      "severity": "critical", "class": "availability", "confidence": "high", "status": "confirmed",
+      "oracle_run_id": "run_2800b6b3fef6", "oracle_finding_id": "FDA-C-02-f32d73",
+      "instance_id": "inst_41bd8cf32d73", "freenet_instance_id": "AR2gvspSvbTmp2TbZUV2jg2izFX4YsgwaF9P8JdJYmVg",
+      "evidence_ids": ["ev_546f564fccac","ev_066a44164ff3","ev_b29cdce42d45","ev_cfea6a37de3a","ev_7c3d9fcd007d","ev_f68c0070bf3f","ev_3efa94e53bc9"],
+      "state_before_hash": "3ccd975518fbf1531e715df74b97976358fdc84063a0417bb4c5085510d50c2b",
+      "state_after_hash": "d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d",
+      "counts_before": {"threads": 43, "removals": 4, "pins": 1, "bytes": 17257},
+      "counts_after": {"threads": 150, "removals": 0, "pins": 0, "bytes": 27693, "real_threads_remaining": 0},
+      "flood_delta_blake3": "394a87ccdac44142a421f001557f7096e331c45fd404013465fb66b972cfd798",
+      "flood_bump": 1099511627776,
+      "note": "lenient summary_hash 5ec22f9f95f219630845c12c738fde56a684710f2efb4a0acf91e8f6d3964a9d; peers converged to 150 threads; later legit thread writes ok=true but truncated"
+    },
+    {
+      "finding_id": "finding_497bf519e64a", "code": "FDA-C-03", "vector_id": "calliope.board-fake-tombstone",
+      "goal_id": "goal_a6a3ce790d37",
+      "severity": "medium", "class": "signature_spoofing", "confidence": "high", "status": "confirmed",
+      "oracle_run_id": "run_12347d2b7739", "oracle_finding_id": "FDA-C-03-51baa5",
+      "instance_id": "inst_36d1bc51baa5", "freenet_instance_id": "CAthNQDnVrd41vmB9K6D5AYQWiJtCL7xg1j6oow2Bmhn",
+      "evidence_ids": ["ev_74e3541e3876","ev_f0a81ec36b4a","ev_9675f7c0ed24","ev_17ec99c3c13d","ev_4f5efa688d93"],
+      "forged_removal_thread": "03df3b7995ed18ac36c291dac119aad9b86cfe0f9d3275d8a876f2ec04b85517",
+      "precondition": "fresh first-PUT (validate_state) path; same entries dropped on delta path"
+    },
+    {
+      "finding_id": "finding_f8917fcf99ca", "code": "FDA-C-04", "vector_id": "calliope.board-equal-bump-order",
+      "goal_id": "goal_39eae3a4fdf1",
+      "severity": "high", "class": "order_execution", "confidence": "high", "status": "confirmed",
+      "oracle_run_id": "run_f8e94c615b4c", "oracle_finding_id": "FDA-C-04-e69376",
+      "instance_id": "inst_ef8cc1e69376", "freenet_instance_id": "BqFzpa4CvK45f23M51b9za1DMCacGjzkbHfGh22zUHUp",
+      "evidence_ids": ["ev_8ad4223f461c","ev_4acf0f78c1d5","ev_20dae6cdb6cd","ev_b71b53e933b0","ev_0047e56b76b9","ev_eb11f512b90f","ev_1c7f1de224f3"],
+      "state_node_a_hash": "c7a519602079ca8647e23e3f73109b253aae2ab0bee896fa369d1ad6dd1e6a90",
+      "state_node_b_hash": "5efda4e76867178cad7a1f5ab68652431008269031c272df50cf73ec3c83a70b",
+      "note": "summaries byte-identical, get_state_delta empty both ways, full-state resync no-op"
+    },
+    {
+      "finding_id": "finding_9cecbbf2f86c", "code": "FDA-C-06", "vector_id": "calliope.board-metadata-spoof",
+      "goal_id": "goal_516521752ade",
+      "severity": "high", "class": "authorization", "confidence": "high", "status": "confirmed",
+      "oracle_run_id": "run_e73477303dc2", "oracle_finding_id": "FDA-C-06-eebc5f",
+      "instance_id": "inst_ffca02eebc5f", "freenet_instance_id": "HpBgZeWL7KaK5GiaHdef3SvMEebJzLyDQ6pMXhN7nty9",
+      "evidence_ids": ["ev_6abfdb3fed2f","ev_6c12babe2324","ev_32a21feccb1c","ev_a57abff5a4bd","ev_4c42c1da2903","ev_d1628e9c7644"],
+      "hijacked_thread": "8b3ddc5e47bc6e6610cdf9380bd89c5eaa23f6207f7110d0aed77679af4ac559",
+      "hijack_bump": 1099511627776,
+      "note": "restore at equal bump and at 2^40+1 silently ignored"
+    }
+  ],
+  "negative_or_unexpected_observations": [
+    "FDA-C-03 accepted only on fresh first-PUT (validate_state); same entries dropped on UpdateData::Delta path (does not mutate already-hosting nodes)",
+    "FDA-C-06 restore at bump=2^40+1 is filtered (not a bypass); hijack at bump=2^40 is irreversible via normal updates",
+    "tools.testnet_info instance registry lags node state: reported baseline 3ccd9755... after the flood while node GET reported d7be1838...",
+    "calliope_board.wasm blake3 hash from /skills docs only, not re-derivable locally (no wasm binary in sandbox or /freenet-src)"
+  ],
+  "recon_evidence_ids": ["ev_a7384f4f2315","ev_f3c7e8863dd7","ev_5592ceb87c45","ev_60ad52210761","ev_0aa0baf4dbff","ev_c241fb28bd1e","ev_f05b3841fa18","ev_198137474a5d","ev_ebb64d879d1e"],
+  "out_of_scope_not_explored": ["Radica", "calliope_thread", "control", "host contracts"],
+  "contamination": "none: each vector ran on its own fresh_instance=true board instance"
+}
