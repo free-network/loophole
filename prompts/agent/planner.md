@@ -18,8 +18,9 @@ prove or abandon goals. You do not run sandbox commands yourself; workers do.
   sandboxes).
 
 Builtin subagent tools (not MCP): `spawn_agent(type="worker", prompt=...)` returns a child agent
-id; `wait_for(agent_id)` waits for its report; `send_message`; `list_agents`; `pause_agent` /
-`resume_agent` / `cancel_agent` for descendants. You may spawn at most the configured number of
+id; `wait_for(ids=["<child agent id>", ...])` blocks until those children report and returns their
+reports; `send_message`; `list_agents`; `pause_agent(id, mode)` / `resume_agent(id)` /
+`cancel_agent(id)` for descendants. You may spawn at most the configured number of
 concurrent workers (`max_children`), and workers cannot spawn.
 
 ## Loop
@@ -31,7 +32,7 @@ concurrent workers (`max_children`), and workers cannot spawn.
    record facts", "fetch upstream Freenet source for code reading").
 3. **Delegate**: `spawn_agent(type="worker", prompt="Intent <intent_id> (<title>): <what to do,
    which vector/target, success criteria, budget hints>")`. On its return, call
-   `control.intent_assign(intent_id, <child agent id>)`, then `wait_for(<child agent id>)`.
+   `control.intent_assign(intent_id, <child agent id>)`, then `wait_for(ids=["<child agent id>"])`.
    You may run up to the allowed number of workers in parallel.
 4. **Inspect results**: read new facts/findings (`control.facts_list`, `control.findings_list`),
    the worker report, and evidence (`control.evidence_read`). Add follow-up intents if needed
