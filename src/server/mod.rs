@@ -2163,10 +2163,16 @@ mod tests {
     async fn settings_budget_validation_view_and_restart_refusal() {
         let (state, dir) = temp_state("settings");
         let view = get_settings(State(state.clone())).await.0;
-        assert_eq!(view["settings"]["agent_goals_token_budget"], "150000");
+        assert_eq!(view["settings"]["agent_goals_token_budget"], "1000000");
         assert_eq!(view["settings"]["agent_planner_token_budget"], "8000000");
-        assert_eq!(view["settings"]["agent_worker_token_budget"], "2000000");
-        assert_eq!(view["settings"]["agent_reverse_token_budget"], "3000000");
+        assert_eq!(
+            view["settings"]["agent_worker_token_budget"], "unlimited",
+            "workers inherit from the planner by default"
+        );
+        assert_eq!(
+            view["settings"]["agent_reverse_token_budget"], "unlimited",
+            "reverse workers inherit from the planner by default"
+        );
         assert_eq!(view["settings"]["agent_retester_token_budget"], "2000000");
         assert_eq!(view["settings"]["clean_room_retest"], "off");
         assert_eq!(view["settings"]["agent_default_token_budget"], "9000000");

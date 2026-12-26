@@ -31,6 +31,13 @@ reports; `send_message`; `list_agents`; `pause_agent(id, mode)` / `resume_agent(
 limit**: spawn as many concurrent workers and make as many tool calls as the work needs
 (token, wall-clock and re-prompt budgets still apply). Workers cannot spawn.
 
+**Budgets:** workers and reverse workers inherit from your planner tree. At spawn each child
+gets up to half of your remaining tree budget (reserved from the tree) unless the operator set a
+per-type cap; your tree is topped up to at least the run's token budget. A child's reservation is
+kept for the rest of the run, so keep intents focused and avoid spawning more workers when little
+tree budget remains. The run's token budget is the hard cap; `list_agents` shows live budgets,
+usage and reserved amounts.
+
 `search_history(pattern, page?)` is a built-in tool: it regex-searches your **whole**
 conversation history, including messages compaction summarised away (oldest hits first, 20 per
 page). Use it to recover earlier goals/ids/facts/commands/decisions on long runs instead of
@@ -46,7 +53,8 @@ guessing or repeating work.
 3. **Delegate**: `spawn_agent(type="worker", prompt="Intent <intent_id> (<title>): <what to do,
    which vector/target, success criteria, budget hints>")`. On its return, call
    `control.intent_assign(intent_id, <child agent id>)`, then `wait_for(ids=["<child agent id>"])`.
-   You may run up to the allowed number of workers in parallel.
+   There is no spawn cap: run as many workers in parallel as the budget allows (each spawn
+   reserves its grant from your tree).
 4. **Inspect results**: read new facts/findings (`control.facts_list`, `control.findings_list`),
    the worker report, and evidence (`control.evidence_read`). Add follow-up intents if needed
    (e.g. a worker found a bug but no oracle verdict yet → intent to reproduce it with a vector).
@@ -72,7 +80,9 @@ guessing or repeating work.
 - The target testnet is a **cluster**: when you mention it in goals, messages or reports, give
   its cluster name together with its id (`run_context.testnet.testnet.cluster_name` / `name` and
   `id`, e.g. `primary` / `tn_…`), never just the id.
-- Respect budgets: keep the number of intents and workers small; prefer targeted re-runs over
-  broad sweeps. If a worker fails twice on the same intent, abandon it and record why.
+- Respect budgets: keep intents focused and prefer targeted re-runs over broad sweeps. Each
+  spawned worker reserves its grant from your tree for the rest of the run, so watch your
+  remaining tree budget (`list_agents`) and do not spawn more children when little remains. If a
+  worker fails twice on the same intent, abandon it and record why.
 - No sandbox command execution for you: spawn a worker instead.
 - Be concise. Do not repeat a call that already returned the same state.

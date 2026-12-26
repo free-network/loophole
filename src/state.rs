@@ -37,10 +37,20 @@ impl RunControl {
 
 /// Default token budgets for the autonomous-run agent types (override in Settings;
 /// `"unlimited"` omits the limit in the generated cluster HCL).
-pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 150_000;
+/// The goals agent reads the context/skills and writes a full goal tree +
+/// constraints in one pass; 150k was repeatedly exhausted just before it could
+/// finish on larger targets, so the default leaves real headroom (grants made
+/// during the goals phase also top it up live).
+pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 1_000_000;
 pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 8_000_000;
-pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 2_000_000;
-pub const AGENT_REVERSE_TOKENS_DEFAULT: u64 = 3_000_000;
+/// Worker/reverse default to **inheritance** (`None` = omit `max_tokens` in
+/// HCL): subagent-net gives each spawned child at most half of the planner's
+/// remaining tree budget (reserved from the planner). The run token budget and
+/// the planner tree are the effective caps; set a number to impose a per-worker
+/// cap instead. The supervisor tops the planner tree up to the run token budget
+/// when it is finite.
+pub const AGENT_WORKER_TOKENS_DEFAULT: Option<u64> = None;
+pub const AGENT_REVERSE_TOKENS_DEFAULT: Option<u64> = None;
 pub const AGENT_RETESTER_TOKENS_DEFAULT: u64 = 2_000_000;
 /// Default run-level budgets for autonomous runs (override in Settings or per run;
 /// 0 / None = unlimited).
@@ -217,12 +227,12 @@ impl AppState {
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_worker_token_budget: parse_budget_setting(
                 get("agent_worker_token_budget"),
-                Some(AGENT_WORKER_TOKENS_DEFAULT),
+                AGENT_WORKER_TOKENS_DEFAULT,
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_reverse_token_budget: parse_budget_setting(
                 get("agent_reverse_token_budget"),
-                Some(AGENT_REVERSE_TOKENS_DEFAULT),
+                AGENT_REVERSE_TOKENS_DEFAULT,
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_retester_token_budget: parse_budget_setting(
@@ -473,8 +483,14 @@ mod tests {
         let s = state.settings();
         assert_eq!(s.agent_goals_token_budget, Some(AGENT_GOALS_TOKENS_DEFAULT));
         assert_eq!(s.agent_planner_token_budget, Some(AGENT_PLANNER_TOKENS_DEFAULT));
-        assert_eq!(s.agent_worker_token_budget, Some(AGENT_WORKER_TOKENS_DEFAULT));
-        assert_eq!(s.agent_reverse_token_budget, Some(AGENT_REVERSE_TOKENS_DEFAULT));
+        assert_eq!(
+            s.agent_worker_token_budget, None,
+            "workers inherit from the planner by default (no fixed 2M type cap)"
+        );
+        assert_eq!(
+            s.agent_reverse_token_budget, None,
+            "reverse workers inherit from the planner by default"
+        );
         assert_eq!(s.agent_retester_token_budget, Some(AGENT_RETESTER_TOKENS_DEFAULT));
         assert_eq!(s.clean_room_retest, "off");
         assert_eq!(s.agent_default_token_budget, Some(AGENT_RUN_TOKENS_DEFAULT));

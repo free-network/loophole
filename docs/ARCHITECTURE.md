@@ -1388,8 +1388,10 @@ surfaces. Full design: `docs/plans/autonomous-agent-runs.md`.
   The sidecar runs node agents on the local node; the workbench supervisor (`src/subnet/`) spawns
   top-level agents with `tenant = run_id`, polls/mirrors hub state, enforces run budgets, handles
   re-prompts, approvals and controls, and mirrors events into `agent_events`/SSE.
-- **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`, budget-capped),
-  `loophole-worker` (spawns none). Agent types are `isolated = true`; the planner spawns workers
+- **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`/`reverse`; worker and
+  reverse budgets are inherited from the planner tree by default, which the supervisor aligns to
+  the run token budget), `loophole-worker`/`loophole-reverse` (spawn none). Agent types are
+  `isolated = true`; the planner spawns workers
   via subagent-net builtins; workbench MCP `_meta` (`subnet/agent|parent|tenant`) resolves the
   run/intent and validates role/binding.
 - **Tool boundary:** `freenet-loophole agent-mcp --role control|tools` is a stdio MCP bridge

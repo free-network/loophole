@@ -420,10 +420,15 @@ runtime instead of the deterministic planner:
 - **Budgets (user-settable, with unlimited).** Two layers, both editable in **Settings → Agent
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
   - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`
-    (default 150k), `agent_planner_token_budget` (8M), `agent_worker_token_budget` (2M),
-    `agent_reverse_token_budget` (3M), `agent_retester_token_budget` (2M). `unlimited` (or `0`)
-    omits `max_tokens`. Planner/worker budgets are carved by subagent-net (a worker gets at most
-    half of the planner's remaining tokens).
+    (default 1M), `agent_planner_token_budget` (8M), `agent_worker_token_budget` and
+    `agent_reverse_token_budget` (**unlimited = inherit from the planner** by default),
+    `agent_retester_token_budget` (2M). `unlimited` (or `0`) omits `max_tokens`. Workers/reverse
+    workers inherit from the planner tree: subagent-net grants each spawned child at most half of
+    the planner's remaining budget (reserved from the tree) unless a finite per-type cap is set.
+    At planner start the supervisor tops the planner tree up to at least the run's token budget
+    when that budget is finite (the run budget stays the hard cap), so a 20M/35M run does not
+    leave workers stuck at a fixed 2M/3M cap. Set a finite worker/reverse value to cap them
+    explicitly; the run context and prompts explain the inheritance rule.
   - *Default run budgets* for new autonomous runs: `agent_default_token_budget` (9M),
     `agent_default_max_wall_secs` (3600), `agent_default_max_rounds` (12).
   - **No subagent-spawn limit and no tool-call limit.** The planner's `max_children` is always

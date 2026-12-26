@@ -626,6 +626,7 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
          - max_wall_secs={}\n\
          - max_rounds={} (supervisor `continue` re-prompts)\n\
          - token_budget={} (prompt+completion tokens across all agents)\n\
+         - Workers inherit from the planner tree: a spawned worker/reverse gets up to half of the planner's remaining tree budget (reserved from the tree) unless a per-type cap is set; the planner tree is topped up to at least the run token budget when it is finite. Each spawn keeps its reservation for the run, so favour focused intents.\n\
          - network_default={} ; allow_nix={}\n",
         budget_label(run.max_wall_secs),
         budget_label(run.max_rounds as u64),
@@ -781,6 +782,10 @@ struct Sup {
     reported_seq: HashMap<String, u64>,
     /// Approvals already expired/decided this process (avoid repeat SSE).
     finalized: bool,
+    /// The planner tree budget has been aligned to the run's token budget (or
+    /// there is nothing to align). Reset when the planner changes or a pending
+    /// operator grant is applied.
+    planner_budget_synced: bool,
 }
 
 impl Sup {
@@ -805,6 +810,7 @@ impl Sup {
             cursor: HashMap::new(),
             reported_seq: HashMap::new(),
             finalized: false,
+            planner_budget_synced: false,
         })
     }
 
@@ -1875,6 +1881,9 @@ impl Sup {
                             r.token_grant_pending = 0;
                         }
                     });
+                    // The grant raised the planner and the run budget together;
+                    // re-check the alignment once on the next tick anyway.
+                    self.planner_budget_synced = false;
                 }
                 let _ = self.state.agent_event(
                     agent_id,
@@ -1896,6 +1905,84 @@ impl Sup {
     async fn apply_pending_grant_to_planner(&mut self) {
         if let Some(pid) = self.planner_id.clone() {
             self.apply_pending_grant_to(&pid, true).await;
+        }
+    }
+
+    /// Extra tokens to add to the planner so its tree can spend the whole run
+    /// token budget. `None` = planner unlimited (no tree cap); `0` = unlimited
+    /// run budget (nothing to align).
+    fn planner_budget_top_up(planner_max_tokens: Option<u64>, run_token_budget: u32) -> u64 {
+        match planner_max_tokens {
+            Some(current) if run_token_budget > 0 => (run_token_budget as u64).saturating_sub(current),
+            _ => 0,
+        }
+    }
+
+    /// Align the planner tree budget to the run token budget: when the run has a
+    /// finite token budget and the planner's finite `max_tokens` is below it, top
+    /// the planner up once (the run-level cap stays the hard limit).
+    ///
+    /// Worker/reverse agents inherit their grant from the planner tree (at most
+    /// half of its remaining budget), so without this alignment a run budget
+    /// larger than the planner type budget (e.g. a 20M/35M run against the 8M
+    /// planner default) would be unreachable by the tree.
+    async fn ensure_planner_tree_budget(&mut self) {
+        if self.planner_budget_synced {
+            return;
+        }
+        let Ok(Some(run)) = self.state.db.get_run(&self.run_id) else { return };
+        if run.kind != RunKind::Autonomous {
+            self.planner_budget_synced = true;
+            return;
+        }
+        let Some(pid) = self.planner_id.clone() else { return };
+        if run.token_budget == 0 {
+            self.planner_budget_synced = true;
+            return;
+        }
+        let Ok(agents) = self.hub.list_agents().await else { return };
+        let Some(p) = agents.iter().find(|a| a.id == pid) else { return };
+        let current = p.budget.get("max_tokens").and_then(Value::as_u64);
+        let extra = Self::planner_budget_top_up(current, run.token_budget);
+        if extra == 0 {
+            self.planner_budget_synced = true;
+            return;
+        }
+        match self.hub.add_budget(&pid, extra).await {
+            Ok(()) => {
+                self.planner_budget_synced = true;
+                let before = current.unwrap_or(0);
+                let target = run.token_budget as u64;
+                let _ = self.state.agent_event(
+                    &pid,
+                    &self.run_id,
+                    "note",
+                    &format!(
+                        "planner tree budget aligned to run token budget: +{extra} ({before} → {target})"
+                    ),
+                    json!({
+                        "run_token_budget": target,
+                        "budget_before": before,
+                        "budget_after": target,
+                        "extra": extra,
+                    }),
+                );
+                tracing::info!(
+                    run = %self.run_id,
+                    planner = %pid,
+                    extra,
+                    target,
+                    "planner tree budget aligned to run token budget"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    run = %self.run_id,
+                    planner = %pid,
+                    error = %format!("{e:#}"),
+                    "aligning planner tree budget failed; will retry"
+                );
+            }
         }
     }
 
@@ -1936,12 +2023,15 @@ impl Sup {
                 self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
                 let planner_id = sp.id.clone();
                 self.planner_id = Some(sp.id);
+                self.planner_budget_synced = false;
                 self.apply_pending_grant_to(&planner_id, true).await;
+                self.ensure_planner_tree_budget().await;
                 self.mark_running()?;
             }
         } else if self.planner_id.is_some() {
             self.mark_running()?;
             self.apply_pending_grant_to_planner().await;
+            self.ensure_planner_tree_budget().await;
         }
 
         let mut agents: Vec<AgentSummary>;
@@ -2065,7 +2155,9 @@ impl Sup {
                         self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
                         let planner_id = sp.id.clone();
                         self.planner_id = Some(sp.id);
+                        self.planner_budget_synced = false;
                         self.apply_pending_grant_to(&planner_id, true).await;
+                        self.ensure_planner_tree_budget().await;
                         if let Some(mut row) = self.state.db.get_subnet_agent(&g.id)? {
                             // Remember the goals agent's report in the run summary? kept on the row.
                             row.report = row.report.or(extract_final_report(&self.hub.transcript_value(&g.id, true).await.unwrap_or(Value::Null)));
@@ -2131,6 +2223,9 @@ impl Sup {
             let _ = self.sync_run_usage(&agents);
             // A pending operator token grant is applied to the planner once it exists.
             self.apply_pending_grant_to_planner().await;
+            // Keep the planner tree able to spend the run's whole token budget
+            // (workers inherit their budgets from it).
+            self.ensure_planner_tree_budget().await;
 
             if planner.phase == "failed" {
                 let reason = format!(
@@ -3473,9 +3568,44 @@ mod tests {
             ctx.contains("No subagent-spawn limit and no tool-call limit"),
             "{ctx}"
         );
+        assert!(
+            ctx.contains("Workers inherit from the planner tree")
+                && ctx.contains("up to half of the planner's remaining tree budget")
+                && ctx.contains("topped up to at least the run token budget"),
+            "the planner context must explain worker budget inheritance:\n{ctx}"
+        );
         for legacy in ["max_agents=", "max_tool_calls=", "worker_count=", "spawn at most"] {
             assert!(!ctx.contains(legacy), "legacy limit text {legacy:?} must be gone:\n{ctx}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planner_budget_is_aligned_to_the_run_token_budget() {
+        assert_eq!(
+            Sup::planner_budget_top_up(Some(8_000_000), 20_000_000),
+            12_000_000,
+            "a 20M run must top the 8M planner tree up by 12M"
+        );
+        assert_eq!(
+            Sup::planner_budget_top_up(Some(8_000_000), 35_000_000),
+            27_000_000
+        );
+        assert_eq!(
+            Sup::planner_budget_top_up(Some(25_000_000), 20_000_000),
+            0,
+            "a planner budget above the run budget is left alone"
+        );
+        assert_eq!(
+            Sup::planner_budget_top_up(None, 20_000_000),
+            0,
+            "an unlimited planner has no tree cap to raise"
+        );
+        assert_eq!(
+            Sup::planner_budget_top_up(Some(8_000_000), 0),
+            0,
+            "an unlimited run budget has nothing to align to"
+        );
+        assert_eq!(Sup::planner_budget_top_up(Some(0), 5_000_000), 5_000_000);
     }
 }

@@ -151,14 +151,21 @@ python3 /workspace/probe.py
 
 ## Budgets
 
-Your token budget is set per agent type by the operator in Settings → Agent budgets
-(`agent_goals_token_budget`, `agent_planner_token_budget`, `agent_worker_token_budget`; the
-operator may choose **unlimited**). Run-level caps (`token_budget`, `max_tool_calls`,
-`max_wall_secs`, `max_rounds`, `max_agents`) are enforced by the supervisor; `0` means unlimited.
-The operator can raise or lift any of them; when a budget is finite, keep commands focused, record
-partial progress as facts, and make sure the current intent is completed (or reported as blocked
-with what remains) before the budget runs out. `tools.run_context` reports the effective budgets
-you are working under.
+**Workers and reverse workers inherit from the planner tree.** By default the worker/reverse
+agent types have no fixed cap: subagent-net grants each spawned child at most half of its parent
+planner's remaining tree budget (reserved from the tree). The supervisor tops the planner tree up
+to at least the run's `token_budget` when that budget is finite, and the run token budget is the
+hard cap across all agents. A child's reservation is kept for the rest of the run, so keep intents
+focused; `list_agents` (planner) shows live budgets, usage and reserved amounts.
+
+The operator can also set per-type caps or **unlimited** in Settings → Agent budgets
+(`agent_goals_token_budget` 1M, `agent_planner_token_budget` 8M tree floor,
+`agent_worker_token_budget` / `agent_reverse_token_budget` inherit by default,
+`agent_retester_token_budget` 2M). Run-level caps (`token_budget`, `max_wall_secs`, `max_rounds`)
+are enforced by the supervisor; `0` means unlimited, and there is no subagent-spawn or tool-call
+cap. `tools.run_context` reports the run-level budgets; when a budget is finite, keep commands
+focused, record partial progress as facts, and make sure the current intent is completed (or
+reported as blocked with what remains) before the budget runs out.
 
 ## Safety and rules
 

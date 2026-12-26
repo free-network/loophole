@@ -334,9 +334,47 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                     }
                 }
             } else {
-                // No live planner: queue the grant for the next planner. If a planner already
-                // exists but is terminal, the supervisor is about to fail this run; wait
-                // briefly for that so we can resume it with a fresh planner right away.
+                // No live planner yet: during the goals phase a token grant also tops up the
+                // live goals agent immediately (the same grant is still queued so the planner
+                // spawned after decomposition receives it too). Without this the goals agent
+                // keeps its old budget and can exhaust mid-decomposition even after the
+                // operator added tokens.
+                if let Some(g) = mine
+                    .iter()
+                    .find(|a| a.role() == "goals" && !a.is_terminal() && a.phase != "idle")
+                {
+                    let before = subagent_budget_max(g);
+                    hub.add_budget(&g.id, add)
+                        .await
+                        .with_context(|| format!("could not top up goals {} budget", g.id))?;
+                    let after = before.map(|b| b.saturating_add(add));
+                    agent_grant = Some(json!({
+                        "agent_id": g.id,
+                        "role": g.role(),
+                        "budget_before": before,
+                        "budget_after": after,
+                        "unlimited": before.is_none(),
+                    }));
+                    let _ = state.agent_event(
+                        &g.id,
+                        run_id,
+                        "note",
+                        &format!(
+                            "operator token grant +{} applied to goals budget",
+                            fmt_token_amount(add)
+                        ),
+                        json!({"grant": add, "budget_before": before, "budget_after": after}),
+                    );
+                    if before.is_none() {
+                        warnings.push(
+                            "the live goals agent's token budget is unlimited (no agent cap to raise); only the run-level budget was updated"
+                                .into(),
+                        );
+                    }
+                }
+                // Queue the grant for the next planner. If a planner already exists but is
+                // terminal, the supervisor is about to fail this run; wait briefly for that so
+                // we can resume it with a fresh planner right away.
                 pending_grant = add;
                 if mine.iter().any(|a| a.role() == "planner") {
                     let mut observed = run.status;
@@ -488,11 +526,12 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         ));
     }
     if let Some(g) = &agent_grant {
+        let role = g["role"].as_str().unwrap_or("agent");
         if g["unlimited"] == json!(true) {
-            message.push_str("; planner budget is unlimited");
+            message.push_str(&format!("; {role} budget is unlimited"));
         } else {
             message.push_str(&format!(
-                "; planner budget {} → {}",
+                "; {role} budget {} → {}",
                 g["budget_before"]
                     .as_u64()
                     .map(fmt_token_amount)
@@ -503,7 +542,8 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                     .unwrap_or_else(|| "unlimited".into())
             ));
         }
-    } else if pending_grant > 0 {
+    }
+    if pending_grant > 0 {
         message.push_str(&format!(
             "; {} token grant queued for the next planner",
             fmt_token_amount(pending_grant)

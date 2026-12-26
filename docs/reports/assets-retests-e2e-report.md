@@ -990,3 +990,187 @@ the old data dir and start from scratch).
   `max_agents=0`, `worker_count=0`). It was not created by the verification scripts or tests
   (which use isolated temp data dirs) and was left untouched; the clean-state counts above are
   the snapshot taken before that run, and the clean-state screenshots predate it.
+
+## 15. Follow-up (same day): worker budgets inherit from the planner; goals budget raised; grant fixes
+
+### 15.1 What went wrong on the live freehole run
+
+The operator's `freehole` run (`run_4d0d8c1e80a3`) showed two budget failures while the run
+still had plenty of headroom:
+
+- Workers `c7f6b1a2-a238-48e3-ae04-98729b81596a` (2,034,166 tokens used) and
+  `49894034-9ef9-43ad-83c4-3fba39ee1421` (2,047,908) failed with
+  `worker agent failed: token budget exhausted (… used or reserved for children)` while the
+  run budget was already 20M→35M (planner 23M, 2.2M used + 9M reserved, ~12M free).
+- Cause: the generated HCL gave `loophole-worker` a fixed `max_tokens = 2,000,000` (reverse
+  `3,000,000`). subagent-net's `spec_for` grants a child
+  `min(type_max_tokens, planner_remaining / 2)` and reserves that from the parent, so the 2M
+  type cap prevented inheritance even though the planner had far more budget.
+- A second mismatch: the planner's type budget (default 8M) was not aligned to the run token
+  budget. A run budget above 8M (20M/24M/35M) was therefore only partly reachable by the
+  planner tree: grants raised the run and planner budgets by the same amount and kept the
+  initial gap (e.g. 35M run vs 23M planner).
+- On the next run (`run_1b1c5133745a`, `scobru/freetunes`) the goals agent
+  `70d36d29-e862-40cf-8b6a-bbe367cb2998` failed at 155,308 tokens against the 150,000 default
+  after it had already added all 6 proposed goals + operator root (it was finishing the
+  decomposition). The operator's +15M grant then resumed the run with a fresh planner, but the
+  goals agent stayed failed and the summary carried `prior: goals agent … failed: token budget
+  exhausted`. A grant made while a goals agent is still working did not top up that agent at
+  all (it was only queued for the future planner).
+
+### 15.2 What changed
+
+#### Worker/reverse budgets inherit from the planner
+
+- `AGENT_WORKER_TOKENS_DEFAULT` and `AGENT_REVERSE_TOKENS_DEFAULT` are now **`None`**
+  (unlimited = omit `max_tokens` in HCL). subagent-net's runtime treats an unlimited child type
+  as *inherit*: each spawned worker/reverse gets up to half of the planner's remaining tree
+  budget (reserved from the tree), bounded by the run token budget. Workers are no longer
+  capped at 2M/3M; set a finite `agent_worker_token_budget` / `agent_reverse_token_budget` in
+  Settings to impose an explicit per-type cap again. Goals (now 1M default) and clean-room
+  retester (2M default) remain separate roots and do not inherit from the planner.
+- `run_context.rules`, the supervisor context's Budgets section, the agent prompts
+  (`planner`, `worker`, `reverse`), `skills/agent-toolbox`, and README/API/UI explain the rule
+  and that a child's reservation stays with it for the rest of the run (so the planner should
+  keep intents focused and watch `list_agents` for remaining/reserved budget). The Settings UI
+  and New Run modal explain the defaults; worker/reverse show **Unlimited** by default.
+
+#### Planner tree aligned to the run token budget
+
+- New `Sup::planner_budget_top_up` + `Sup::ensure_planner_tree_budget` in
+  `src/subnet/supervisor.rs`: when a run has a finite `token_budget` and the planner has a
+  finite `max_tokens` below it, the supervisor tops the planner up via the hub's
+  `add_budget` (a `BudgetAdded` event + run note `planner tree budget aligned to run token
+  budget: +X (before → target)`). It runs after planner spawn (goals→planner and direct
+  planner), on restart reattach, and once in the monitor loop; a pending operator grant resets
+  the check. An unlimited planner is left unlimited; an unlimited run budget (0) leaves a
+  finite planner budget alone. Operator "Add tokens" still raises run + planner together, and
+  the run-level cap remains the hard limit. `run_context`/`context`/docs state that the run
+  token budget is the hard cap.
+
+#### Goals agent: 1M default and grants during decomposition
+
+- `AGENT_GOALS_TOKENS_DEFAULT` and `GOALS_MAX_TOKENS` raised **150,000 → 1,000,000**
+  (settings validation range stays 0–5M; `unlimited` still supported). The goals phase reads
+  `run_context`, skills and writes a full goal tree + constraints in one pass; 150k was
+  repeatedly exhausted just before completion on larger targets.
+- `grant_run_tokens` (`src/subnet/mod.rs`): with no live planner yet, a grant now **tops up a
+  live, non-idle goals agent immediately** (`agent_grant` has `role: "goals"`, a run note
+  `operator token grant +X applied to goals budget`, and the response message names the goals
+  budget) **and** queues the same grant for the planner spawned after decomposition (existing
+  `token_grant_pending` behavior). A grant made before the goals agent spawns is applied to it
+  at spawn as before (consume=false, then planner). The response message is role-aware
+  (`planner budget …` / `goals budget …`). Failed-run resume semantics are unchanged (fresh
+  planner; existing goals are reused; if no proposed goals exist a fresh goals agent gets the
+  queued grant).
+
+#### Files
+
+`src/state.rs` (defaults), `src/subnet/{hcl,supervisor,mod,tests}.rs`,
+`src/agent_mcp/tools.rs` (`run_context.rules`), `src/server/mod.rs` (test),
+`prompts/agent/{planner,worker,reverse}.md`, `skills/agent-toolbox/SKILL.md`,
+`web/app.js`, `README.md`, `docs/{API,UI,ARCHITECTURE,SKILLS}.md`.
+
+### 15.3 Verification
+
+#### Automated
+
+- `RUSTC_WRAPPER= cargo test --lib --quiet` → **252 tests, 241 passed, 0 failed, 11 ignored**
+  (ignored = existing environment-gated real-sandbox/live-network tests). Release binary
+  rebuilt: `target/release/freenet-loophole` at **22:29:05 CET**.
+- New/updated coverage:
+  - `state::tests::agent_budget_settings_defaults_and_unlimited_overrides` — worker/reverse
+    default `None`, goals default `Some(1_000_000)`.
+  - `subnet::hcl::tests::from_state_uses_persisted_agent_budget_settings` — default generated
+    HCL omits `max_tokens` for worker/reverse, keeps planner 8M and goals 1M; explicit finite
+    caps still render; unlimited still omits all.
+  - `server::tests::settings_budget_validation_view_and_restart_refusal` — view shows
+    `agent_goals_token_budget = 1000000`, worker/reverse `unlimited`.
+  - `subnet::supervisor::tests::planner_budget_is_aligned_to_the_run_token_budget` —
+    `(8M, 20M) → +12M`, `(8M, 35M) → +27M`, above-budget/unlimited/zero cases → 0.
+  - `context_text_names_testnet_cluster_and_states_limits_are_removed` — planner context
+    explains worker inheritance, the half-of-remaining grant and the planner top-up.
+  - `subnet::tests::autonomous_supervisor_full_loop` (mock LLM + real sidecar): default 9M run
+    budget → planner budget **9M** (aligned from HCL 8M), the two spawned workers inherit
+    **>2M** budgets (asserted live from hub `list_agents`); full run still completes with the
+    existing goals/facts/findings/approvals checks.
+  - `subnet::tests::grant_tokens_tops_up_the_live_goals_agent_and_the_planner` (new, real
+    sidecar + mock LLM): while the goals agent is actively decomposing at its 1M default, a
+    +500k grant returns `agent_grant.role=goals`, `1M → 1.5M`, `pending_grant=500k`, message
+    `goals budget 1M → 1.50M; 500k token grant queued for the next planner`; the queued grant
+    reaches the planner (`8M + 0.5M`) and the new alignment then brings the planner tree to the
+    9.5M run budget; notes for both the goals grant and the planner alignment are recorded;
+    `grant_tokens_tops_up_an_active_run` still passes.
+
+#### Live hot-fix for the active freehole run (no restart)
+
+Because agent type hashes cover prompt + budget, a workbench restart with changed prompts would
+mark the running agents `outdated` (a new sidecar node only offers current type hashes, so old
+agents cannot be placed/resumed). The live runs were therefore **not restarted**. Instead the
+live sidecar was hot-updated through its admin API:
+
+- Backed up the HCL (`/tmp/cluster-before-inherit.hcl`), removed only the worker/reverse
+  `max_tokens`, and `subnet apply --dry-run` showed exactly `loophole-worker` +
+  `loophole-reverse` changed; the planner block/hash was unchanged. Applied as cluster
+  **version 2**; `data/subnet/cluster.hcl` updated to match.
+- Topped up the freehole planner `0adb7c4e…` **+12M** (23M → **35M**, matching the run
+  budget) and the then-active worker `04d15ce9…` **+6M** (2M → **8M**) via
+  `POST /v1/agents/{id}/budget`. Existing old-hash workers/reverse became `outdated` but stayed
+  on the node and continued; the planner was `outdated: null` (still current).
+- A worker spawned **after** the hot apply, `96904ece…` (`loophole-worker@043e9b0c0be2`,
+  `outdated: null`), inherited **7,883,378** tokens from the planner tree instead of 2M.
+- Hot-applied a second change (cluster **version 3**) setting the goals agent
+  `max_tokens = 1,000,000` (only `loophole-goals` changed); the active run's failed goals
+  agent was already terminal and the planner/reverse hashes were unaffected. New runs started
+  before the workbench restart therefore also get the 1M goals budget.
+- **Freehole run outcome:** `run_4d0d8c1e80a3` **completed** at 21:21:22Z / 22:21:22 CET:
+  7/7 goals proven, 3 oracle-confirmed findings + 2 candidates, 8 intents (6 done, 2 early
+  attempts failed), 311 tool calls, **14,959,798 / 35,000,000 tokens**, 0 planner re-prompts.
+  The hot-fixed budgets did not interrupt it.
+
+#### Second run (`scobru/freetunes`) under the hot-fixed cluster
+
+- `run_1b1c5133745a` was created at 21:18:55Z (22:18:55 CET) with the default 9M run budget;
+  the operator granted +15M twice (run 9M → 24M → 39M; planner `f4fcb0a2…` 8M → 23M → 38M).
+- Its goals agent `70d36d29…` failed at 155,308 against the old 150k budget (before the hot
+  goals update/redeploy); the +15M grant resumed the run with a fresh planner and 7 goals.
+- Its two reverse workers spawned after the hot worker/reverse change inherited **11,442,344**
+  (`27a02b76…`) and **5,721,172** (`a4c37cb6…`) tokens — versus the old fixed 3M. The first
+  was still running at report time (3.8M used); the second exhausted its 5.72M share
+  (`5,765,772` used, last-call overshoot) on the client/web-layer audit and failed; the
+  planner continues and can spawn a replacement (with ~9M inheritable from the remaining
+  38M planner tree at that point). This is the intended finite-budget behaviour: a child gets
+  a **share** of the tree (up to half of remaining at spawn), not an unlimited allowance; the
+  updated planner prompt/context (active after the workbench restart) asks for focused intents
+  and warns that each spawn reserves its grant for the rest of the run.
+- At report time the freetunes run was still running (9.93M / 39M tokens), untouched by this
+  work; the live server is still the pre-change binary (PID 1525116) with the hot-applied
+  sidecar cluster v3. `/api/subnet/status` reports the stale cached `cluster_version: 1`
+  while the hub itself is at version 3 (the old binary only records it at startup).
+
+### 15.4 Deployment status and notes
+
+- The new binary (**22:29:05**) contains all of §15 (worker/reverse inherit, planner
+  alignment, goals 1M + goals-phase grant top-up, `run_context` rules, supervisor context,
+  prompts, settings/UI). It is **not yet running** on `:8787`: restarting while
+  `run_1b1c5133745a` is active would make its agents `outdated` (prompt changes change type
+  hashes) and they would not resume. The operator asked not to interrupt the run, so the
+  restart is deferred until no autonomous run is active.
+- To deploy when idle: stop the workbench server (and its sidecar/testnet children; leave the
+  `:7509` node alone), then start `./target/release/freenet-loophole serve --testnet --peers 2`
+  from the repo (log `/tmp/loophole-serve.log`, PID `/tmp/loophole-serve.pid`). The new binary
+  regenerates `cluster.hcl` with the updated prompts/defaults and starts a fresh sidecar; the
+  completed `freehole` run's data stays in SQLite. After the first start, verify
+  `/api/health`, `/api/testnets`, `/api/subnet/status` (cluster version/hash), and that the
+  new run's planner gets aligned to its run budget.
+- Avoid forcing a sidecar restart / settings change while the old binary is serving an active
+  run: the old binary would regenerate HCL from its built-in defaults (2M worker, 150k goals)
+  and lose the hot-applied budgets.
+- `skills/freehole-target-playbook/` (`.agent-created`, v2) was authored by the completed
+  freehole run and is left untracked in the working tree for operator review; it is not part
+  of this change's commit.
+- Design notes: subagent-net keeps a child's reserved grant for the rest of the run (it is not
+  released when the child ends), so parallel spawns reduce the share available to later
+  children; the supervisor only aligns the planner tree, never overrides a finite operator
+  per-type cap; an unlimited run budget does not lift a finite planner type budget (set the
+  planner budget to Unlimited if no tree cap is wanted; the run budget still caps spend).

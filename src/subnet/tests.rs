@@ -1729,6 +1729,40 @@ async fn autonomous_supervisor_full_loop() {
         assert!(w.report.is_some(), "worker report fetched");
     }
 
+    // Worker-budget inheritance: the planner tree is aligned to the run token
+    // budget and the default worker type has no fixed 2M cap, so spawned workers
+    // inherit a share of the planner's remaining tree budget (default run budget
+    // 9M > planner HCL default 8M here).
+    assert!(
+        final_run.token_budget > 8_000_000,
+        "test expects the default 9M run budget: {}",
+        final_run.token_budget
+    );
+    let hub = sidecar::client(&state).await.unwrap();
+    let live_agents = hub.list_agents().await.unwrap();
+    let live_planner = live_agents
+        .iter()
+        .find(|a| a.id == planner.agent_id)
+        .expect("planner still listed in the hub");
+    assert_eq!(
+        live_planner.budget["max_tokens"], final_run.token_budget as u64,
+        "planner tree budget is aligned to the run token budget: {live_planner:#?}"
+    );
+    let mut inherited: Vec<u64> = Vec::new();
+    for w in &workers {
+        let lw = live_agents
+            .iter()
+            .find(|a| a.id == w.agent_id)
+            .unwrap_or_else(|| panic!("worker {} missing from hub", w.agent_id));
+        let max = lw.budget["max_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            max > 2_000_000,
+            "worker should inherit more than the old 2M cap: {lw:#?}"
+        );
+        inherited.push(max);
+    }
+    assert!(!inherited.is_empty(), "worker budgets checked: {inherited:?}");
+
     // Goals: operator root + 2 proposed, all proven with proof basis.
     assert_eq!(goals.len(), 3, "root + 2 goals: {goals:#?}");
     assert!(goals.iter().all(|g| g.status == GoalStatus::Proven), "all goals proven: {goals:#?}");
@@ -2652,6 +2686,131 @@ async fn grant_tokens_tops_up_an_active_run() {
         let cur = state.db.get_run(&run.id).unwrap().unwrap();
         if cur.status.is_terminal() {
             assert_eq!(cur.status, RunStatus::Cancelled, "error={:?}", cur.error);
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancel did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_tokens_tops_up_the_live_goals_agent_and_the_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst); // time to top up while the goals agent is active
+    let (cfg, dir) = temp_config("grant-goals", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(9_000_000);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait until the goals agent is actively decomposing (before the planner exists).
+    let hub = sidecar::client(&state).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let goals = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        if let Some(g) = agents.iter().find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "goals"
+                && !a.is_terminal()
+                && a.phase != "idle"
+        }) {
+            break g.clone();
+        }
+        assert!(Instant::now() < deadline, "goals agent never became active");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        goals.budget["max_tokens"], 1_000_000,
+        "default goals budget (was 150k, too tight for larger decompositions): {}",
+        goals.budget
+    );
+
+    // A grant during the goals phase tops up the live goals agent immediately and is also
+    // queued so the planner spawned after decomposition receives it too.
+    let res = grant_run_tokens(&state, &run.id, 500_000).await.unwrap();
+    assert_eq!(res["added"], 500_000);
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["agent_grant"]["agent_id"], goals.id, "{res}");
+    assert_eq!(res["agent_grant"]["role"], "goals", "{res}");
+    assert_eq!(res["agent_grant"]["budget_before"], 1_000_000, "{res}");
+    assert_eq!(res["agent_grant"]["budget_after"], 1_500_000, "{res}");
+    assert_eq!(res["pending_grant"], 500_000, "{res}");
+    let msg = res["message"].as_str().unwrap_or("");
+    assert!(msg.contains("goals budget 1M → 1.50M"), "{msg}");
+    assert!(msg.contains("queued for the next planner"), "{msg}");
+    let after = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == goals.id)
+        .expect("goals agent still present");
+    assert_eq!(after.budget["max_tokens"], 1_500_000);
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_budget, 9_500_000);
+    assert_eq!(row.token_grant_pending, 500_000);
+
+    // When the goals agent finishes, the queued grant reaches the fresh planner (8M + 0.5M);
+    // the supervisor then aligns the planner tree to the run's 9.5M budget.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let planner = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        if let Some(p) = agents.iter().find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "planner"
+                && !a.is_terminal()
+                && a.budget["max_tokens"] == 9_500_000
+        }) {
+            break p.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "planner never received the queued grant + run-budget alignment: {agents:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(planner.budget["max_tokens"], 9_500_000);
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_grant_pending, 0, "queued grant consumed by the planner");
+    let events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "note" && e.message.contains("applied to goals budget")),
+        "goals-grant note missing from run events"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "note" && e.message.contains("planner tree budget aligned")),
+        "alignment note missing from run events"
+    );
+
+    // End the test quickly: cancel and wait for the supervisor to finalize.
+    supervisor::cancel(&state, &run.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
             break;
         }
         assert!(Instant::now() < deadline, "cancel did not finish: {cur:?}");

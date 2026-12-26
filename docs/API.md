@@ -171,7 +171,8 @@ grant limit 1,000,000,000 tokens):
 - **Active autonomous run**: the live planner's `max_tokens` is topped up in place via the hub's
   `POST /v1/agents/:id/budget` (`add_budget`; recorded as a `BudgetAdded` event, so it survives
   reloads); workers spawned afterwards carve their budgets from the planner's larger remaining
-  budget. If the planner has already failed, the request waits briefly for the supervisor to mark
+  budget, and the supervisor keeps the planner tree aligned to the run token budget. If the
+  planner has already failed, the request waits briefly for the supervisor to mark
   the run failed and then resumes it as below. If the run-level budget overrun had already started
   the supervisor's wrap-up grace window, the top-up cancels wrap-up and the run continues.
 - **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
@@ -205,6 +206,9 @@ planner context to those assets — an unscoped run sees the whole catalog), and
 `0`), the generated cluster's planner `max_children` is unlimited (`4294967295`), and new runs get
 `max_tool_calls = max_agents = worker_count = 0`. For autonomous runs **`0` means unlimited** for
 the remaining budgets; omitted budgets come from the persisted Settings (`agent_default_*`).
+The supervisor aligns the finite planner tree budget to the run token budget at planner spawn /
+reattach, and worker/reverse agents inherit from the planner tree by default (see **Agent budgets**
+below).
 `max_rounds` bounds the supervisor's `continue` re-prompts; `0` = keep re-prompting while
 goals/intents remain open (bounded by wall-clock/token budgets or operator cancel). Every agent
 type has subagent-net's built-in `search_history(pattern, page?)` enabled (full-conversation
@@ -252,15 +256,27 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `agent_goals_token_budget` | `150000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
-| `agent_planner_token_budget` | `8000000` | Planner tree token budget (workers' budgets are carved out of it) |
-| `agent_worker_token_budget` | `2000000` | Worker token budget |
-| `agent_reverse_token_budget` | `3000000` | Reverse-engineering worker (`loophole-reverse`) token budget |
+| `agent_goals_token_budget` | `1000000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`); a token grant during the goals phase also tops up the live goals agent |
+| `agent_planner_token_budget` | `8000000` | Planner tree token budget (a floor: at planner start the supervisor tops it up to at least the run token budget when that is finite; workers inherit from it) |
+| `agent_worker_token_budget` | `unlimited` (inherit) | Worker token budget; a number caps each worker (default = inherit from the planner tree) |
+| `agent_reverse_token_budget` | `unlimited` (inherit) | Reverse-engineering worker (`loophole-reverse`) token budget; a number caps each reverse worker (default = inherit from the planner tree) |
 | `agent_retester_token_budget` | `2000000` | Clean-room retester (`loophole-retester`) token budget |
 | `clean_room_retest` | `off` | Auto clean-room retest of confirmed findings: `off`, `high_critical`, or `all` |
 | `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
 | `agent_default_max_wall_secs` | `3600` | Default wall-clock cap (pause time included) |
 | `agent_default_max_rounds` | `12` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
+
+**Worker budget inheritance.** Worker and reverse agents have no fixed type cap by default: in
+the generated HCL their `max_tokens` is omitted, so subagent-net grants each spawned child at
+most half of the planner's remaining tree budget (reserved from the tree for the rest of the
+run). The supervisor tops the planner tree up to at least the run's `token_budget` when that
+budget is finite — at planner spawn and on restart reattach — so the whole run budget is
+spendable by the planner tree; the run token budget remains the hard cap across all agents.
+Operator "Add tokens" grants raise the run budget and the planner budget together. Set a finite
+`agent_worker_token_budget` / `agent_reverse_token_budget` to impose a per-type cap instead; the
+goals agent (1M default) and clean-room retester (2M default) are separate roots and do not
+inherit from the planner. `run_context.rules`, the supervisor prompt/context and the agent
+prompts explain the rule; the planner's `list_agents` shows live budgets, usage and reservations.
 
 There are **no subagent-spawn or tool-call limits**: the planner's `max_children` is always
 unlimited, and the former `agent_planner_max_children`, `agent_default_max_tool_calls` and

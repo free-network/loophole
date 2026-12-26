@@ -244,7 +244,7 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
 // Token budgets (per agent type; the workbench's run token budget is enforced
 // separately by the supervisor). The planner budget must be large enough to
 // reserve its workers' budgets out of it.
-pub const GOALS_MAX_TOKENS: u64 = 150_000;
+pub const GOALS_MAX_TOKENS: u64 = 1_000_000;
 pub const PLANNER_MAX_TOKENS: u64 = 8_000_000;
 pub const WORKER_MAX_TOKENS: u64 = 2_000_000;
 pub const REVERSE_MAX_TOKENS: u64 = 3_000_000;
@@ -962,10 +962,34 @@ mod tests {
         let o = HclOptions::from_state(&state);
         assert_eq!(o.goals_max_tokens, Some(GOALS_MAX_TOKENS));
         assert_eq!(o.planner_max_tokens, Some(PLANNER_MAX_TOKENS));
-        assert_eq!(o.worker_max_tokens, Some(WORKER_MAX_TOKENS));
-        assert_eq!(o.reverse_max_tokens, Some(REVERSE_MAX_TOKENS));
+        assert_eq!(
+            o.worker_max_tokens, None,
+            "workers inherit from the planner by default (max_tokens omitted, no 2M cap)"
+        );
+        assert_eq!(
+            o.reverse_max_tokens, None,
+            "reverse workers inherit from the planner by default (no 3M cap)"
+        );
         assert_eq!(o.retester_max_tokens, Some(RETESTER_MAX_TOKENS));
         assert_eq!(o.worker_count, u32::MAX, "no subagent-spawn limit by default");
+        // The generated HCL: worker/reverse budgets omit max_tokens (inherit),
+        // while the planner keeps its finite tree budget (the supervisor tops it
+        // up to the run token budget at spawn when that is larger).
+        let mut default_opts = o.clone();
+        let (_, prompts) = sample_opts();
+        default_opts.prompts_override = Some(prompts);
+        let default_hcl = generate(&default_opts).unwrap().hcl;
+        assert!(
+            default_hcl.contains(&format!(
+                "budget = {{ max_tokens = {}, max_depth = 1, max_children = 4294967295 }}",
+                PLANNER_MAX_TOKENS
+            )),
+            "planner keeps its finite tree budget"
+        );
+        assert!(
+            default_hcl.matches("budget = { max_depth = 0, max_children = 0 }").count() == 2,
+            "worker and reverse inherit/omit max_tokens by default:\n{default_hcl}"
+        );
 
         // Custom finite token budgets; max_children stays unlimited (no spawn cap).
         state.db.set_setting("agent_goals_token_budget", "111000").unwrap();
