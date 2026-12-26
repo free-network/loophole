@@ -1,0 +1,23 @@
+{
+  "label": "n02_replay_step0_pinnedTrue_at1000",
+  "contract": "board",
+  "wasm_blake3": "22ab1dd66e1128ccbe678b8a8203f39c9aebd06c6b45f12bef1a2c12a893ea36",
+  "params_blake3": "665e9418c03df5e004365aacf9c7b51e9de45fc6601fa53d4819ecefba7adfe9",
+  "output_state_len": 408,
+  "output_state_blake3": "18294bc7eaf473037444f6efb8df4dcfb29681450aec120b686fdefe248da5cc",
+  "output_state_sha256": "70bdc94610553c376100a0768d29fb1af9e43ef215aa6ffe70503afcd1779425",
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 174 bytes)",
+  "summary_json": {
+    "threads": {
+      "5555555555555555555555555555555555555555555555555555555555555555": 1
+    },
+    "removed": [],
+    "pins": {
+      "5555555555555555555555555555555555555555555555555555555555555555": 1000
+    },
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 174,
+  "summary_cbor_blake3": "fe78fa15445bd0959cb80d77b992642a0d4fa993d43f62fcdf4e94c92a014787"
+}

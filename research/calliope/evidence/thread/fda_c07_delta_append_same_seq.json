@@ -1,0 +1,107 @@
+{
+  "label": "fda_c07_delta_append_same_seq",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "11fcb982058590847d4085bb82fb3f4f5b1fd19442e98320238311d590c5479b",
+  "base_state_blake3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb",
+  "update_variant_index": 1,
+  "update_variant_name": "Delta",
+  "update_cbor_len": 133,
+  "update_cbor_blake3": "0258a4a69b39c0cc951b740d1be99a78f99baf338f9763a09d4fb30c9df75439",
+  "update_bincode_len": 153,
+  "update_bincode_blake3": "98bd64f295836f6dc2e13e4ec00a1c4b9915eea678b0e54ee609a862babd1fa1",
+  "update_bincode_hex_head": "0100000000000000010000008500000000000000a265706f73747381a8637365",
+  "update_result": "Ok(new_state 247 bytes)",
+  "output_state_len": 247,
+  "output_state_blake3": "7c495acc6238c5ee5a772a2f06351ea886cb9ba17de14d92941fd01341f7c9b2",
+  "output_state_sha256": "97b2ff3a26a718f08fa208eaca1d7597ee33da574c2c618b9dcc0e186eb6965c",
+  "output_state_json": {
+    "posts": [
+      {
+        "seq": 4294967296,
+        "nonce": [
+          85,
+          85,
+          85,
+          85,
+          85,
+          85,
+          85,
+          85
+        ],
+        "kind": 1,
+        "name": "user",
+        "trip": null,
+        "body": "same seq different post",
+        "image": null,
+        "created_ms": 1700000005000
+      },
+      {
+        "seq": 4294967296,
+        "nonce": [
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51
+        ],
+        "kind": 1,
+        "name": "attacker",
+        "trip": null,
+        "body": "seq ceiling freeze",
+        "image": null,
+        "created_ms": 1700000003000
+      }
+    ],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 95 bytes)",
+  "summary_json": {
+    "post_ids": [
+      [
+        61,
+        116,
+        63,
+        9,
+        155,
+        128,
+        182,
+        206,
+        105,
+        237,
+        155,
+        197,
+        93,
+        27,
+        202,
+        84
+      ],
+      [
+        117,
+        240,
+        223,
+        198,
+        184,
+        4,
+        220,
+        16,
+        47,
+        103,
+        195,
+        7,
+        76,
+        219,
+        70,
+        135
+      ]
+    ],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 95,
+  "summary_cbor_blake3": "d88a3ed8dcffbd0b588c126e8bd5bb7622301303f8be124a1e2ef727380f2983"
+}

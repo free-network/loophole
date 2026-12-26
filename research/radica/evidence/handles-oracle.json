@@ -1,0 +1,418 @@
+{
+  "title": "Radica @handle oracle: attacker-chosen claim timestamps defeat the TASK-060 backdating mitigation",
+  "real_modules": {
+    "planner": "/home/maciej/radica/shared/handles.js planHandleAttestations",
+    "fold": "/home/maciej/radica/shared/handles.js foldHandles",
+    "verifier": "/home/maciej/radica/attester/src/core.js verifyLogEntry",
+    "wasm": "/home/maciej/radica/ui/src/wasm/log.wasm"
+  },
+  "constants": {
+    "APP": "/v1/contract/web/Ex88TLL48HQPA6CuYQuhc2zKFjcEdUeHbreNBrfVL2Sw/",
+    "ATTESTER_PK": "f1701795fa6b4a2e367ce09980a82c8f896a7a00a413f863502838789acb0830",
+    "HANDLE_ISSUERS": [
+      "464b576da4cc5bcf31febd41a863ac251d04024c19f1786b24ca6620a0cce53b",
+      "f1701795fa6b4a2e367ce09980a82c8f896a7a00a413f863502838789acb0830"
+    ],
+    "MAX_SKEW_MS": 600000,
+    "POW_BITS": 12,
+    "HANDLE": "alice",
+    "T": 1700000000000
+  },
+  "keys": {
+    "victim": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "attacker": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "attackerLow": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+    "attackerLowBeforeVictim": true
+  },
+  "cases": [
+    {
+      "name": "A_bootstrap_ts1",
+      "state_before": {
+        "bootstrapped": false,
+        "firstSeen": {}
+      },
+      "now": 1700000005000,
+      "entries": [
+        {
+          "author": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "1babd90654c82afc334d4fd404ca50b8db1db1c71645934c5e9f303b022c826b5344fc927e23cbdb97aa159de80548e454275327ee5700e837ff6612e4f5d805",
+          "v": 2,
+          "nonce": 14634
+        },
+        {
+          "author": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+          "v": 2,
+          "nonce": 1775
+        }
+      ],
+      "planner": {
+        "toPublish": [
+          {
+            "type": "handle_attest",
+            "owner": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+            "handle": "alice",
+            "claim_ts": 1,
+            "claim_sig": "1babd90654c82afc334d4fd404ca50b8db1db1c71645934c5e9f303b022c826b5344fc927e23cbdb97aa159de80548e454275327ee5700e837ff6612e4f5d805",
+            "observed_at": 1
+          }
+        ],
+        "nextState": {
+          "bootstrapped": true,
+          "firstSeen": {
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0:1babd90654c82afc334d4fd404ca50b8db1db1c71645934c5e9f303b022c826b5344fc927e23cbdb97aa159de80548e454275327ee5700e837ff6612e4f5d805": 1,
+            "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737:ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302": 1700000000000
+          }
+        }
+      },
+      "wasm": {
+        "claims_state_valid": true,
+        "claims_plus_attestation_state_valid": true,
+        "pre_raw": "0000000000000000",
+        "post_raw": "0000000000000000"
+      },
+      "fold_after_oracle_attestation": {
+        "byHandle": {
+          "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+        },
+        "byPubkey": {
+          "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0": "alice"
+        },
+        "attested": [
+          "alice"
+        ]
+      },
+      "handleOwnerAfterAttestation": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "tier2_before_attestation": {
+        "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+      },
+      "verdict": {
+        "expected": "attacker wins (ts=1 trusted at bootstrap: firstSeen = min(claim.ts, now) = 1)",
+        "attackerWins": true,
+        "victimWins": false
+      }
+    },
+    {
+      "name": "B_post_bootstrap_ts_victim_minus_1",
+      "state_before": {
+        "bootstrapped": true,
+        "firstSeen": {}
+      },
+      "now": 1700000005000,
+      "entries": [
+        {
+          "author": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1699999999999,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ddd3a5e044f940a809f9f9f6bc2c4010ef3bd98f41a6d2ed81860223bcc4016c7b6209ba692698447eaf4af96c8f4c33543416d727f145aab0ced09ef3dc070b",
+          "v": 2,
+          "nonce": 3170
+        },
+        {
+          "author": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+          "v": 2,
+          "nonce": 1775
+        }
+      ],
+      "planner": {
+        "toPublish": [
+          {
+            "type": "handle_attest",
+            "owner": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+            "handle": "alice",
+            "claim_ts": 1699999999999,
+            "claim_sig": "ddd3a5e044f940a809f9f9f6bc2c4010ef3bd98f41a6d2ed81860223bcc4016c7b6209ba692698447eaf4af96c8f4c33543416d727f145aab0ced09ef3dc070b",
+            "observed_at": 1700000005000
+          }
+        ],
+        "nextState": {
+          "bootstrapped": true,
+          "firstSeen": {
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0:ddd3a5e044f940a809f9f9f6bc2c4010ef3bd98f41a6d2ed81860223bcc4016c7b6209ba692698447eaf4af96c8f4c33543416d727f145aab0ced09ef3dc070b": 1700000005000,
+            "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737:ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302": 1700000005000
+          }
+        }
+      },
+      "wasm": {
+        "claims_state_valid": true,
+        "claims_plus_attestation_state_valid": true,
+        "pre_raw": "0000000000000000",
+        "post_raw": "0000000000000000"
+      },
+      "fold_after_oracle_attestation": {
+        "byHandle": {
+          "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+        },
+        "byPubkey": {
+          "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0": "alice"
+        },
+        "attested": [
+          "alice"
+        ]
+      },
+      "handleOwnerAfterAttestation": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "tier2_before_attestation": {
+        "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+      },
+      "verdict": {
+        "expected": "attacker wins: effectiveTs = T-1 (inside +/-10min window) < victim T; clamping only rejects ts < seenAt-10min",
+        "attackerWins": true,
+        "victimWins": false
+      }
+    },
+    {
+      "name": "C_post_bootstrap_equal_ts_low_key",
+      "state_before": {
+        "bootstrapped": true,
+        "firstSeen": {}
+      },
+      "now": 1700000005000,
+      "entries": [
+        {
+          "author": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "83f792de2e330a51c45a34189c127292da05adbf36785bf9b33041fc6e77b6574d942d9bdfa62910d63cac6fc462f962c7ad1e1af66976dbb96716a5d0b9560e",
+          "v": 2,
+          "nonce": 1053
+        },
+        {
+          "author": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+          "v": 2,
+          "nonce": 1775
+        }
+      ],
+      "planner": {
+        "toPublish": [
+          {
+            "type": "handle_attest",
+            "owner": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+            "handle": "alice",
+            "claim_ts": 1700000000000,
+            "claim_sig": "83f792de2e330a51c45a34189c127292da05adbf36785bf9b33041fc6e77b6574d942d9bdfa62910d63cac6fc462f962c7ad1e1af66976dbb96716a5d0b9560e",
+            "observed_at": 1700000005000
+          }
+        ],
+        "nextState": {
+          "bootstrapped": true,
+          "firstSeen": {
+            "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d:83f792de2e330a51c45a34189c127292da05adbf36785bf9b33041fc6e77b6574d942d9bdfa62910d63cac6fc462f962c7ad1e1af66976dbb96716a5d0b9560e": 1700000005000,
+            "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737:ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302": 1700000005000
+          }
+        }
+      },
+      "wasm": {
+        "claims_state_valid": true,
+        "claims_plus_attestation_state_valid": true,
+        "pre_raw": "0000000000000000",
+        "post_raw": "0000000000000000"
+      },
+      "fold_after_oracle_attestation": {
+        "byHandle": {
+          "alice": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d"
+        },
+        "byPubkey": {
+          "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d": "alice"
+        },
+        "attested": [
+          "alice"
+        ]
+      },
+      "handleOwnerAfterAttestation": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+      "tier2_before_attestation": {
+        "alice": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d"
+      },
+      "verdict": {
+        "expected": "attackerLow wins the effectiveTs tie via sort key cmp(owner+id) (grindable key)",
+        "attackerWins": true,
+        "victimWins": false
+      }
+    },
+    {
+      "name": "D_control_post_bootstrap_ts1",
+      "state_before": {
+        "bootstrapped": true,
+        "firstSeen": {}
+      },
+      "now": 1700000005000,
+      "entries": [
+        {
+          "author": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "1babd90654c82afc334d4fd404ca50b8db1db1c71645934c5e9f303b022c826b5344fc927e23cbdb97aa159de80548e454275327ee5700e837ff6612e4f5d805",
+          "v": 2,
+          "nonce": 14634
+        },
+        {
+          "author": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+          "v": 2,
+          "nonce": 1775
+        }
+      ],
+      "planner": {
+        "toPublish": [
+          {
+            "type": "handle_attest",
+            "owner": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+            "handle": "alice",
+            "claim_ts": 1700000000000,
+            "claim_sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+            "observed_at": 1700000005000
+          }
+        ],
+        "nextState": {
+          "bootstrapped": true,
+          "firstSeen": {
+            "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0:1babd90654c82afc334d4fd404ca50b8db1db1c71645934c5e9f303b022c826b5344fc927e23cbdb97aa159de80548e454275327ee5700e837ff6612e4f5d805": 1700000005000,
+            "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737:ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302": 1700000005000
+          }
+        }
+      },
+      "wasm": {
+        "claims_state_valid": true,
+        "claims_plus_attestation_state_valid": true,
+        "pre_raw": "0000000000000000",
+        "post_raw": "0000000000000000"
+      },
+      "fold_after_oracle_attestation": {
+        "byHandle": {
+          "alice": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+        },
+        "byPubkey": {
+          "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737": "alice"
+        },
+        "attested": [
+          "alice"
+        ]
+      },
+      "handleOwnerAfterAttestation": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "tier2_before_attestation": {
+        "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+      },
+      "verdict": {
+        "expected": "victim wins (the only case TASK-060 clamping handles): ts=1 clamps to seenAt > victim.ts",
+        "attackerWins": false,
+        "victimWins": true
+      }
+    },
+    {
+      "name": "E_post_bootstrap_stale_claims_tie",
+      "state_before": {
+        "bootstrapped": true,
+        "firstSeen": {}
+      },
+      "now": 1700000660000,
+      "entries": [
+        {
+          "author": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "e5712932ff9d712b011e1ad87c9161ba791d7ec037c5ec3d64c821233a9e2695d7263edc5f4f8324c8b29b1e731cd329a7bbe20eb0b72c020be82c03dcd2f401",
+          "v": 2,
+          "nonce": 2772
+        },
+        {
+          "author": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "id": "handle_claim:c6b901ffd2eb17a57c3df5a4",
+          "ts": 1700000000000,
+          "body": "{\"type\":\"handle_claim\",\"handle\":\"alice\"}",
+          "sig": "ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302",
+          "v": 2,
+          "nonce": 1775
+        }
+      ],
+      "planner": {
+        "toPublish": [
+          {
+            "type": "handle_attest",
+            "owner": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+            "handle": "alice",
+            "claim_ts": 1,
+            "claim_sig": "e5712932ff9d712b011e1ad87c9161ba791d7ec037c5ec3d64c821233a9e2695d7263edc5f4f8324c8b29b1e731cd329a7bbe20eb0b72c020be82c03dcd2f401",
+            "observed_at": 1700000660000
+          }
+        ],
+        "nextState": {
+          "bootstrapped": true,
+          "firstSeen": {
+            "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d:e5712932ff9d712b011e1ad87c9161ba791d7ec037c5ec3d64c821233a9e2695d7263edc5f4f8324c8b29b1e731cd329a7bbe20eb0b72c020be82c03dcd2f401": 1700000660000,
+            "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737:ab36c4cfa657ecb1742ab4371b5f654c37c1697ca07dc170dc92efa7560c8857246c1b51baa25255f7b0bda0ac571231fb2e68fe8fe1ee1506b8a6799f764302": 1700000660000
+          }
+        }
+      },
+      "wasm": {
+        "claims_state_valid": true,
+        "claims_plus_attestation_state_valid": true,
+        "pre_raw": "0000000000000000",
+        "post_raw": "0000000000000000"
+      },
+      "fold_after_oracle_attestation": {
+        "byHandle": {
+          "alice": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d"
+        },
+        "byPubkey": {
+          "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d": "alice"
+        },
+        "attested": [
+          "alice"
+        ]
+      },
+      "handleOwnerAfterAttestation": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d",
+      "tier2_before_attestation": {
+        "alice": "63e74f168c46008415ce28acdb662d5c63809c2c4c4b01e73642865ec6efab2d"
+      },
+      "verdict": {
+        "expected": "attackerLow wins: both clamp to seenAt and tie; attacker-controlled owner key breaks tie",
+        "attackerWins": true,
+        "victimWins": false
+      }
+    }
+  ],
+  "caseF_default_issuers_unverified": {
+    "planner_toPublish": [
+      {
+        "type": "handle_attest",
+        "owner": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+        "handle": "alice",
+        "claim_ts": 1699999999999,
+        "claim_sig": "ddd3a5e044f940a809f9f9f6bc2c4010ef3bd98f41a6d2ed81860223bcc4016c7b6209ba692698447eaf4af96c8f4c33543416d727f145aab0ced09ef3dc070b",
+        "observed_at": 1700000005000
+      }
+    ],
+    "fold_byHandle_with_unverifiable_attestation": {
+      "alice": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0"
+    },
+    "verifyLogEntry_accepts_attestation": false,
+    "note": "foldHandles trusts the attestation's author field and claim_sig without checking sig/PoW. On the shipped paths LogStore.take / attester verifyLogEntry verify entries first, and log-contract check rejects the forged entry, so this is defense-in-depth only (no remote bypass found)."
+  },
+  "summary": {
+    "bootstrap_ts1_still_exploitable": true,
+    "post_bootstrap_ts1_same_poll": "mitigated (victim wins)",
+    "post_bootstrap_in_window_backdate": true,
+    "post_bootstrap_equal_ts_tie": true,
+    "post_bootstrap_stale_tie": true
+  }
+}

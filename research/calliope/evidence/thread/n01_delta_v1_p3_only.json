@@ -1,0 +1,144 @@
+{
+  "label": "n01_delta_v1_p3_only",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "4dac1b6d6399f5f3f9ca97335a3f16eaa49ce3a86b0fdee63a14492cb441ba11",
+  "base_state_blake3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+  "update_variant_index": 1,
+  "update_variant_name": "Delta",
+  "update_cbor_len": 95,
+  "update_cbor_blake3": "da22c9cb48d53f9942d96701bf1df9a2bc012b9e1b2f9cd47ee914db37e82f4f",
+  "update_bincode_len": 115,
+  "update_bincode_blake3": "3b057b46e1d5772d46f95ba166516b0a7524eaa3d1ac4455c887dd03d0317575",
+  "update_bincode_hex_head": "0100000000000000010000005f00000000000000a265706f73747381a8637365",
+  "update_result": "Ok(new_state 245 bytes)",
+  "output_state_len": 245,
+  "output_state_blake3": "0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96",
+  "output_state_sha256": "cb72335d5cf7611e8d00e4d2dddb3343bde4fb399b3979b661ed50a4b0b62e51",
+  "output_state_json": {
+    "posts": [
+      {
+        "seq": 1,
+        "nonce": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "kind": 1,
+        "name": "u",
+        "trip": null,
+        "body": "post one",
+        "image": null,
+        "created_ms": 1000
+      },
+      {
+        "seq": 2,
+        "nonce": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "kind": 1,
+        "name": "u",
+        "trip": null,
+        "body": "post two",
+        "image": null,
+        "created_ms": 1000
+      },
+      {
+        "seq": 3,
+        "nonce": [
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "kind": 1,
+        "name": "u",
+        "trip": null,
+        "body": "post three",
+        "image": null,
+        "created_ms": 1000
+      }
+    ],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 124 bytes)",
+  "summary_json": {
+    "post_ids": [
+      [
+        3,
+        63,
+        154,
+        160,
+        155,
+        231,
+        106,
+        109,
+        38,
+        204,
+        154,
+        15,
+        158,
+        112,
+        179,
+        120
+      ],
+      [
+        104,
+        103,
+        17,
+        12,
+        132,
+        62,
+        9,
+        108,
+        252,
+        237,
+        246,
+        188,
+        2,
+        13,
+        126,
+        201
+      ],
+      [
+        244,
+        210,
+        246,
+        87,
+        215,
+        33,
+        111,
+        114,
+        64,
+        73,
+        15,
+        205,
+        129,
+        201,
+        154,
+        228
+      ]
+    ],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 124,
+  "summary_cbor_blake3": "03cd74b87b62bd6deba5eabd895eba3736bd19034df0422905f906dbba07539d"
+}

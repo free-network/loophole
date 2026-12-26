@@ -1,0 +1,70 @@
+{
+  "label": "fda_c07_delta_append_2pow32_plus1",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "11fcb982058590847d4085bb82fb3f4f5b1fd19442e98320238311d590c5479b",
+  "base_state_blake3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb",
+  "update_variant_index": 1,
+  "update_variant_name": "Delta",
+  "update_cbor_len": 126,
+  "update_cbor_blake3": "35bc904ae35cbb2271a2ae86c8be2a106ecfe4671479f8df7e1834d49067f9fa",
+  "update_bincode_len": 146,
+  "update_bincode_blake3": "ed773071dcc7d6789518021fc848e35b8b13686310a43a36cc294f8a6d0557c4",
+  "update_bincode_hex_head": "0100000000000000010000007e00000000000000a265706f73747381a8637365",
+  "update_result": "Ok(new_state 132 bytes)",
+  "output_state_len": 132,
+  "output_state_blake3": "a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb",
+  "output_state_sha256": "786539cb8ee96ec01231d0d1d3664d6489c7975d7e1c36537cffc995ac50216c",
+  "output_state_json": {
+    "posts": [
+      {
+        "seq": 4294967296,
+        "nonce": [
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51,
+          51
+        ],
+        "kind": 1,
+        "name": "attacker",
+        "trip": null,
+        "body": "seq ceiling freeze",
+        "image": null,
+        "created_ms": 1700000003000
+      }
+    ],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 63 bytes)",
+  "summary_json": {
+    "post_ids": [
+      [
+        117,
+        240,
+        223,
+        198,
+        184,
+        4,
+        220,
+        16,
+        47,
+        103,
+        195,
+        7,
+        76,
+        219,
+        70,
+        135
+      ]
+    ],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 63,
+  "summary_cbor_blake3": "57e9f3cdade25234c00112a038cba3ffc9e2f6690e9a34f52212dd0dc1a00023"
+}

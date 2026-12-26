@@ -1,0 +1,107 @@
+{
+  "label": "n01_state_v0_zero_sig_removal",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "4dac1b6d6399f5f3f9ca97335a3f16eaa49ce3a86b0fdee63a14492cb441ba11",
+  "base_state_blake3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+  "update_variant_index": 0,
+  "update_variant_name": "State",
+  "update_cbor_len": 142,
+  "update_cbor_blake3": "56f7704e92caa5b321a1a2804f751830789484c204ed9c91994eebd772280af0",
+  "update_bincode_len": 162,
+  "update_bincode_blake3": "35ecdcae9bb0a7432ed7887b5a3a4c9b7004f76e9ebf28079ee0ed83593f356c",
+  "update_bincode_hex_head": "0100000000000000000000008e00000000000000a265706f737473806872656d",
+  "update_result": "Ok(new_state 168 bytes)",
+  "output_state_len": 168,
+  "output_state_blake3": "8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1",
+  "output_state_sha256": "dce655b1bfec9bcebe8239b421f6f9eeaa4a91e20934c6bcef096c374c862e70",
+  "output_state_json": {
+    "posts": [
+      {
+        "seq": 1,
+        "nonce": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "kind": 1,
+        "name": "u",
+        "trip": null,
+        "body": "post one",
+        "image": null,
+        "created_ms": 1000
+      },
+      {
+        "seq": 2,
+        "nonce": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "kind": 1,
+        "name": "u",
+        "trip": null,
+        "body": "post two",
+        "image": null,
+        "created_ms": 1000
+      }
+    ],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 92 bytes)",
+  "summary_json": {
+    "post_ids": [
+      [
+        3,
+        63,
+        154,
+        160,
+        155,
+        231,
+        106,
+        109,
+        38,
+        204,
+        154,
+        15,
+        158,
+        112,
+        179,
+        120
+      ],
+      [
+        104,
+        103,
+        17,
+        12,
+        132,
+        62,
+        9,
+        108,
+        252,
+        237,
+        246,
+        188,
+        2,
+        13,
+        126,
+        201
+      ]
+    ],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 92,
+  "summary_cbor_blake3": "fb8e244e7ec56fd5fa1825cc0d99d2eae06221c8d9b93270519edcf906feb23d"
+}

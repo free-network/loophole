@@ -1,0 +1,120 @@
+---
+name: artex-pipeline-usage
+description: "Invoke this skill when planning and operating freenet-artex agentic runs: choosing deterministic or LLM planning, scoping vector_ids and a testnet, watching intents and agent events, and using pause/resume/cancel/fork and budgets safely."
+category: workflow
+tags: [pipeline, runs, agents, intents, events, planner, orchestration]
+vector_ids: []
+version: "1.0.0"
+updated_at: 2026-12-26
+---
+
+# ARTeX Pipeline Usage
+
+freenet-artex borrows ARTeX's execution pipeline: a goal is planned into intents, workers execute intents
+(usually one attack vector on one instance), and every step emits an event. Findings, facts and the dual
+graph are projections of those events and of the evidence store.
+
+## When to use
+
+- You want to sweep several vectors in one run instead of calling `POST /api/vectors/:id/run` per vector.
+- You need to pause, resume, fork or cancel an in-flight investigation, or inspect why a run stopped.
+- You are driving the pipeline from the API/MCP/UI rather than the CLI demo.
+
+## Concepts
+
+`Run = {id, goal, status, planner, target_testnet_id?, target_instance_id?, vector_ids[], autonomy,
+max_steps, steps_used, token_budget, tokens_used, worker_count, scope[], parent_run_id?, model?}`.
+`Intent` is a proposed unit of work linked to a vector; `Agent` is a planner or worker (`role`,
+`current_intent_id`, `parent_agent_id`); `AgentEvent` kinds include `spawned`, `plan`, `inbox`,
+`tool_call`, `tool_result`, `fact`, `finding`, `pause_requested`, `resumed`, `note`, `completed`, `failed`,
+`cancelled`. Agent state is event-sourced; replaying the event log reconstructs it.
+
+`autonomy` is `full | destructive_only | ask`; destructive vectors may be gated by policy. `planner` is
+`auto | deterministic | llm`; deterministic maps the goal to intents (one per selected vector) and is the
+right choice for reproducible sweeps. LLM mode requires an OpenAI-compatible endpoint configured through
+settings (`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_API_KEY`, `ARTEX_LLM_MODEL`).
+
+## End-to-end run
+
+```bash
+BASE=http://127.0.0.1:8787
+# 1. healthy testnet + imported/existing instance (see freenet-testnet-harness)
+TN=$(curl -s $BASE/api/testnets | jq -r '.[] | select(.status=="running") | .id' | head -1)
+# 2. create the run (async)
+curl -s -X POST $BASE/api/runs -H 'content-type: application/json' -d '{
+  "goal":"Prove Calliope thread cap eviction and board metadata hijack on an isolated testnet",
+  "target_testnet_id":"'$TN'",
+  "vector_ids":["calliope.thread-cap-eviction","calliope.board-metadata-spoof"],
+  "planner":"deterministic","autonomy":"full","worker_count":2,"max_steps":32
+}' | jq '.id'
+RUN=run_...   # from the response
+
+# CLI equivalent
+freenet-artex run start "Prove Calliope thread cap eviction" --testnet "$TN" \
+  --vectors calliope.thread-cap-eviction,calliope.board-metadata-spoof \
+  --planner deterministic --workers 2 --max-steps 32
+
+# 3. watch
+curl -s $BASE/api/runs/$RUN | jq '{run:.run.status, intents:[.intents[]|{id,vector_id,status,error}],
+  findings:[.findings[]|{code,title,status,confidence}], events:(.events|length)}'
+curl -s "$BASE/api/runs/$RUN/events?after=0" | jq '.[] | {seq,kind,agent_id,message}'
+curl -sN "$BASE/api/events?run_id=$RUN"            # live SSE stream
+curl -s $BASE/api/runs/$RUN/transcript | jq        # per-agent event transcript
+
+# 4. control (as needed)
+curl -s -X POST $BASE/api/runs/$RUN/pause
+curl -s -X POST $BASE/api/runs/$RUN/resume
+curl -s -X POST $BASE/api/runs/$RUN/cancel
+curl -s -X POST $BASE/api/runs/$RUN/fork -H 'content-type: application/json' \
+  -d '{"vector_ids":["radica.handle-backdate"],"target_testnet_id":"'$TN'"}'
+# CLI: freenet-artex run pause|resume|cancel|fork $RUN
+
+# 5. results -> triage -> report
+curl -s "$BASE/api/findings?run_id=$RUN" | jq -r '.[] | [.code,.severity,.status,.confidence,.title] | @tsv'
+curl -s -X POST $BASE/api/reports -H 'content-type: application/json' \
+  -d '{"run_id":"'$RUN'","format":"md","title":"Freenet vector sweep"}' | jq
+```
+
+Single-vector synchronous runs are simpler for one-off proofs: `POST /api/vectors/<id>/run` (or
+`freenet-artex vector run <id>`) creates a single-intent run, executes it, and returns `RunDetail` plus
+`{finding, result}`. `freenet-artex demo --gateways 1 --peers 2 [--vectors ...]` starts a testnet, runs all
+implemented non-control vectors, prints findings and writes a report; `--serve` keeps the server up.
+
+## Expected outcomes and failure modes
+
+- A completed sweep shows intents `done` with results, findings linked to evidence, and `run.status`
+  `completed`. `failed` carries `run.error`; `cancelled` leaves partial projections.
+- A goal with no matching vectors or an unknown `vector_ids` entry should be rejected or produce no
+  intents — inspect the plan event before assuming coverage.
+- Budget exhaustion (`max_steps`, `token_budget`) can leave intents `pending`/`skipped`; raise the budget
+  or run the remaining vectors individually.
+- A worker failure on one vector does not invalidate the others; check each intent's status and error.
+
+## Evidence checklist
+
+- [ ] Run id, creation request (`goal`, `vector_ids`, `planner`, `autonomy`, budgets), testnet id.
+- [ ] Plan intents and per-intent vector/instance binding; event log (`GET /api/runs/<id>/events`).
+- [ ] Findings and evidence ids produced by the run; any skipped/failed intents with reasons.
+- [ ] For forks: parent run id and what changed (`goal`/`vector_ids`/target).
+- [ ] Report id/hash when generated from the run.
+
+## Pitfalls
+
+- **No running testnet:** runs need a target; start one first. Don't create a run against a stopped testnet
+  and read failures as vector results.
+- **Destructive vectors share state:** a board cap flood destroys the board state that a metadata or
+  equal-bump vector needs. Run those on separate instances (or restore from a snapshot) rather than
+  assuming per-vector isolation inside one instance.
+- **Cancel is not rollback:** contracts already updated on the testnet stay updated; start a fresh testnet
+  or instance for a clean rerun.
+- **Pause is cooperative:** in-flight work can finish; wait for the pause event/status before assuming
+  quiescence.
+- **LLM planner drift:** for audit reproducibility prefer `deterministic`; record `model` and planner when
+  LLM mode is used.
+- **Stale run views:** findings/evidence are projections; refresh `GET /api/runs/:id` after the run
+  reaches a terminal status.
+
+## Related
+
+`mcp-and-api-driving`, `freenet-testnet-harness`, `freenet-vector-catalog`, `evidence-and-findings`,
+`exploit-report-authoring`.

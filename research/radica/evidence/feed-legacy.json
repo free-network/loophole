@@ -1,0 +1,125 @@
+{
+  "title": "Radica feed contract: legacy (v == None) record handling",
+  "wasm": "/home/maciej/radica/ui/src/wasm/contract.wasm",
+  "checks": {
+    "profile": {
+      "legacy_v2_no_enc_pub_validate": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "legacy_v3_with_enc_pub_validate": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "legacy_v3_tampered_enc_pub_validate": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "v4_validate": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "v4_tampered_enc_pub_validate": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "client_verifyFeedProfile": {
+        "legacy_v2": false,
+        "legacy_v3": true,
+        "legacy_v3_tampered_enc_pub": false,
+        "v4_tampered_enc_pub": false
+      },
+      "wasm_profile_tags": [
+        "radica/profile/v3:",
+        "thoughtmomenteventunknown post categorypost idmediapost fieldpost id or author does not matchradica/delete/v3radica/comment/v3radica/profile/v4comment idcommentcomment key or post id does not matchradica/following/v3display nameavatarencryption keystate too largetoo many posts"
+      ],
+      "note": "contract/src/lib.rs:28 documents legacy profile as `radica/profile/v2` without enc_pub, but the code (line 264), the client (ui/src/crypto.ts:190-199) and the deployed wasm all use `radica/profile/v3:...:<enc_pub>:<updated_at>` and enc_pub is covered by the signature. A real historical v2 record is now rejected by the deployed wasm (records-compat gap, no unsigned-field exploit)."
+    },
+    "cross_feed": {
+      "validate_victim_feed_with_victim_legacy_comment": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "validate_attacker_feed_with_REPLAYED_victim_legacy_comment": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "validate_attacker_feed_with_REPLAYED_thirdparty_legacy_comment": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "validate_attacker_feed_with_v3_comment_from_victim_feed_CONTROL": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "validate_attacker_feed_with_v3_comment_on_own_feed_CONTROL": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "validate_attacker_feed_with_legacy_like_from_victim_feed_CONTROL": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "client_verifyFeedComment_on_replayed_legacy": true,
+      "client_verifyFeedComment_v3_under_wrong_owner": false,
+      "note": "legacy comment message = `radica/comment/v2:<id>:<post_id>:<author>:<text>:<timestamp>`; no owner, no PoW. v3 (`radica/comment/v3`) includes owner. Legacy likes include owner."
+    },
+    "pow_bypass": {
+      "fresh_legacy_comment_no_pow_validate": {
+        "valid": true,
+        "raw": "0000000000000000"
+      },
+      "fresh_v3_comment_without_12bit_pow_validate": {
+        "valid": false,
+        "raw": "0000000001000000"
+      },
+      "note": "Any NEW entry can just omit `v`: check() uses the legacy message and skips the 12-bit BLAKE3 PoW entirely. Only v3 comments/likes pay proof of work."
+    },
+    "node": {
+      "feedY_key": "7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6",
+      "feedZ_key": "CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc",
+      "putY": {
+        "status": 0,
+        "key_printed": "7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6",
+        "stdout": "  2026-12-26T11:01:11.016719Z  INFO fdev::commands: Contract updated successfully, response_key: 7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6\n    at crates/fdev/src/commands.rs:329"
+      },
+      "putZ": {
+        "status": 0,
+        "key_printed": "CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc",
+        "stdout": "  2026-12-26T11:01:11.092366Z  INFO fdev::commands: Contract updated successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:329"
+      },
+      "y_has_victim_comment": true,
+      "z_before": "fetched",
+      "update_replay_legacy": {
+        "status": 0,
+        "stdout": "\n  2026-12-26T11:01:11.285212Z  INFO fdev::commands: Contract updated successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, summary_bytes: 110\n    at crates/fdev/src/commands.rs:482",
+        "stderr": ""
+      },
+      "z_after_replay_has_victim_comment": true,
+      "z_after_replay_comment": {
+        "id": "c1",
+        "post_id": "p1",
+        "author": "db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d",
+        "text": "I do NOT endorse this",
+        "timestamp": 1700000000001,
+        "sig": "1116708adbc2c57058b7b6620fa7ac68988f1094c6968234ea1c84cec56b17f63a22351cc29ba6c6bc1c019d8530b2e9ca2713237e158116dc8fb3aca85cc700"
+      },
+      "z_before_len": 536,
+      "update_replay_v3_control": {
+        "status": 1,
+        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:01:11.400881Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
+        "stderr": "Error: Failed to receive response: client error: update error for contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, reason: execution error: not enough proof of work"
+      },
+      "z_after_v3_control_has_comment": false,
+      "update_replay_legacy_like_control": {
+        "status": 1,
+        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:01:11.521751Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
+        "stderr": "Error: Failed to receive response: client error: update error for contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, reason: execution error: bad signature"
+      },
+      "z_after_like_control_has_like": false,
+      "state_hashes": {
+        "z_after_replay_sha256": "2905402a7089d24aa23fd86b43464b6834ba31c6cd73732f25ca1efec73486d5"
+      }
+    }
+  }
+}
