@@ -598,3 +598,66 @@ its token budget — a note that the run will be resumed with a fresh planner. B
 - Preserved data: 20 runs, 33 confirmed findings (32 earlier + `PROV-C-01`), 13 assets, 31 vectors
   (30 built-in + `custom.prov-c-01`), 31 skills; 56/56 agent tools. No live runs were started or
   resumed by this work; the failed freehole run and all earlier history remain intact.
+
+## 11. Follow-up (same day): native steer composer below the transcript
+
+Steering used to open a browser `window.prompt` from the header **Steer** button (no visible
+history, no target choice, no feedback if delivery failed). It is now a first-class part of the
+run page.
+
+### 11.1 What changed
+
+- **Composer below the transcript** (`#run-agents-panel`, after the transcript footer): a
+  “Steer this run” box with a **Send to** select (default **Planner (default)**, plus every run
+  agent as `role · short-id (status)`, refreshed as agents spawn/change state), a native
+  `<textarea>` (Enter sends, Shift+Enter adds a newline, IME composition is respected), a
+  **Send** button (disabled while empty/sending/terminal), an inline hint and a status/error
+  feedback line. Typed text and the chosen target survive the 1.7 s/SSE re-renders (only the
+  option list and enabled state are refreshed).
+- **Delivery + feedback**: `POST /api/runs/:id/steer {message, agent_id?}`; the response message
+  (`steer message sent to agent <id>`) is shown inline and as a toast; the textarea clears, the
+  transcript refreshes (the hub mirror records the message as a `USER MESSAGE` in the agent's
+  conversation), and failures show inline in red instead of a toast only. The API and
+  `supervisor::steer` are unchanged (no backend changes).
+- **Header Steer button** now switches to the Transcript tab, scrolls to the composer and focuses
+  the textarea (and shows a short hint when the box is empty). `window.prompt` is gone from the
+  web app.
+- **States**: `autonomous` runs only (hidden for vector runs); disabled with
+  “This run has finished — steering is unavailable.” on completed/failed/cancelled runs; the
+  header Steer button remains hidden on terminal runs (as before).
+- **Files**: `web/app.js` (composer markup, `renderSteerBox`, `setSteerFeedback`, `sendSteer`,
+  event listeners, header action), `web/style.css` (steer composer styles), README and
+  `docs/UI.md` updated.
+
+### 11.2 Verification
+
+- **Live UI, read-only** (Playwright, `http://127.0.0.1:8787`, binary 20:57:20):
+  - `run_6cf62cb420f0` (autonomous, failed on its token budget): Transcript tab shows the
+    composer visibly **below** the transcript (verified in DOM order and geometry), textarea,
+    target select and Send all disabled, hint/placeholder “This run has finished — steering is
+    unavailable.”, no header Steer button; screenshot `/tmp/live-steer-terminal.png`.
+  - `run_7feeaab89d58` (autonomous, failed on tool-call budget): same disabled composer.
+  - `run_c10b73901963` (vector run): composer hidden, no header Steer button.
+  - No page or console errors.
+- **Active steering E2E** (isolated workbench `/tmp/lp-steer` on `127.0.0.1:18991`, real
+  `deepseek-flash` + real sidecar; removed afterwards): created an operator-mode autonomous run
+  (`run_80abace549dc`, multi-step workspace-inventory goal) and drove the actual UI:
+  - Default tab Overview → clicked the header **Steer** → Transcript tab active and focus on
+    `run-steer-message`; composer visible below the transcript, enabled, options
+    `Planner (default)` + `planner · 1b83c75c… (thinking)`, Send disabled while empty.
+  - `Shift+Enter` inserted a newline without sending (`"first line\nsecond line"`, 0 steer
+    requests); typing enabled Send.
+  - Message 1 typed + **Enter**: `POST /steer` 200, request `{message: "STEER-E2E-1-…"}` (no
+    `agent_id`), response `steer message sent to agent 1b83c75c-43e4-44d4-959f-358669a25117`;
+    textarea cleared, Send re-disabled, inline green feedback; the message was found as an
+    `inbox` event in the hub agent's event log (delivered to the planner) and appeared in the
+    planner conversation as a `USER MESSAGE` (`/tmp/temp-steer-after-send.png`).
+  - Message 2 with the target select set to the planner and the **Send** button: request included
+    `agent_id: 1b83c75c-…`, 200, delivered to that agent's inbox and shown in its transcript.
+  - Cancelled the run: the composer became disabled with the finished hint and the header Steer
+    button disappeared. Zero UI errors. Screenshots: `/tmp/temp-steer-composer.png`,
+    `/tmp/temp-steer-after-send.png`, `/tmp/temp-steer-terminal.png`.
+- **Live state after the rebuild/restart**: server PID **1454141** (binary built **20:57:20**),
+  sidecar PID **1454263** (port 43799, cluster v2), running primary lab testnet
+  **`tn_9f1946b7dc1b`**, `:7509` untouched; 20 runs / 33 findings / 13 assets / 31 vectors /
+  31 skills preserved; no live run was steered or resumed.

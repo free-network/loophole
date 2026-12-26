@@ -377,10 +377,15 @@ runtime instead of the deterministic planner:
   `freenet/freenet-core@main` in `data/freenet-source`; it is mounted read-only at `/freenet-src`
   and reported by `get_freenet_source_path` (sandbox path, commit/date/branch, source version,
   installed binary version/commit, dirty flag).
-- **Controls.** Pause (safe/quick/hard), resume, cancel, steer (send a message to the planner or
-  a worker), fork (v1: new run copying goals/constraints/open facts/workspace with a fresh
-  planner), approval decisions. The run detail UI shows the goal tree, agent tree, recent tool
-  calls, pending approvals and the live transcript.
+- **Controls.** Pause (safe/quick/hard), resume, cancel, steer, fork (v1: new run copying
+  goals/constraints/open facts/workspace with a fresh planner), approval decisions. Steering is
+  a native composer below the transcript on the run page: choose the recipient (planner by
+  default, or a specific run agent), type a message and press **Enter** or **Send** (Shift+Enter
+  adds a newline); the message is delivered to that agent's inbox and appears in its transcript
+  as a user message. The header **Steer** button jumps to the composer and focuses it. The
+  composer is disabled with a “run has finished” hint on terminal runs and hidden for
+  non-autonomous runs. The run detail UI shows the goal tree, agent tree, recent tool calls,
+  pending approvals and the live transcript.
 - **Budgets (user-settable, with unlimited).** Two layers, both editable in **Settings → Agent
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
   - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`

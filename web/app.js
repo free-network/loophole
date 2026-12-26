@@ -5795,6 +5795,7 @@ async function pageRunDetail(view, token, runId) {
     autoScroll: true, loading: false, refreshQueued: false, loadingPoll: false,
     terminal: false, syncTick: 0,
     tab: null, workspace: null, wsFile: null, wsContent: null, wsLoading: false,
+    steerBusy: false,
     // transcript: 'conversation' (hub messages) | 'events' (raw event log)
     transcriptMode: null, transcriptModeTouched: false, transcripts: {}, convOpen: new Set(), convMore: new Set(),
     convCalls: new Map(), convRenderSig: '',
@@ -6119,7 +6120,7 @@ async function pageRunDetail(view, token, runId) {
     pct = Math.max(3, Math.min(100, pct));
     const statusText = run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
     const btns = [];
-    if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer">${icon('spark')} Steer</button>`);
+    if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer" title="Write a steering message below the transcript">${icon('spark')} Steer</button>`);
     // "Add tokens": available on active runs, and on a failed run that stopped on its token
     // budget (it is resumed with a fresh planner carrying the grant).
     const canAddTokens = ['queued', 'planning', 'running', 'paused'].includes(run.status)
@@ -6432,10 +6433,58 @@ async function pageRunDetail(view, token, runId) {
     convTimer = setTimeout(() => { convTimer = null; refreshConversation(true).catch(() => {}); }, delay);
   }
 
+  // ---- steer composer (native input below the transcript) --------------------
+  // Autonomous runs can be steered with an operator message delivered to the planner's (or a
+  // specific agent's) inbox. The composer lives under the transcript; the header "Steer" button
+  // jumps here. State (typed text, target) survives re-renders: only the target options and
+  // enabled/hint state are updated.
+  function renderSteerBox() {
+    const box = q('#run-steer-box');
+    if (!box || !local.detail) return;
+    const run = local.detail.run;
+    const autonomous = run.kind === 'autonomous';
+    box.hidden = !autonomous;
+    if (!autonomous) return;
+    const terminal = local.terminal;
+    const input = q('#run-steer-message');
+    const send = q('#run-steer-send');
+    const target = q('#run-steer-target');
+    const hint = q('#run-steer-hint');
+    const fb = q('#run-steer-feedback');
+    if (hint) {
+      hint.textContent = terminal
+        ? 'This run has finished — steering is unavailable.'
+        : 'Delivered to the agent’s inbox; it reads it on its next turn. Enter sends · Shift+Enter adds a new line.';
+    }
+    if (input) {
+      input.disabled = terminal;
+      input.placeholder = terminal ? 'Run finished — steering is unavailable.' : 'Message the planner (or a worker)…';
+    }
+    if (send) send.disabled = terminal || local.steerBusy === true || !String((input && input.value) || '').trim();
+    if (fb && terminal) { fb.hidden = true; fb.innerHTML = ''; }
+    if (target) {
+      const agents = conversationCapable()
+        ? conversationAgents()
+        : allAgentRows().map((a) => ({ id: a.id, role: a.role || 'agent', name: a.name || a.id, shortLabel: a.shortLabel || shortId(a.id, 8), status: a.status || '' }));
+      const prev = target.value || '';
+      const opts = ['<option value="">Planner (default)</option>'].concat(
+        agents.map((a) => `<option value="${esc(a.id)}">${esc(`${a.role || 'agent'} · ${a.shortLabel || a.name || a.id}`)}${a.status ? ` (${esc(a.status)})` : ''}</option>`),
+      );
+      const sig = opts.join('|');
+      if (target.getAttribute('data-sig') !== sig) {
+        target.innerHTML = opts.join('');
+        target.setAttribute('data-sig', sig);
+      }
+      target.disabled = terminal;
+      target.value = agents.some((a) => a.id === prev) ? prev : '';
+    }
+  }
+
   function renderRunAgents() {
     if (!local.detail) return;
     renderAgentTabs();
     renderTranscript();
+    renderSteerBox();
   }
 
   function renderRunGraph() {
@@ -6745,6 +6794,21 @@ async function pageRunDetail(view, token, runId) {
             <div id="run-agent-tabs" class="agent-tabs" role="tablist" aria-label="Agents"></div>
             <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
             <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
+            <div class="steer-box" id="run-steer-box" hidden>
+              <div class="steer-head">
+                <span class="steer-kicker">${icon('send')} Steer this run</span>
+                <span class="spacer"></span>
+                <label class="steer-target-label" for="run-steer-target">Send to</label>
+                <select class="select steer-target" id="run-steer-target" aria-label="Steer target"></select>
+              </div>
+              <textarea class="textarea steer-input" id="run-steer-message" rows="2" placeholder="Message the planner (or a worker)…" aria-label="Steering message" spellcheck="true"></textarea>
+              <div class="steer-actions">
+                <span class="steer-hint" id="run-steer-hint"></span>
+                <span class="spacer"></span>
+                <button class="btn btn-primary steer-send" type="button" id="run-steer-send">${icon('send')} Send</button>
+              </div>
+              <div class="steer-feedback" id="run-steer-feedback" hidden role="status" aria-live="polite"></div>
+            </div>
           </section>`;
     const graphPanel = `<section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>`;
     const assetsPanel = `<section class="panel run-section reveal" id="run-assets-panel" hidden><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Contract scope</div><div class="panel-title">Scoped assets</div><div class="panel-sub">Assets this run is scoped to: agents see their versions and deployments in run_context.assets and link findings/retests to them.</div></div><div class="panel-actions"><a class="view-all" href="#/assets">All assets ${icon('arrow-right')}</a></div></div><div id="run-assets"></div></section>`;
@@ -6900,6 +6964,51 @@ async function pageRunDetail(view, token, runId) {
     }
   }
 
+  // ---- steer composer actions ------------------------------------------------
+  function setSteerFeedback(kind, text) {
+    const fb = q('#run-steer-feedback');
+    if (!fb) return;
+    if (!text) { fb.hidden = true; fb.className = 'steer-feedback'; fb.innerHTML = ''; return; }
+    fb.hidden = false;
+    fb.className = `steer-feedback steer-feedback--${kind || 'info'}`;
+    fb.innerHTML = `${icon(kind === 'error' ? 'alert' : kind === 'success' ? 'check' : 'info')}<span>${esc(text)}</span>`;
+  }
+
+  async function sendSteer() {
+    const input = q('#run-steer-message');
+    const targetSel = q('#run-steer-target');
+    if (!input || !local.detail || local.steerBusy || local.terminal) return;
+    const message = String(input.value || '').trim();
+    if (!message) {
+      setSteerFeedback('error', 'Write a steering message first.');
+      input.focus();
+      return;
+    }
+    const agentId = targetSel && targetSel.value ? targetSel.value : null;
+    local.steerBusy = true;
+    const send = q('#run-steer-send');
+    if (send) send.disabled = true;
+    setSteerFeedback('info', 'Sending steering message…');
+    try {
+      const body = { message };
+      if (agentId) body.agent_id = agentId;
+      const res = await api.post(`/api/runs/${enc(runId)}/steer`, body);
+      input.value = '';
+      local.steerBusy = false;
+      setSteerFeedback('success', (res && res.message) || 'Steering message sent.');
+      toast({ type: 'success', title: 'Steering message sent', message: (res && res.message) || '', timeout: 4000 });
+      renderSteerBox();
+      scheduleRefresh(350);
+      if (local.transcriptMode === 'conversation') {
+        setTimeout(() => { if (isCurrent(token)) refreshConversation(true, 0).catch(() => {}); }, 700);
+      }
+    } catch (err) {
+      local.steerBusy = false;
+      setSteerFeedback('error', (err && err.message) || 'Could not send the steering message.');
+      renderSteerBox();
+    }
+  }
+
   // ---- actions ----
   async function doAction(btn, action, label) {
     await withBusy(btn, label, async () => {
@@ -6987,14 +7096,20 @@ async function pageRunDetail(view, token, runId) {
       const run = local.detail && local.detail.run;
       if (!run) return;
       if (action === 'steer') {
-        const message = window.prompt('Steering message for the planner (or a worker):', '');
-        if (!message || !message.trim()) return;
-        await withBusy(btn, 'Sending…', async () => {
-          try {
-            const res = await api.post(`/api/runs/${enc(runId)}/steer`, { message: message.trim() });
-            toast({ type: 'success', title: 'Steering message sent', message: (res && res.message) || '' });
-          } catch (err) { toast({ type: 'error', title: 'Could not steer run', message: err.message }); }
-        });
+        // The header shortcut opens the Transcript tab and focuses the native composer below
+        // the transcript (no browser prompt).
+        await setRunTab('transcript');
+        renderSteerBox();
+        const box = q('#run-steer-box');
+        if (box && !box.hidden) {
+          box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          const ta = q('#run-steer-message');
+          if (ta && !ta.disabled) ta.focus({ preventScroll: true });
+          const send = q('#run-steer-send');
+          if (send && !ta?.disabled && !String(ta?.value || '').trim()) setSteerFeedback('info', 'Write a steering message for the planner (default) or a chosen agent, then press Enter or Send.');
+        } else {
+          toast({ type: 'error', title: 'Steering unavailable', message: 'This run cannot be steered right now.' });
+        }
         return;
       }
       if (action === 'add-tokens') { openAddTokensModal(run, () => { refresh(); }); return; }
@@ -7010,6 +7125,24 @@ async function pageRunDetail(view, token, runId) {
       if (action === 'report') { openReportModal({ runId: run.id, runGoal: run.goal }); }
     };
     pageEl.addEventListener('click', onClick);
+    // Steer composer: Enter sends, Shift+Enter adds a newline; the Send button mirrors it.
+    const steerInput = q('#run-steer-message');
+    const steerSend = q('#run-steer-send');
+    const onSteerSend = () => { sendSteer(); };
+    const onSteerKey = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendSteer(); }
+    };
+    const onSteerInput = () => {
+      setSteerFeedback('', '');
+      const send = q('#run-steer-send');
+      if (send) send.disabled = local.terminal || local.steerBusy === true || !String((steerInput && steerInput.value) || '').trim();
+    };
+    if (steerSend) steerSend.addEventListener('click', onSteerSend);
+    if (steerInput) { steerInput.addEventListener('keydown', onSteerKey); steerInput.addEventListener('input', onSteerInput); }
+    cleanupFns.push(() => {
+      if (steerSend) steerSend.removeEventListener('click', onSteerSend);
+      if (steerInput) { steerInput.removeEventListener('keydown', onSteerKey); steerInput.removeEventListener('input', onSteerInput); }
+    });
     // Lazy-fill expanded tool-call bodies and remember open cards across re-renders.
     const onToggle = (e) => {
       const d = e.target;
