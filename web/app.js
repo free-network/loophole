@@ -4163,6 +4163,7 @@ async function pageRunDetail(view, token, runId) {
     activeAgent: 'all', seen: new Set(), lastEventId: 0,
     autoScroll: true, loading: false, refreshQueued: false, loadingPoll: false,
     terminal: false, syncTick: 0,
+    tab: null, workspace: null, wsFile: null, wsContent: null, wsLoading: false,
   };
   let refreshTimer = null;
   let syncTimer = null;
@@ -4453,10 +4454,165 @@ async function pageRunDetail(view, token, runId) {
       </div>`;
   }
 
+  // ---- tabs: Overview | Plan | Findings | Tool calls | Transcript | Graph ----
+  function runTabs(run) {
+    const auto = !!(run && run.kind === 'autonomous');
+    const tabs = [
+      { id: 'overview', label: 'Overview', icon: 'grid' },
+      { id: 'plan', label: 'Plan', icon: 'list' },
+      { id: 'findings', label: 'Findings', icon: 'shield' },
+    ];
+    if (auto) tabs.push({ id: 'tools', label: 'Tool calls', icon: 'terminal' });
+    tabs.push({ id: 'transcript', label: 'Transcript', icon: 'cpu' });
+    tabs.push({ id: 'graph', label: 'Graph', icon: 'graph' });
+    return tabs;
+  }
+
+  function tabCount(id) {
+    if (!local.detail) return null;
+    const d = local.detail;
+    switch (id) {
+      case 'overview': return safeArray(d.goals).length ? safeArray(d.goals).length : null;
+      case 'plan': return safeArray(d.intents).length;
+      case 'findings': return safeArray(d.findings).length;
+      case 'tools': return safeArray(d.tool_calls).length;
+      case 'transcript': return safeArray(d.events).length;
+      case 'graph': return local.graph ? safeArray(local.graph.nodes).length : null;
+      default: return null;
+    }
+  }
+
+  function renderRunTabs() {
+    const el = q('#run-tabs');
+    if (!el || !local.detail) return;
+    const tabs = runTabs(local.detail.run);
+    if (!tabs.some((t) => t.id === local.tab)) local.tab = tabs[0].id;
+    el.innerHTML = tabs.map((t) => {
+      const n = tabCount(t.id);
+      const active = local.tab === t.id;
+      return `<button class="run-tab${active ? ' is-active' : ''}" type="button" role="tab" aria-selected="${active}" data-run-tab="${t.id}">${icon(t.icon)}<span>${esc(t.label)}</span>${n != null ? `<span class="run-tab-count">${esc(fmtNum(n))}</span>` : ''}</button>`;
+    }).join('');
+    applyRunTab();
+  }
+
+  function applyRunTab() {
+    if (!local.detail) return;
+    const tabs = runTabs(local.detail.run);
+    if (!tabs.some((t) => t.id === local.tab)) local.tab = tabs[0].id;
+    view.querySelectorAll('.run-tab-panel').forEach((panel) => {
+      panel.hidden = panel.getAttribute('data-run-panel') !== local.tab;
+    });
+    view.querySelectorAll('[data-run-tab]').forEach((btn) => {
+      const active = btn.getAttribute('data-run-tab') === local.tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  }
+
+  async function setRunTab(tab) {
+    if (!local.detail || local.tab === tab) return;
+    local.tab = tab;
+    applyRunTab();
+    if (tab === 'tools') {
+      renderRunTools();
+      await loadWorkspace(false);
+    } else if (tab === 'transcript') {
+      renderTranscript();
+    }
+  }
+
+  function renderRunTools() {
+    const el = q('#run-tools');
+    const countEl = q('#run-tools-count');
+    if (!el || !local.detail) return;
+    const calls = safeArray(local.detail.tool_calls);
+    if (countEl) countEl.textContent = `${calls.length} call${calls.length === 1 ? '' : 's'}`;
+    if (!calls.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('terminal')}</div><div class="empty-title">${local.terminal ? 'No tool calls were recorded' : 'No tool calls yet'}</div><p class="empty-text">Every agent tool invocation (sandbox commands, workspace, facts/findings, oracle vectors) is recorded with its arguments digest, status, duration, evidence ids and sandbox metadata.</p></div>`;
+      return;
+    }
+    const tone = (st) => st === 'ok' ? 'green' : st === 'denied' ? 'amber' : st === 'running' ? 'cyan' : st === 'cancelled' ? 'gray' : 'red';
+    el.innerHTML = `<div class="run-tools-list">${calls.slice().reverse().map((t) => {
+      const sb = (t.sandbox && typeof t.sandbox === 'object') ? t.sandbox : {};
+      const ev = [t.stdout_evidence_id, t.stderr_evidence_id].filter(Boolean);
+      const argsTxt = t.args && Object.keys(t.args || {}).length ? safeJson(t.args) : '';
+      const sbKeys = ['toolbox', 'mounts', 'network', 'relay_targets', 'egress', 'nix', 'freenet_src'];
+      const sbObj = {};
+      for (const k of sbKeys) if (sb[k] !== undefined && sb[k] !== null && sb[k] !== '') sbObj[k] = sb[k];
+      return `<details class="run-tool">
+        <summary>${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', tone(t.status), { dot: true })}<span class="mono dim" style="font-size:10px">${esc(shortId(t.subnet_agent_id || '', 12))}</span>${t.exit_code != null ? `<span class="dim" style="font-size:10.5px">exit ${esc(String(t.exit_code))}</span>` : ''}${t.duration_ms != null ? `<span class="dim" style="font-size:10.5px">${esc(String(t.duration_ms))}ms</span>` : ''}${t.network ? `<span class="dim" style="font-size:10.5px">${icon('globe')} ${esc(t.network)}</span>` : ''}${t.timed_out ? `<span class="dim" style="font-size:10.5px">${icon('clock')} timed out</span>` : ''}${t.truncated ? `<span class="dim" style="font-size:10.5px">truncated</span>` : ''}<span class="spacer" style="flex:1"></span><span class="dim" style="font-size:10px" title="${esc(fmtDateTime(t.created_at, true))}">${esc(timeAgo(t.created_at))}</span></summary>
+        <div class="run-tool-body">
+          ${argsTxt ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Arguments (redacted)</div><pre>${esc(truncate(argsTxt, 4000))}</pre></div>` : ''}
+          ${t.error ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Error</div><pre>${esc(truncate(String(t.error), 2000))}</pre></div>` : ''}
+          ${ev.length ? `<div class="dim" style="font-size:10.5px">Evidence: ${ev.map((e) => `<a href="#/evidence/${enc(e)}" class="mono">${esc(shortId(e, 14))}</a>`).join(', ')}${safeArray(t.artifact_ids).length ? ` · ${t.artifact_ids.length} artifact(s)` : ''}</div>` : ''}
+          ${Object.keys(sbObj).length ? `<div><div class="run-form-section-title" style="margin:0 0 4px">Sandbox metadata</div><pre>${esc(truncate(safeJson(sbObj), 3500))}</pre></div>` : ''}
+        </div>
+      </details>`;
+    }).join('')}</div>`;
+  }
+
+  function renderWorkspace() {
+    const el = q('#run-workspace');
+    const countEl = q('#run-ws-count');
+    if (!el) return;
+    const ws = local.workspace;
+    if (!ws) {
+      el.innerHTML = `<div class="dim" style="font-size:11.5px">Loading workspace…</div>`;
+      return;
+    }
+    const entries = safeArray(ws.entries);
+    if (countEl) countEl.textContent = `${entries.length} item${entries.length === 1 ? '' : 's'}`;
+    if (ws.error || !entries.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('folder')}</div><div class="empty-title">${ws.error ? 'Could not load workspace' : 'Workspace is empty'}</div><p class="empty-text">${ws.error ? esc(ws.error) : 'Files written with workspace_write or sandbox commands under /workspace appear here (read-only view).'}</p></div>`;
+      return;
+    }
+    const list = entries.map((e) => e.dir
+      ? `<div class="run-ws-file is-dir">${icon('folder')} ${esc(e.path)}/</div>`
+      : `<button class="run-ws-file${local.wsFile === e.path ? ' is-active' : ''}" type="button" data-ws-file="${esc(e.path)}">${esc(e.path)} <span class="dim">· ${esc(fmtBytes(Number(e.size) || 0))}</span></button>`).join('');
+    let preview = `<div class="dim" style="padding:12px;font-size:11.5px">Select a file to preview it (read-only).</div>`;
+    if (local.wsFile) {
+      if (local.wsLoading) preview = `<div class="dim" style="padding:12px;font-size:11.5px">Loading ${esc(local.wsFile)}…</div>`;
+      else if (local.wsContent) {
+        const c = local.wsContent;
+        const body = c.encoding === 'base64' ? `[binary file, ${esc(String(c.size))} bytes, base64]\n${esc(c.content)}` : c.content;
+        preview = `<div class="run-ws-head"><span class="mono">${esc(c.path)}</span><span class="dim">${esc(fmtBytes(Number(c.size) || 0))}${c.truncated ? ' · truncated' : ''}</span></div><pre>${esc(body)}</pre>`;
+      }
+    }
+    el.innerHTML = `<div class="run-ws"><div class="run-ws-list">${list}</div><div class="run-ws-preview">${preview}</div></div>`;
+  }
+
+  async function loadWorkspace(force = false) {
+    if (!local.detail) return;
+    if (local.workspace && !force) { renderWorkspace(); return; }
+    try {
+      local.workspace = await api.get(`/api/runs/${enc(runId)}/workspace`);
+    } catch (err) {
+      local.workspace = { entries: [], error: err.message || 'Could not load workspace' };
+    }
+    if (!isCurrent(token)) return;
+    renderWorkspace();
+  }
+
+  async function loadWsFile(path) {
+    if (!path) return;
+    local.wsFile = path;
+    local.wsContent = null;
+    local.wsLoading = true;
+    renderWorkspace();
+    try {
+      local.wsContent = await api.get(`/api/runs/${enc(runId)}/workspace/${path.split('/').map(enc).join('/')}`);
+    } catch (err) {
+      local.wsContent = { path, size: 0, encoding: 'utf-8', content: 'Error: ' + (err.message || 'could not read file') };
+    }
+    local.wsLoading = false;
+    if (isCurrent(token)) renderWorkspace();
+  }
+
   function renderAll() {
     if (!local.detail) return;
     renderRunHead();
     renderRunStats();
+    renderRunTabs();
     renderRunAutonomous();
     renderRunIntents();
     renderRunFindings();
@@ -4464,30 +4620,36 @@ async function pageRunDetail(view, token, runId) {
     renderRunFacts();
     renderRunAgents();
     renderRunGraph();
+    if (local.tab === 'tools') { renderRunTools(); renderWorkspace(); }
     updateLiveIndicator();
   }
 
   function renderShell() {
-    view.innerHTML = `<div class="run-page">
-      <div class="run-top">${backLink('#/runs', 'All runs')}<section class="panel run-head reveal" id="run-head"></section></div>
-      <div class="run-stats" id="run-stats"></div>
-      <div class="run-grid">
-        <div class="run-col-main">
-          <section class="panel run-section reveal" id="run-autonomous-panel" hidden><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Autonomous plan</div><div class="panel-title">Goals, constraints, agents &amp; approvals</div><div class="panel-sub">Goals are proven only by oracle-confirmed findings or verified evidence; agent-proposed findings stay open candidates.</div></div><div class="panel-actions"><span class="result-count" id="run-auto-count"></span></div></div><div id="run-autonomous"></div></section>
-          <section class="panel run-section reveal" id="run-intents-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('list')} Execution plan</div><div class="panel-title">Intent timeline</div><div class="panel-sub">Each intent is dispatched to a worker; outcomes are projected from the event log.</div></div></div><div id="run-intents"></div></section>
-          <section class="panel run-section reveal" id="run-findings-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Proven results</div><div class="panel-title">Findings</div></div><div class="panel-actions"><span class="result-count" id="run-findings-count"></span><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div><div id="run-findings"></div></section>
-          <section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>
-        </div>
-        <div class="run-col-side">
-          <section class="panel run-section run-agents reveal" id="run-agents-panel">
-            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div></div><div class="panel-actions"><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
+    const autoPanel = `<section class="panel run-section reveal" id="run-autonomous-panel" hidden><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Autonomous plan</div><div class="panel-title">Goals, constraints, agents &amp; approvals</div><div class="panel-sub">Goals are proven only by oracle-confirmed findings or verified evidence; agent-proposed findings stay open candidates.</div></div><div class="panel-actions"><span class="result-count" id="run-auto-count"></span></div></div><div id="run-autonomous"></div></section>`;
+    const factsPanel = `<section class="panel run-section reveal" id="run-facts-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('spark')} Knowledge</div><div class="panel-title">Facts</div><div class="panel-sub">Verified observations recorded by agents, with evidence and confidence.</div></div><div class="panel-actions"><span class="result-count" id="run-facts-count"></span></div></div><div id="run-facts"></div></section>`;
+    const intentsPanel = `<section class="panel run-section reveal" id="run-intents-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('list')} Execution plan</div><div class="panel-title">Intent timeline</div><div class="panel-sub">Each intent is dispatched to a worker; outcomes are projected from the event log.</div></div></div><div id="run-intents"></div></section>`;
+    const findingsPanel = `<section class="panel run-section reveal" id="run-findings-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Proven results</div><div class="panel-title">Findings</div></div><div class="panel-actions"><span class="result-count" id="run-findings-count"></span><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div><div id="run-findings"></div></section>`;
+    const evidencePanel = `<section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">All evidence ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>`;
+    const toolsPanel = `<section class="panel run-section reveal" id="run-tools-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Execution detail</div><div class="panel-title">Tool calls</div><div class="panel-sub">Every recorded agent tool invocation: arguments digest, status, exit code, duration, evidence ids and sandbox metadata. Newest first.</div></div><div class="panel-actions"><span class="result-count" id="run-tools-count"></span></div></div><div id="run-tools"></div></section>`;
+    const wsPanel = `<section class="panel run-section reveal" id="run-workspace-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('folder')} Artifacts</div><div class="panel-title">Workspace</div><div class="panel-sub">Read-only view of the run's persistent workspace at <span class="mono">/workspace</span>.</div></div><div class="panel-actions"><span class="result-count" id="run-ws-count"></span><button class="btn btn-xs btn-ghost" type="button" data-ws-refresh>${icon('refresh')} Refresh</button></div></div><div id="run-workspace"></div></section>`;
+    const transcriptPanel = `<section class="panel run-section run-agents reveal" id="run-agents-panel">
+            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div><div class="panel-sub">Events stream live; filter by agent to follow one planner or worker.</div></div><div class="panel-actions"><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
             <div id="run-agent-tabs" class="agent-tabs" role="tablist" aria-label="Agents"></div>
             <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
             <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
-          </section>
-          <section class="panel run-section reveal" id="run-facts-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('spark')} Knowledge</div><div class="panel-title">Facts</div></div><div class="panel-actions"><span class="result-count" id="run-facts-count"></span></div></div><div id="run-facts"></div></section>
-          <section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>
-        </div>
+          </section>`;
+    const graphPanel = `<section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>`;
+    view.innerHTML = `<div class="run-page">
+      <div class="run-top">${backLink('#/runs', 'All runs')}<section class="panel run-head reveal" id="run-head"></section></div>
+      <div class="run-stats" id="run-stats"></div>
+      <div class="run-tabs" id="run-tabs" role="tablist" aria-label="Run sections"></div>
+      <div class="run-tab-panels">
+        <div class="run-tab-panel" data-run-panel="overview">${autoPanel}${factsPanel}</div>
+        <div class="run-tab-panel" data-run-panel="plan">${intentsPanel}</div>
+        <div class="run-tab-panel" data-run-panel="findings">${findingsPanel}${evidencePanel}</div>
+        <div class="run-tab-panel" data-run-panel="tools">${toolsPanel}${wsPanel}</div>
+        <div class="run-tab-panel" data-run-panel="transcript">${transcriptPanel}</div>
+        <div class="run-tab-panel" data-run-panel="graph">${graphPanel}</div>
       </div>
     </div>`;
   }
@@ -4506,6 +4668,8 @@ async function pageRunDetail(view, token, runId) {
     local.seen = new Set(next.events.map(agentEventKey));
     local.lastEventId = next.events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
     local.terminal = isTerminalStatus(next.run.status);
+    if (!local.tab) local.tab = next.run && next.run.kind === 'autonomous' ? 'overview' : 'plan';
+    if (!runTabs(next.run).some((t) => t.id === local.tab)) local.tab = runTabs(next.run)[0].id;
   }
 
   function scheduleRefresh(delay = 450) {
@@ -4644,6 +4808,11 @@ async function pageRunDetail(view, token, runId) {
         const jump = q('#run-jump-latest'); if (jump) jump.hidden = true;
         return;
       }
+      const runTab = e.target.closest('[data-run-tab]');
+      if (runTab) { await setRunTab(runTab.getAttribute('data-run-tab') || 'overview'); return; }
+      if (e.target.closest('[data-ws-refresh]')) { await loadWorkspace(true); return; }
+      const wsFile = e.target.closest('[data-ws-file]');
+      if (wsFile) { await loadWsFile(wsFile.getAttribute('data-ws-file')); return; }
       const apprBtn = e.target.closest('[data-approval]');
       if (apprBtn) {
         const approvalId = apprBtn.getAttribute('data-approval');
