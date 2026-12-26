@@ -1241,3 +1241,366 @@ agents in that run that stopped only because their own token budget ran out:
   - Because the live server still runs the pre-change binary, future Add tokens clicks will not
     auto-resume agents until the new binary is deployed (after the active run finishes, per
     §15.4); the manual admin calls above were the equivalent for this run.
+
+## 17. Follow-up (same day): shared Chromium browser for agents + in-app Browser page; Nix flake/devshell/NixOS module
+
+Request: "add a shared chromium browser driven over chromiumoxide by the agents for pentesting
+web applications and for the user to browse on the testnet via a graphical browser in the app,
+add a flake.nix for running the loophole service via devshell and via nixos module".
+
+Contract/design: [`docs/plans/browser-and-nix.md`](../plans/browser-and-nix.md) (§2 architecture,
+§3 operator HTTP API, §4 agent tools + policy, §5 UI, §6 Nix). This section records what was
+delivered and how it was verified.
+
+### 17.1 What was delivered
+
+**Shared Chromium core (`src/browser/`).**
+
+- `manager.rs` — `BrowserManager`: one lazily-launched headless Chromium (`chromiumoxide` 0.9.1,
+  Chrome 159), persistent profile `<data>/browser/profile`, viewport 1440×900 (env-configurable),
+  sessions = pages in the shared default context: `operator` + `agent:<agent_id>` (one per
+  worker/reverse agent). Provides navigate / snapshot (visible text + interactive elements with
+  fresh `eN` refs stored as `data-lh-ref`, ≤150) / click by ref, CSS or coordinates / type /
+  press / wheel+scroll / eval / wait / PNG+JPEG screenshots / history / close. Agent pages of a
+  run are closed when the run becomes terminal (`close_run_sessions`, spawned from
+  `State::update_run`); the operator page is kept.
+- `net.rs` — `BrowserProxy`: the workbench-launched Chromium is forced through
+  `--proxy-server=http://127.0.0.1:<ephemeral>` **and** `--proxy-bypass-list=<-loopback>` (the
+  latter removes Chrome's implicit loopback bypass, so loopback HTTP **and WebSockets** hit the
+  proxy; verified in the API spike). Allows public web (the resolved target must be public) and
+  loopback **only** on running lab-testnet node WS/HTTP ports (refreshed from the DB); blocks the
+  workbench (`:8787`), the live node (`:7509`), other loopback ports, and
+  private/link-local/CGNAT/metadata/special ranges. Handles `CONNECT` tunnels (HTTPS/WSS/WS),
+  plain HTTP forward requests (origin-form rewrite) and `Upgrade:` tunnels.
+- `policy.rs` — shared navigation rules: `validate_agent_navigation` (http/https; running lab
+  testnet node ports; free web allowlist; `allow_hosts`; private/loopback-testnet-only/host
+  services always denied) and `validate_operator_navigation` (public http(s), `about:blank`,
+  running lab testnet node ports; loopback on any other port/private rejected with the list of
+  currently allowed testnet ports).
+- `http.rs` — operator API `/api/browser/{status,session,navigate,history,input,close}` and the
+  live `GET /api/browser/stream?session=&fps=1..4` SSE (base64 JPEG `frame` events + `status`
+  events). Errors: 400 validation/policy, 404 unknown session, 503 disabled/no Chromium/launch,
+  502 other browser errors.
+- `tools.rs` + `src/agent_mcp/tools.rs` — nine **tools-role only** tools (worker/reverse; never
+  goals/planner/retester; counts **62 control / 71 tools**): `browser_navigate`,
+  `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
+  `browser_eval`, `browser_screenshot`, `browser_wait`. `browser_navigate` is validated in the
+  handler *and* in the pre-tool hook (`src/subnet/policy.rs::check_browser_navigate`) **before**
+  the generic `allow_hosts` approval ask: testnet loopback ports and the free web allowlist are
+  allowed; an unapproved public host is denied with an "add allow_hosts" hint (or `ask` when
+  `allow_hosts` is present); `:8787`/`:7509`/private/link-local/metadata/non-http(s) are denied
+  even with `allow_hosts`. Screenshots are confined to `<run workspace>/browser/screenshots/*.png`
+  via `safe_workspace_path`; page text/DOM/eval output is treated as untrusted data.
+- `src/subnet/hcl.rs` — `TOOLS_TOOLS` += 9 (HCL registry ↔ tool spec test updated;
+  `TOOLS_IDEMPOTENT` unchanged since page state changes between calls).
+- `src/config.rs`, `src/state.rs`, `src/lib.rs`, `src/server/mod.rs` — browser config fields
+  (`LOOPHOLE_CHROMIUM_BIN`, `LOOPHOLE_BROWSER_DISABLED`, `LOOPHOLE_BROWSER_WIDTH/HEIGHT`),
+  `AppState.browser`, router merge, `src/subnet/supervisor.rs` planner tool briefing mention.
+- `tests.rs` — unit tests (navigation policy, proxy allow/deny/tunnel, PNG/JPEG dimensions) plus a
+  gated real-browser integration test (`LOOPHOLE_BROWSER_TESTS=1`, `#[ignore]`).
+
+**Chromiumoxide 0.9 API findings (from the spike, `/tmp/chromium-spike/REPORT.md`; all applied):**
+
+- `BrowserConfigBuilder::arg()` takes a **bare key**, not a flag: `.arg("--proxy-server=…")` is
+  emitted as `----proxy-server=…` and silently ignored (no proxy at all!). Use
+  `.arg("disable-gpu")` and `.arg(("proxy-server", url))` / `.arg(("proxy-bypass-list",
+  "<-loopback>"))`. This was the single most important pitfall.
+- `--proxy-bypass-list=<-loopback>` is required for loopback to hit the proxy (control run
+  without it: loopback HTTP+WS went direct); WS is tunnelled via `CONNECT host:port`.
+- `goto` waits for `load`; a stalled subresource can hold it to Chrome's hard 30 s navigation
+  timeout and the timed-out future keeps its watcher (next navigation queues). The manager wraps
+  `goto` in its own timeout and **replaces the session page** on timeout so the session stays
+  usable.
+- `page.evaluate` auto-awaits promises and handles arrow functions, but `async () => {}` can be
+  treated as an expression (returns `{}`) and anonymous `function(){}` throws; the manager's
+  `eval_js` retries through `evaluate_function` and surfaces JS exception descriptions. JSON
+  output truncated on a UTF-8 char boundary (32 KiB bound).
+- `Element::clickable_point()` does **not** scroll; the manager scrolls the element into view
+  before computing its click point.
+- `Space` key is `" "` in key definitions (`normalize_key_name` maps `Space`), Unicode text uses
+  `Input.insertText`, and HTTPS-first upgrades are disabled so plain `http://` testnet URLs stay
+  http.
+- Screenshot dimensions come from viewport emulation (1440×900); `from_surface(false)` would
+  shrink to 757 px in headless=new, so leave the default.
+
+**Operator Browser page (`web/`).**
+
+- Sidebar **Browser** (`#/browser`, `data-nav="browser"`, new `i-browser` sprite icon) between
+  Attack lab and Agent runs. `pageBrowser()` renders: session selector (Operator + each agent
+  session, agent count, Close session with confirm), URL bar + Go + Back/Forward/Reload, live
+  view (`<img>` fed by the SSE frames, 1440×900 aspect), click at mapped viewport coordinates,
+  wheel→coalesced scroll forwarding, keyboard forwarding (single chars, Enter/Tab/Esc/Backspace/
+  Delete/arrows/Home/End/PageUp/PageDown/Space; Ctrl/Cmd/Alt chords and Shift+Tab stay in the
+  workbench), a capture badge + Release keyboard, status bar (connection state, URL, title,
+  viewport), runtime panel (enabled/running/executable/version/viewport/session), and a
+  **Testnet quick-open** panel listing running testnet node dashboards and deployed web contracts
+  (always targets the Operator session, never an agent page). Overlays for connecting/starting,
+  session missing, disabled, no executable, launch/SSE errors; inline URL errors; responsive
+  down to 390 px; light/dark themes; a stale-frame watchdog reconnects a silent SSE stream.
+  `docs/UI.md` documents the page, selectors, endpoints, a11y/keyboard and verification.
+
+**Nix (details in §17.4; docs in [`docs/NIX.md`](../NIX.md)).**
+
+- `flake.nix` (+ `flake.lock`): `packages.default`/`freenet-loophole` (wrapped binary embedding
+  the UI, installing assets/skills/prompts under `share/loophole`, default Chromium +
+  runtime tool PATH), `packages.subnet` (vendored sidecar), `apps`, `devShells.default`,
+  `checks.freenet-loophole`, `nixosModules.default` (+ `freenet-loophole`/`loophole` aliases,
+  `nixosModule` alias) and `nix/{package,subnet,devshell,module}.nix`.
+
+**Docs/prompts/skills/docs config:** `docs/API.md` (agent browser tools + `/api/browser/*` +
+route `#/browser`, counts 62/71), `docs/ARCHITECTURE.md` (§2.3 browser, §2.4 Nix, non-goals
+updated), `docs/UI.md`, `docs/SKILLS.md`, `docs/NIX.md`, `docs/plans/browser-and-nix.md`,
+`README.md` (browser section, feature bullet, Nix section, layout, skill count 32), `.env.example`
+(browser variables), `prompts/agent/{worker,reverse}.md` (Browser section), `skills/agent-toolbox/
+SKILL.md`, new `skills/web-app-pentesting/SKILL.md` (32 tracked skills after this commit; the
+agent-authored `skills/freehole-target-playbook/` remains untracked as before).
+
+### 17.2 Automated verification
+
+- **Full suite** (`RUSTC_WRAPPER= cargo test --lib --quiet`): **251 passed, 0 failed, 12 ignored**
+  (263 tests, 219.74 s). Before this change: 253 tests / 242 passed / 11 ignored; +10 tests, +9
+  passed, +1 ignored (the gated real-browser test).
+- **Browser unit tests** (`cargo test --lib browser::`): **7 passed, 1 ignored** — policy
+  (loopback only on running testnet ports, free allowlist vs allow_hosts, schemes/private/garbage,
+  allow_hosts parsing/rules), `resolve_target` allow/deny, proxy `CONNECT` tunnel to an allowed
+  port + block of `:8787`/`:7509`/private, image dimension parsing.
+- **Agent tools / policy / HCL:** `cargo test --lib agent_mcp::` → **30 passed, 2 ignored**;
+  `cargo test --lib -- subnet::policy:: subnet::hcl::` → **21 passed** (includes role gating,
+  hook navigate decisions, tool-count 62/71, registry↔HCL equality).
+- **Gated real-browser test** (`LOOPHOLE_BROWSER_TESTS=1 RUSTC_WRAPPER= cargo test --lib
+  browser::tests::real_ -- --ignored --nocapture`): **1 passed** (8.19 s; throwaway data dir, own
+  loopback HTTP server). Covers: launch, navigate, snapshot refs, type by ref, click button +
+  click link navigation, eval expression/async arrow/JS exception, history back/forward/reload,
+  wait (present + missing timeout), PNG (1000×700) + JPEG frames, proxy block of a non-allowed
+  loopback listener (the listener receives no connection), agent session creation + status,
+  `close_run_sessions` closing only the finished run's agent page, operator kept, session
+  recreation, shutdown.
+- `node --check web/app.js` OK; `git diff --check` clean; `nix flake show`, `nix flake check
+  --no-build` and NixOS-module evaluation results in §17.4.
+
+### 17.3 Real-browser, agent-tool and Browser-page E2E (temp workbench; live `:8787`/`data/` untouched)
+
+Setup: debug binary from the working tree on **`127.0.0.1:18992`**, data dir `/tmp/lp-browser`,
+its own 3-node testnet `tn_b578cac1db72` (nodes `:38222`/`:35408`/`:51874`), sidecar `:43433`.
+A paused run row `run_browsere2e` (target testnet `tn_b578cac1db72`, planner `planner-e2e`) was
+inserted so a worker agent (`worker-e2e`) could call the tools API directly; a real Calliope web
+contract was imported via `POST /api/assets/asset_calliope_web/import`
+(`inst_525537724a99`, deployment `adep_65bf08d6e1eb`, `instance_id_b58 =
+DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH`; node serves `/v1/contract/web/<id>/` → 200,
+176,229 bytes).
+
+**Operator API.** `POST /api/browser/navigate` to `http://127.0.0.1:38222/` launched Chromium in
+~1.2 s → `{ok:true, url, title:"Freenet: 2 peers"}`; status reported running, executable
+`/run/current-system/sw/bin/google-chrome-stable`, version `Chrome/159.0.8154.58`, viewport
+1440×900. Blocked loopback targets were rejected up front with HTTP 400 and a helpful error:
+`http://127.0.0.1:18992/` and `http://127.0.0.1:7509/` → `loopback target … is blocked in the
+shared browser; only running lab testnet node ports are reachable (…), plus allowed public web
+hosts`. `GET /api/browser/stream?session=operator&fps=2` for 5 s → 1 `status` (running) + **9
+`frame` events** (1440×900 JPEG, ~95 KB base64; saved `/tmp/browser-frame.jpg`). Clicking the
+Dashboard Diagnostics tab by mapped coordinates changed the page URL to `#diagnostics`; public
+navigation `https://example.org/` → title `Example Domain`; `https://html.duckduckgo.com/html/`
+loaded; typing `freenet loophole` + Enter submitted the form (DuckDuckGo bot-challenge page).
+Operator click / type / Enter all worked (screenshots: `/tmp/browser-ui-operator.png`,
+`/tmp/browser-frame.jpg`, `/tmp/browser-search.jpg`).
+
+**Agent tools (`POST /api/agent/tool`, role `tools`, meta agent `worker-e2e`).** `GET
+/api/agent/tools?role=tools` → **71** tools including the 9 `browser_*`; `role=control` → **62**
+without browser tools. Observed results:
+
+- `browser_navigate` `http://127.0.0.1:38222/` → `{ok:true, url, title:"Freenet: 2 peers"}`.
+  Denials: `:18992`, `:7509` → `loopback target … is blocked … only running lab testnet node
+  ports are reachable (35408, 38222, 51874), plus allowed public web hosts`; `10.0.0.1` →
+  `address 10.0.0.1 is private/reserved and is never reachable from the shared browser`;
+  `https://example.com/` → `host example.com is not allowed … pass allow_hosts: ["example.com"]
+  … or use a lab testnet node port / free-allowlist host …` (all `isError:true`).
+- `browser_snapshot` → `{ok, url, title, text, count:19, elements:[{ref:"e1",tag:"button",
+  text:"Copy peer ID",…}, …]}` with page text.
+- `browser_click {target:"e5"}` (Diagnostics) → `{ok:true, url:"…/#diagnostics", title:"Freenet:
+  2 peers"}`.
+- `browser_eval {expression:"async () => ({title: document.title, hash: location.hash, tabs:
+  document.querySelectorAll('[role=tab]').length})"}` → `{type:"object", value:{title:"Freenet:
+  2 peers", hash:"#diagnostics", tabs:2}}`.
+- `browser_scroll {direction:"down",amount:700}` → `{ok:true}`; `browser_scroll {selector:
+  "#dash-tab-apps"}` → `{ok:true}`; `browser_wait {selector:"#dash-tab-apps",timeout_ms:2000}` →
+  `{ok:true, found:true}`; `browser_press {key:"Tab"}` → `{ok:true,…}`.
+- `browser_screenshot {full_page:false}` → `{ok:true, path:"browser/screenshots/
+  shot-20261226-230634-702.png", bytes:75782, width:1440, height:900, url, title}`; file exists at
+  `<data>/runs/run_browsere2e/workspace/browser/screenshots/…`.
+- Status listed `agent:worker-e2e` (kind agent, label `worker · browsere… · worker-e…`, url/
+  title); SSE for that session delivered 5 frames in 3 s; the agent page was visible in the
+  Browser page mirror.
+- Public web with approval: `browser_navigate {url:"https://html.duckduckgo.com/html/",
+  allow_hosts:["html.duckduckgo.com"]}` → loaded; snapshot elements `e1 a`, `e2 input[name=q]`,
+  `e3 input[type=submit]`; `browser_type {target:"e2", text:"freenet loophole", clear:true}`;
+  `browser_press {key:"Enter"}` → title `DuckDuckGo` and the bot-challenge body (search form
+  submitted).
+
+**Pre-tool policy hook (`POST /api/agent-hooks/pre-tool`) — 13 decisions, all as designed:**
+testnet node port → `allow`; `https://github.com/` (free allowlist) → `allow`; unapproved
+`https://example.com/` → `deny` (hint); same **with** `allow_hosts:["example.com"]` → `ask`
+(operator approval); `:18992` and `:7509` → `deny` both without and **with** `allow_hosts:
+["127.0.0.1"]`; `10.0.0.1` with `allow_hosts` → `deny`; `browser_snapshot`, `browser_click`,
+`browser_eval`, `browser_screenshot` → `allow`; `tools.sandbox_exec` still `allow`.
+
+**Browser page (Playwright against the temp workbench, 14/14 checks, zero page/console errors):**
+`#/browser` route + active sidebar; live SSE frame (1440×900) + `live` status; session selector
+lists `operator` + `agent:worker-e2e`; URL-bar navigation to node `:38222` (`Freenet: 2 peers`);
+**click forwarded** (tab switch → URL hash; the shared Chromium profile remembers the last
+dashboard tab in localStorage, so the test clicked Apps after Diagnostics was already active;
+input POSTs observed, hash `#apps`, frames updated); navigate second node; back/forward/reload;
+**quick-open node** (`http://127.0.0.1:35408/`, title `Freenet: 2 peers`); **quick-open web
+contract** → `http://127.0.0.1:38222/v1/contract/web/DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH/`
+title `/general/ — Calliope` (real Calliope UI rendered in the live view, `/tmp/browser-e2e-
+contract.png`); agent session mirror (label, frames, Close session); closing the agent session
+through the UI confirm removed it from the selector while keeping the operator tab, and the
+next `browser_snapshot` tool call recreated `agent:worker-e2e` at `about:blank`; blocked loopback
+URL (`http://127.0.0.1:18992/`) showed the inline error and did not navigate. Screenshots:
+`/tmp/browser-e2e-{node,clicked,contract,agent,blocked}.png`; earlier probe screenshots
+`/tmp/bw-flicker-final.png`, `/tmp/bw-probe-img.png`.
+
+The Browser UI workstream additionally ran a **mock-API E2E 26/26** (live view/status, coordinate
+mapping desktop+390 px, wheel coalescing, the full keyboard forwarding list + Shift/Ctrl
+boundaries, URL normalisation/validation, history, node + contract quick-open, agent-session
+mirroring/close, overlays for missing/disabled/no-executable/launch/SSE-error/status-500,
+stalled-stream watchdog recovery, light/dark, widths 1600/1000/760/560/390) and a **real-backend**
+run on a separate temp workbench (`:8899`): launch ~1.3 s, about:blank → example.com → Wikipedia
+frames, loopback rejection, click+type+Enter on the Wikipedia search → navigated to
+`https://de.wikipedia.org/wiki/Freenet`, node dashboard, web-contract quick-open, and real
+`LOOPHOLE_BROWSER_DISABLED=1` / `LOOPHOLE_CHROMIUM_BIN=/nonexistent/...` overlays — zero
+page/console errors (38 screenshots under `/tmp/browser-ui-*.png`; scripts `/tmp/bw-mock/`,
+`/tmp/bw-real/`).
+
+**Notes/limitations found during E2E:**
+
+- The shared Chromium profile is deliberately shared: node-dashboard tab choice (localStorage)
+  persists across operator/agent pages. This is browser behavior, not a browser-page bug; the UI
+  live view shows the actual page.
+- The Data-URL `<img>` live view can look blank for a single Playwright screenshot if captured
+  exactly while a new JPEG frame is being decoded; canvas pixel sampling showed frames rendered
+  steadily (`/tmp/bw-flicker.js`), and full-page screenshots after settle render the page.
+- An earlier browser-ui attempt to quick-open `preset-calliope-board-lab` hit a testnet
+  "failed unpacking contract" error from that preset; importing `asset_calliope_web` worked and
+  rendered the web contract (above). Not a browser feature issue.
+- Builds/tests in this environment need `RUSTC_WRAPPER=` (the host's sccache wrapper is broken).
+
+### 17.4 Nix verification
+
+Verified on the NixOS workstation (Nix 2.36, flakes enabled; `flake.lock` pins nixpkgs
+`nixos-unstable` to `cdaea047fcab9e534ffff5011e32872ec500665d`):
+
+- **`nix flake show`** — outputs for x86_64/aarch64: `packages.{default,freenet-loophole,subnet}`,
+  `apps.{default,freenet-loophole}`, `devShells.default`, `checks.freenet-loophole`,
+  `nixosModules.{default,freenet-loophole,loophole}`. The singular `nixosModule` output was
+  omitted: Nix 2.36 warns that it is deprecated, and `nix flake check` is clean without it
+  (`nixosModules.default` is the supported name).
+- **`nix build .#default`** — exit 0 → `/nix/store/d4zcrlqzmysn4h3zzgsfchzsilzshjbk-
+  freenet-loophole-0.1.0` (release binary, 40 MB; built from the current `Cargo.lock` including
+  `chromiumoxide` 0.9.1, with the vendored `vendor/freenet-test-network` path patch; `ldd`
+  resolves libssl/libcrypto/libz/glibc from the store). The real ELF lives at
+  `libexec/freenet-loophole/freenet-loophole`; `bin/freenet-loophole` is a sh wrapper that
+  defaults `LOOPHOLE_DATA_DIR` (to `${XDG_DATA_HOME:-~/.local/share}/loophole`),
+  `LOOPHOLE_ASSETS_DIR`, `LOOPHOLE_SKILLS_DIR`, `LOOPHOLE_PROMPTS_DIR`,
+  `LOOPHOLE_CHROMIUM_BIN` (nixpkgs chromium) and prepends coreutils/bash/bubblewrap/socat/jq/
+  curl/git/nodejs/grep/sed to `PATH`; `share/loophole/{assets,skills,prompts/agent,LICENSE,
+  NOTICE.md}` are installed. `dontCargoUseSystemLibs = true` is required: nixpkgs' cargo hook
+  otherwise forces system SQLite/libssh2 and the link fails (`cannot find -lsqlite3`) — it keeps
+  rusqlite's `bundled` feature and vendored libssh2.
+- **`nix build .#subnet`** — exit 0 (≈6 m 51 s) → `/nix/store/d6gqcg8xslbz1xz8av976fz792736y8k-
+  subnet-0.1.0/bin/subnet`; `subnet --version` = `subnet 0.1.0`, `--help` lists
+  hub/node/dev/tail/watch/tui/apply. Built from `vendor/subagent-net` with `--locked -p subnet
+  --no-default-features` (no web UI, no fastembed); adds `cmake`/`perl` and
+  `dontCargoUseSystemLibs = true` (first attempt failed: `AWS_LC_SYS_USE_SYSTEM=1 requires a
+  system-installed AWS-LC`; disabling system libs builds the vendored AWS-LC/SQLite sources).
+- **`nix flake check --no-build`** — `all checks passed!` (module evaluated +
+  `checks.x86_64-linux.freenet-loophole`; aarch64 omitted on this host). No deprecated-output
+  warning.
+- **`nix develop -c bash -c …`** — cargo/rustc 1.100.1, node v26.15.1, bubblewrap 0.13.1,
+  Chromium 159.0.8154.112 via `LOOPHOLE_CHROMIUM_BIN`, OpenSSL 3.5.10 dev paths; the shellHook
+  auto-detects host `FREENET_BIN`/`FDEV_BIN`, `SUBNET_BIN`, `LOOPHOLE_TOOLBOX`,
+  `LOOPHOLE_FREENET_SRC` when present and prints build/run/sandbox hints.
+- **NixOS module evaluation** (`nixosSystem` with the module in a temp flake, example config and
+  default-user config): 25 options under `services.loophole` (`enable`, `package`, `user`,
+  `group`, `dataDir`, `workingDir`, `address`, `port`, `openFirewall`, `envFile`, `environment`,
+  `testnet`, `gateways`, `peers`, `chromiumBinary`, `freenetBinary`, `fdevBinary`, `subnetBin`,
+  `toolboxDir`, `freenetSrcDir`, `promptsDir`, `skillsDir`, `assetsDir`, `extraPackages`,
+  `extraArgs`). Example config resolved `ExecStart=<pkg>/bin/freenet-loophole serve --data-dir
+  /var/lib/loophole --addr 127.0.0.1:8787 --testnet --gateways 1 --peers 2 --goal audit`,
+  `User=maciej`, `Group=users`, `StateDirectory=loophole`, `WorkingDirectory=/var/lib/loophole`,
+  `Restart=on-failure`, `RestartSec=3`, `LimitNOFILE=65536`,
+  `EnvironmentFile=/run/secrets/loophole.env`, computed env (`BWRAP_BIN`,
+  `LOOPHOLE_CHROMIUM_BIN`, `FREENET_BIN`, `FDEV_BIN`, `SUBNET_BIN`, `LOOPHOLE_TOOLBOX`,
+  `LOOPHOLE_FREENET_SRC`, `RUST_LOG`) and a PATH including nodejs/wasm-tools. Default-user
+  config creates the `loophole` system user/group and firewall rule; custom `dataDir=/srv/...`
+  gets `ExecStartPre=… mkdir -p` instead of `StateDirectory`; loopback + `openFirewall`
+  produces the warning. The module intentionally sets no systemd hardening (agent sandboxes use
+  `bwrap --unshare-all` and need rw `/nix` for nix tools).
+- **Packaged binary smoke test** against a temp data dir `/tmp/lh-data` and temp port
+  `127.0.0.1:18787` (live `:8787`/`:7509` untouched): `--version` = `freenet-loophole 0.1.0`;
+  `init` = 11 artifacts, 32 skills, 0 findings; `serve` → `/api/health` ok, `/` 200,
+  `/api/skills` 32, `/api/browser/status` `{"enabled":true,"executable":"…/chromium-159.0.8154.
+  112/bin/chromium",…}`; clean shutdown and port released; `sandbox check` with the host
+  toolbox/source/freenet → `ok: true` with all 9 checks (`toolbox`, `bwrap`, `freenet_source`,
+  `host_loopback_blocked`, `env_scrubbed`, `toolbox_tools`, `freenet_source_mount`,
+  `crate_src_mount`, `probe`). `nix run .# -- --version` ok; `nix run .# -- init` with
+  `XDG_DATA_HOME=/tmp/lh-xdg` created `/tmp/lh-xdg/loophole`.
+- **Not verified / caveats:** no `nixos-rebuild switch` or live systemd activation (unit
+  evaluated only; live server untouched); no aarch64-linux build; full Chromium launch/stream
+  from the *Nix-built* binary was not exercised (status reported enabled with the packaged
+  Chromium path; browser E2E used the host `google-chrome-stable`); no autonomous agent run via
+  the Nix package (`subnet` only `--version`/`--help`; sandbox doctor passed separately);
+  `nix/toolbox` `callPackage` evaluated but not built. Runtime prerequisites: with the default
+  `loophole` user, host paths under `/home/maciej` (0700) are not traversable — set
+  `user = "maciej"; group = "users";` or move binaries/toolbox/source; `freenet`/`fdev` are not
+  packaged; `subnetBin`/`toolboxDir`/`freenetSrcDir` are options (null = feature unavailable,
+  fail closed); secrets belong in `envFile` (`environment` lands in the world-readable unit);
+  API is unauthenticated — keep it on loopback. The flake wrapper's default data dir is
+  `~/.local/share/loophole` (module uses `/var/lib/loophole`); `nix flake update` moves the
+  pinned nixpkgs.
+- **Git-tree packaging:** flake `src` contains tracked files. The verified build packaged the
+  then-intent-to-add `skills/freehole-target-playbook` and not the still-untracked
+  `skills/web-app-pentesting`; after this commit (web-app-pentesting added, freehole playbook
+  excluded) a fresh `nix build .#default` rebuilds because the source hash changes and packages
+  the 32 committed skills — no flake change is needed.
+
+### 17.5 Deployment (live workbench restarted) and notes
+
+- **Both autonomous runs finished before the deployment window.** `run_d85d4081b3ec` (freetunes)
+  failed at **00:30:31 CET** when its planner exhausted the 69M token budget
+  (`planner agent bfc4e982… failed: token budget exhausted (69056457 used or reserved for
+  children)`; the run row shows 38.75M/69M used) — the run had been granted +15M on top of the
+  initial 54M earlier; `run_3424bfdbf24b` (FH) failed at **00:36:49 CET** when its 1 h wall clock
+  ran out (`limit exhausted: wall-clock budget exhausted (3602s > 3600s)`; 17.7M/35M). Neither
+  outcome is related to this change: both ran on the old binary (no browser tools yet). Their
+  runs and findings/evidence/artifacts are preserved.
+- **Live workbench restarted at 00:40:23 CET (2026-12-26 23:40Z)** with the new release binary
+  (`target/release/freenet-loophole`, built 00:38, 33.6 MB): server **PID 186614**, new primary
+  testnet **`tn_2f5b3712c949`** (3 nodes on `:38452`/`:48036`/`:36001`; the previous
+  `tn_a16cfd66147f` row is marked stopped), sidecar PID **186761** port **44739**, **cluster
+  v5** hash `6bef11f03335248b24acb23f6e21c1e91f2de3cdc0d0afd77ed482f88520d8ce`. The previous
+  server could not complete graceful shutdown because the operator's Firefox tab held an SSE
+  connection (`axum` graceful shutdown waits for all connections); it was force-stopped with
+  its testnet/sidecar children and the new server's boot recovery marked stale testnets
+  stopped (all runs were already terminal; data unaffected). Startup log: `testnet running
+  testnet=tn_2f5b3712c949 nodes=3` and `subnet sidecar ready … cluster_version=Some(5)`.
+- **Live verification after restart:** `/api/health` ok; `/api/subnet/status` cluster v5;
+  `/api/agent/tools?role=tools` → **71** (9 `browser_*`), `role=control` → **62**;
+  `/api/skills` → 33 on disk (32 committed + the untracked freehole playbook);
+  `/api/browser/status` → enabled, executable `/run/current-system/sw/bin/google-chrome-stable`,
+  running=false before first use; `POST /api/browser/navigate` to `http://127.0.0.1:38452/`
+  launched Chrome and returned `{ok:true, title:"Freenet: 2 peers"}` (Chrome/159.0.8154.58,
+  1440×900); `:8787` and `:7509` blocked with HTTP 400 listing the allowed ports (36001, 38452,
+  48036); SSE 3 s → 6 frames. Playwright on the **live** workbench: `#/browser` live frame
+  (`live`, 1440×900), quick-open lists 3 nodes, clicking node #0 navigated the operator tab to
+  `http://127.0.0.1:38452/` (`Freenet: 2 peers`), `/runs` and the failed FH run detail load,
+  zero page/console errors (`/tmp/live-browser-page.png`, `/tmp/live-browser-node.png`,
+  `/tmp/live-runs.png`, `/tmp/live-frame.jpg`).
+- **What this means for users:** the browser feature is live — open the **Browser** page in the
+  sidebar to watch/control the shared Chromium and quick-open the running testnet node
+  dashboards and any deployed web contracts; new autonomous runs' worker/reverse agents get the
+  9 browser tools. Chromium is auto-detected here (`google-chrome-stable`); set
+  `LOOPHOLE_CHROMIUM_BIN` if it moves, `LOOPHOLE_BROWSER_DISABLED=1` to turn the feature off.
+  Nix users: `nix build .#default` / `nixosModules.default` (see §17.4; a fresh build after this
+  commit packages the 32 committed skills).
+- **Untracked/left alone:** the agent-authored `skills/freehole-target-playbook/` stays
+  uncommitted for operator review (its index intent-to-add entries were reset so it is not part
+  of the commit), consistent with §15.4/§16.

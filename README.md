@@ -98,10 +98,71 @@ LOOPHOLE_LLM_MODEL=deepseek-flash                   # or DEEPSEEK_MODEL (default
 The binary loads `.env` at startup from the working directory — falling back to the repository root,
 or an explicit `LOOPHOLE_ENV_FILE=/path/.env` — **before** CLI options and configuration are read, so
 `LOOPHOLE_ADDR`, `LOOPHOLE_DATA_DIR`, `LOOPHOLE_PEERS`, `RUST_LOG`, etc. can live there too. Variables
-already set in the process environment are never overwritten. Keys are never logged or emitted in
+already set in the process environment are never overwritten. Browser settings
+(`LOOPHOLE_CHROMIUM_BIN`, `LOOPHOLE_BROWSER_DISABLED`, `LOOPHOLE_BROWSER_WIDTH/HEIGHT`) live in
+the same environment; see `.env.example`. Keys are never logged or emitted in
 events; `GET /api/settings` returns them masked. Without a key the planner stays deterministic; with a
 key, `planner=llm` / `auto` (or the Settings page) can use the LLM. Settings saved in the UI/API
 persist as SQLite overrides and take precedence over environment defaults.
+
+### Nix (flake: devshell + NixOS module)
+
+[`flake.nix`](flake.nix) provides a release package, a `nix develop` shell and a NixOS module
+(`services.loophole`) for running the workbench as a systemd service. The flake packages the Rust
+binary, the embedded web UI, `assets/`, `skills/` and `prompts/agent`; host-local inputs that are not
+in nixpkgs (`freenet`/`fdev`, the Nix FHS toolbox, the `subnet` sidecar and the Freenet source
+reference) stay module options or flake outputs so a plain `serve` works from the flake alone.
+
+```bash
+nix develop                                  # Rust/OpenSSL, Node.js, Python, bwrap, Chromium, Nix; cargo build --release
+nix build .#default                          # -> result/bin/freenet-loophole (wrapped: assets/skills/prompts + Chromium defaults)
+nix run .# -- serve --testnet --peers 2      # run from the Nix store (state under ~/.local/share/loophole unless overridden)
+nix build .#subnet                           # optional vendored subagent-net sidecar (autonomous runs)
+nix flake check                              # builds checks.freenet-loophole
+```
+
+The NixOS module options, example configuration, Chromium/browser requirements, `freenet`/`fdev`/
+toolbox/sidecar paths, sandbox (bwrap/unprivileged userns) prerequisites, data directories and
+troubleshooting are documented in [`docs/NIX.md`](docs/NIX.md).
+
+### Shared Chromium browser (agents + in-app Browser page)
+
+One headless Chromium process (`chromiumoxide` 0.9; auto-detected or `LOOPHOLE_CHROMIUM_BIN`) is
+shared by the workbench: the operator gets a **Browser** page and each worker/reverse agent gets
+its own page (`agent:<agent_id>`) in the same browser profile.
+
+```bash
+# optional: point at a specific Chrome/Chromium (otherwise google-chrome-stable/google-chrome/chromium is auto-detected)
+LOOPHOLE_CHROMIUM_BIN=/run/current-system/sw/bin/google-chrome-stable
+# optional: disable the feature or change the 1440x900 viewport
+LOOPHOLE_BROWSER_DISABLED=0 LOOPHOLE_BROWSER_WIDTH=1440 LOOPHOLE_BROWSER_HEIGHT=900
+```
+
+- **Operator Browser page (`#/browser`).** Live JPEG view streamed over SSE
+  (`GET /api/browser/stream`), URL bar + back/forward/reload, click / scroll / keyboard forwarding
+  to the remote page, a session selector to mirror or take over any agent page, and a **Testnet
+  quick-open** panel listing running testnet node dashboards (`http://127.0.0.1:<node port>/`) and
+  deployed web contracts (`/v1/contract/web/<instance_id_b58>/`). Refreshable by the operator; a
+  real Calliope web contract renders inside the app.
+- **Agent browser tools** (tools role only — worker/reverse; never goals/planner/retester; 9 new
+  tools, counts **62 control / 71 tools**): `browser_navigate`, `browser_snapshot` (visible text +
+  `eN` element refs, max 150), `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
+  `browser_eval` (expression/promise/arrow/async; 32 KiB JSON bound), `browser_screenshot` (PNG
+  under `<run workspace>/browser/screenshots/`) and `browser_wait`, plus the
+  `skills/web-app-pentesting` playbook. Page text/DOM/eval output is untrusted data; every call is
+  an audited tool call and page content can't execute host actions.
+- **Egress policy (enforced by a local proxy, not the model).** Chromium is launched with
+  `--proxy-server=http://127.0.0.1:<port>` + `--proxy-bypass-list=<-loopback>` so **all** traffic —
+  including loopback HTTP and WebSockets — passes through the workbench proxy. Allowed: public web
+  (target must resolve to a public address) and loopback **only** on running lab testnet node
+  ports. Blocked: the workbench (`:8787`), the live node (`:7509`), other loopback ports and
+  private/link-local/CGNAT/metadata addresses. Agents may open free-allowlist hosts (e.g.
+  `github.com`) or request `allow_hosts` (operator approval via the policy hook); everything else
+  is denied with a hint. `:8787`/`:7509`/private targets can never be approved.
+- **Config/API/docs:** `.env.example` (browser variables), `docs/API.md` (`/api/browser/*` +
+  browser tools), `docs/UI.md` (Browser page), `docs/ARCHITECTURE.md` §2.3–2.4, and the full
+  interface contract in [`docs/plans/browser-and-nix.md`](docs/plans/browser-and-nix.md). Read
+  `docs/NIX.md` for Chromium packaging in the flake/devshell/NixOS module.
 
 ### Screenshots
 
@@ -208,10 +269,20 @@ data/crate-cache/      crates.io sources fetched by fetch_crate_source (mounted 
   metadata/links, downloads a version ZIP and deletes artifacts; asset and finding detail pages
   list linked artifacts. HTTP: `GET/POST /api/code-artifacts`, `GET/PATCH/DELETE
   /api/code-artifacts/:id`, `POST /api/code-artifacts/:id/versions`, version ZIP/raw file routes.
+- **Shared Chromium browser.** A workbench-managed headless Chromium (chromiumoxide) gives
+  worker/reverse agents web-application pentesting tools (`browser_navigate`, `browser_snapshot`,
+  `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_eval`,
+  `browser_screenshot`, `browser_wait`; each agent gets its own page, screenshots land in the run
+  workspace) and gives the operator an in-app **Browser** page that live-streams the shared
+  browser, forwards click/scroll/keyboard input, mirrors agent pages and quick-opens running
+  testnet node dashboards and deployed web contracts. All browser traffic — including loopback
+  HTTP/WebSocket — is forced through a workbench egress proxy: public web plus running lab
+  testnet node ports only; the workbench, live node, other loopback ports and private/metadata
+  addresses are blocked; agent navigation is validated by the policy hook and handler.
 - **Web UI.** Dense, monospace-first console with flat enterprise styling, light and dark
   themes (top-bar toggle, persisted), live SSE, run timeline, transcripts, attack lab, findings
   browser (with multi-select Markdown/ZIP export), code-artifact library, evidence viewer, SVG
-  graph, skills browser and report export. The overview replaces the old hero with a status
+  graph, skills browser, report export and the shared **Browser** page (`#/browser`). The overview replaces the old hero with a status
   strip, KPIs, a static coverage radar and data tables.
 - **Skills.** 25 `SKILL.md` playbooks (ARTeX-compatible frontmatter) loaded by the agent
   pipeline and readable in the UI. They cover each attack, the testnet harness, state
@@ -472,10 +543,12 @@ runtime instead of the deterministic planner:
 ## Interfaces
 
 - **Web UI:** `http://127.0.0.1:8787/` — pages: Dashboard, Runs, Run detail, Testnet,
-  Contracts, Attack Lab, **Assets**, Findings (with assets + retests + Markdown/ZIP export),
-  **Code artifacts**, Evidence, Graph, Skills, Reports, Settings.
+  Contracts, Attack Lab, **Browser** (shared Chromium live view + testnet quick-open), **Assets**,
+  Findings (with assets + retests + Markdown/ZIP export), **Code artifacts**, Evidence, Graph,
+  Skills, Reports, Settings.
 - **REST/SSE:** `docs/API.md`. `GET /api/events` streams all run/testnet/finding/evidence
-  events; `GET /api/runs/:id/events?after=<id>` replays agent events.
+  events; `GET /api/runs/:id/events?after=<id>` replays agent events; `/api/browser/*` drives the
+  shared browser (status, session, navigate, history, input, close, and the live `stream` SSE).
 - **MCP:** `POST /mcp` (JSON-RPC 2.0; `initialize`, `tools/list`, `tools/call`) with
   `list_vectors`, `list_findings`, `get_finding`, `start_run`, `run_status`, `run_vector`,
   `export_report`. `GET /mcp` describes the endpoint.
@@ -510,10 +583,11 @@ freenet-loophole retests list --finding <finding-id>
 `category`, `tags`, `vector_ids`, `version`, `updated_at`. A skill directory may also ship
 reference files under `resources/` (listed in `GET /api/skills/:id` and read by agents via
 `skill_resource` or `GET /api/skills/:id/resources/:path`, bounded and path-confined). The planner
-matches goal text and vector ids to skills, the UI renders them, and 31 skills are installed —
+matches goal text and vector ids to skills, the UI renders them, and 32 skills are installed —
 including the Calliope reverse bundle (`calliope-reverse` + 117 resources),
-`contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests` and
-`target-provisioning` (with `resources/vector-template.py`). See `docs/SKILLS.md` for the index
+`contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests`,
+`target-provisioning` (with `resources/vector-template.py`) and the new `web-app-pentesting`
+browser playbook. See `docs/SKILLS.md` for the index
 and how to add one (bundled skills are edited on disk; autonomous agents author new ones with
 `skill_create`/`skill_update`/`skill_resource_write`).
 
@@ -548,21 +622,25 @@ src/
   attacks/   vector implementations, oracles, findings/evidence creation
   agents/ pipeline/ llm.rs skills.rs report.rs demo.rs              vector pipeline (deterministic/LLM)
   agent_mcp/ stdio MCP bridge + agent tools API/handlers            autonomous-run tool boundary
+  browser/   shared Chromium manager (chromiumoxide), egress proxy, navigation policy,
+             operator /api/browser/* API + SSE frames, agent browser tools
   subnet/    subagent-net sidecar, generated HCL, hub client, supervisor, policy hook
   sandbox/   bwrap runner, Nix toolbox, testnet relay, web egress, Freenet source reference
   server/    Axum REST + SSE + MCP + embedded UI
   main.rs    CLI
 web/         dependency-free SPA (embedded into the binary)
 .env.example template for the optional gitignored `.env` (LLM key/model/base URL, runtime settings)
-skills/      26 SKILL.md playbooks
+skills/      32 SKILL.md playbooks
 prompts/agent/ goals, planner and worker system prompts embedded in the generated cluster HCL
-nix/toolbox/ Nix FHS toolbox definition (built by scripts/build-toolbox.sh; output gitignored)
+flake.nix    Nix flake: release package, `nix develop` devshell, NixOS module (services.loophole)
+nix/         package/subnet/devshell/module definitions; nix/toolbox/ is the Nix FHS toolbox
+             definition (built by scripts/build-toolbox.sh; output gitignored)
 scripts/     fetch-freenet-source.sh, build-toolbox.sh, build-subnet.sh
 vendor/subagent-net/ vendored agent runtime snapshot (MIT; see NOTICE.md)
 assets/      real Calliope/Radica WASM + captured states, pinned Radica client snapshot,
              optional audit-archive JSON (research fixtures; see assets/README.md)
 research/    per-target audit reports, scripts and raw evidence
-docs/        API.md, ADVISORIES.md, ARCHITECTURE.md, FINDINGS.md, SKILLS.md, UI.md
+docs/        API.md, ADVISORIES.md, ARCHITECTURE.md, FINDINGS.md, NIX.md, SKILLS.md, UI.md
 ```
 
 > Research reports and scripts under `research/` were produced against local audit checkouts

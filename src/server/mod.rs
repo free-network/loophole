@@ -146,6 +146,7 @@ pub fn router(state: App) -> Router {
         .merge(crate::assets::http::router())
         .merge(crate::retest::http::router())
         .merge(crate::code_artifacts::http::router())
+        .merge(crate::browser::http::router())
         // --- MCP
         .route("/mcp", get(mcp_info).post(mcp_rpc))
         .fallback(fallback)

@@ -42,6 +42,14 @@ pub struct Config {
     pub agent_hook_token: String,
     /// Agent prompt directory (default prompts/agent).
     pub prompts_dir: PathBuf,
+    /// Chromium/Chrome executable for the shared browser (`LOOPHOLE_CHROMIUM_BIN`; default:
+    /// auto-detect google-chrome-stable / google-chrome / chromium / chromium-browser).
+    pub chromium_bin: Option<String>,
+    /// Disable the shared browser feature (`LOOPHOLE_BROWSER_DISABLED=1`).
+    pub browser_disabled: bool,
+    /// Shared browser viewport (`LOOPHOLE_BROWSER_WIDTH` / `LOOPHOLE_BROWSER_HEIGHT`).
+    pub browser_width: u32,
+    pub browser_height: u32,
 }
 
 /// Generate or load a random bearer token persisted with 0600 permissions.
@@ -133,6 +141,25 @@ impl Config {
             manifest_dir().join("prompts/agent").to_string_lossy().to_string(),
         ));
         let crate_cache_dir = crate_cache_dir_from_env(&data_dir);
+        let chromium_bin = std::env::var("LOOPHOLE_CHROMIUM_BIN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let browser_disabled = matches!(
+            std::env::var("LOOPHOLE_BROWSER_DISABLED")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        );
+        let browser_width = env_or("LOOPHOLE_BROWSER_WIDTH", "1440")
+            .parse::<u32>()
+            .unwrap_or(1440)
+            .clamp(320, 4096);
+        let browser_height = env_or("LOOPHOLE_BROWSER_HEIGHT", "900")
+            .parse::<u32>()
+            .unwrap_or(900)
+            .clamp(240, 4096);
         Self {
             data_dir,
             bind,
@@ -179,6 +206,10 @@ impl Config {
             agent_mcp_token,
             agent_hook_token,
             prompts_dir,
+            chromium_bin,
+            browser_disabled,
+            browser_width,
+            browser_height,
         }
     }
 

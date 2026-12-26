@@ -13,6 +13,12 @@
 //!   for egress-allowlist expansion arguments, keep `cwd` inside `/workspace`;
 //! * `vector_run`: allow implemented vectors (within the run's vector/testnet/
 //!   instance scope), ask for out-of-scope targets, deny unknown/unimplemented;
+//! * browser tools (`tools.browser_*`): only worker/reverse agents (denied to the
+//!   retester, goals and planner); `browser_navigate` is validated like the
+//!   handler / `src/browser/policy.rs` (http/https; loopback only on running lab
+//!   testnet node ports; private/link-local/metadata addresses denied even via
+//!   `allow_hosts`; other public hosts need the free allowlist or `allow_hosts`,
+//!   which the generic `ASK_ARG_KEYS` check routes to operator approval);
 //! * intent-scoped writes (`intent_complete`, `record_fact`,
 //!   `propose_finding`, `vector_run`) may not target another run's intent or an
 //!   intent assigned to another agent; reads/records stay allowed;
@@ -677,6 +683,52 @@ fn check_sandbox_exec(run: &Run, args: &Value) -> Option<Outcome> {
     None
 }
 
+/// Validate `tools.browser_navigate` in the pre-tool hook, mirroring the handler and
+/// `src/browser/policy.rs::validate_agent_navigation`:
+/// * http/https only;
+/// * loopback is reachable only on running lab testnet node ports (never the workbench
+///   `:8787`, the live node `:7509` or other host services);
+/// * private/link-local/metadata addresses are never allowed, even via `allow_hosts`;
+/// * other public hosts must be in the free web allowlist or listed in `allow_hosts`
+///   (the generic `ASK_ARG_KEYS` check then asks the operator to approve `allow_hosts`).
+///
+/// Returns `None` when the URL is valid and further checks may run (e.g. the `allow_hosts`
+/// approval ask); returns a deny for blocked/malformed targets and for unapproved hosts
+/// (with the hint to pass `allow_hosts`).
+fn check_browser_navigate(
+    state: &AppState,
+    run: &Run,
+    role: AgentRole,
+    args: &Value,
+) -> Option<Outcome> {
+    let _ = run;
+    if !role.can_use_tools() || role.is_retester() {
+        return Some(Outcome::deny(format!(
+            "browser tools are only available to worker and reverse agents (caller is {})",
+            role.as_str()
+        )));
+    }
+    if !args.is_object() {
+        return Some(Outcome::deny("tool arguments must be a JSON object"));
+    }
+    let url = match args.get("url").and_then(Value::as_str) {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => return Some(Outcome::deny("browser_navigate requires a non-empty 'url' string")),
+    };
+    if url.len() > 8192 {
+        return Some(Outcome::deny("browser_navigate url is too long (max 8192 bytes)"));
+    }
+    let allow_hosts = match crate::browser::policy::allow_hosts_from_args(args) {
+        Ok(v) => v,
+        Err(e) => return Some(Outcome::deny(format!("browser_navigate: {e}"))),
+    };
+    let ports = crate::browser::policy::testnet_loopback_ports(state);
+    match crate::browser::policy::validate_agent_navigation(url, &allow_hosts, &ports) {
+        Ok(_) => None,
+        Err(e) => Some(Outcome::deny(format!("browser_navigate denied: {e}"))),
+    }
+}
+
 fn check_vector_run(state: &AppState, run: &Run, args: &Value) -> Option<Outcome> {
     let Some(raw) = args
         .get("vector_id")
@@ -1049,6 +1101,26 @@ pub fn evaluate(
     let tool = tool.trim();
     if tool.is_empty() {
         return Outcome::deny("empty tool name");
+    }
+    // Browser tools are gated before the generic argument checks so that:
+    //  * non-worker/reverse roles are denied regardless of arguments (a retester passing
+    //    `allow_hosts` must not turn a role denial into an approval ask), and
+    //  * `browser_navigate` URLs are validated before `ASK_ARG_KEYS` sees `allow_hosts`, so
+    //    blocked loopback/private addresses are denied even when listed in `allow_hosts`.
+    if let Some(short) = tool.strip_prefix("tools.") {
+        if short.starts_with("browser_") {
+            if !role.can_use_tools() || role.is_retester() {
+                return Outcome::deny(format!(
+                    "browser tool {tool:?} is only available to worker and reverse agents (caller is {})",
+                    role.as_str()
+                ));
+            }
+            if short == "browser_navigate" {
+                if let Some(o) = check_browser_navigate(state, run, role, args) {
+                    return o;
+                }
+            }
+        }
     }
     if let Some(o) = check_common_args(run, args) {
         return o;
@@ -2154,6 +2226,15 @@ mod tests {
             "tools.retest_start",
             "tools.retest_list",
             "tools.retest_cancel",
+            "tools.browser_navigate",
+            "tools.browser_snapshot",
+            "tools.browser_click",
+            "tools.browser_type",
+            "tools.browser_press",
+            "tools.browser_scroll",
+            "tools.browser_eval",
+            "tools.browser_screenshot",
+            "tools.browser_wait",
             "control.goal_list",
             "control.goal_add",
             "control.intent_assign",
@@ -2162,6 +2243,17 @@ mod tests {
             let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, tool, &json!({}));
             assert_eq!(o.decision, Decision::Deny, "{tool}: {o:?}");
         }
+        // Browser tools stay denied for the retester even with an allow_hosts argument
+        // (the role denial must win over the allow_hosts approval ask).
+        let o = evaluate(
+            &state,
+            &srun,
+            AgentRole::Retester,
+            agent_id,
+            "tools.browser_navigate",
+            &json!({"url": "https://app.example.com/login", "allow_hosts": ["app.example.com"]}),
+        );
+        assert_eq!(o.decision, Decision::Deny, "{o:?}");
         // retest_context must name its own retest id.
         let o = evaluate(&state, &srun, AgentRole::Retester, agent_id, "tools.retest_context", &json!({"retest_id": "retest_other"}));
         assert_eq!(o.decision, Decision::Deny);
@@ -2189,6 +2281,204 @@ mod tests {
         );
 
         // A retester tenant cannot become a normal worker: worker type with retest tenant denied above.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_browser_testnet(state: &AppState, id: &str, ports: &[u16]) {
+        let nodes = ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| NodeInfo {
+                index: i,
+                role: if i == 0 { "gateway".into() } else { "peer".into() },
+                id: format!("browser-node-{i}"),
+                ws_url: format!("ws://127.0.0.1:{p}/v1/contract/command"),
+                network_port: 0,
+                data_dir: String::new(),
+                log_path: String::new(),
+                alive: true,
+                hosted: vec![],
+            })
+            .collect();
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: id.into(),
+                name: "browser-lab".into(),
+                status: TestnetStatus::Running,
+                gateways: 1,
+                peers: ports.len().saturating_sub(1),
+                binary: "freenet".into(),
+                created_at: now_iso(),
+                nodes,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn browser_tools_role_gating_and_navigation_policy() {
+        let (state, dir) = temp_state("browser");
+        let run = make_run(&state, "run_br");
+        let planner = "11111111-1111-1111-1111-111111111111";
+        let worker = "22222222-2222-2222-2222-222222222222";
+        let goals = "33333333-3333-3333-3333-333333333333";
+        let reverse = "66666666-6666-6666-6666-666666666666";
+        let retester = "99999999-9999-9999-9999-999999999999";
+        make_agent(&state, &run, planner, "planner", "loophole-planner@h", None);
+        make_agent(&state, &run, worker, "worker", "loophole-worker@h", Some(planner));
+        make_agent(&state, &run, reverse, "reverse", "loophole-reverse@h", Some(planner));
+        make_agent(&state, &run, goals, "goals", "loophole-goals@h", None);
+        seed_browser_testnet(&state, "tn_browser", &[54225, 51924]);
+
+        let browser_tools = crate::browser::tools::TOOL_NAMES;
+        // Worker and reverse may call all 9 browser tools (navigate to a running lab
+        // testnet port is allowed without approval).
+        for (role, caller) in [(AgentRole::Worker, worker), (AgentRole::Reverse, reverse)] {
+            for name in browser_tools {
+                let tool = format!("tools.{name}");
+                let args = if *name == "browser_navigate" {
+                    json!({"url": "http://127.0.0.1:54225/v1/contract/web/abc/"})
+                } else {
+                    json!({})
+                };
+                let o = evaluate(&state, &run, role, caller, &tool, &args);
+                assert_eq!(o.decision, Decision::Allow, "{tool}: {o:?}");
+            }
+        }
+        // Goals/planner never get tools.* (browser included); retester is denied before
+        // any allow_hosts ask.
+        for (role, caller) in [
+            (AgentRole::Planner, planner),
+            (AgentRole::Goals, goals),
+            (AgentRole::Retester, retester),
+        ] {
+            for name in browser_tools {
+                let tool = format!("tools.{name}");
+                let o = evaluate(&state, &run, role, caller, &tool, &json!({}));
+                assert_eq!(o.decision, Decision::Deny, "{tool} for {}", role.as_str());
+                assert!(o.reason.unwrap().contains("worker"), "{tool}");
+            }
+            let o = evaluate(
+                &state,
+                &run,
+                role,
+                caller,
+                "tools.browser_navigate",
+                &json!({"url": "http://127.0.0.1:54225/", "allow_hosts": ["127.0.0.1"]}),
+            );
+            assert_eq!(o.decision, Decision::Deny, "role {} with allow_hosts", role.as_str());
+        }
+        assert!(!retester_tool_allowed("browser_navigate"));
+
+        // Navigation policy: testnet loopback ports (127.0.0.1/localhost) allowed.
+        for url in [
+            "http://127.0.0.1:54225/",
+            "http://127.0.0.1:51924/v1/contract/web/abc/",
+            "http://localhost:54225/",
+        ] {
+            let o = evaluate(&state, &run, AgentRole::Worker, worker, "tools.browser_navigate", &json!({"url": url}));
+            assert_eq!(o.decision, Decision::Allow, "{url}: {o:?}");
+        }
+        // Free allowlist host allowed without allow_hosts.
+        let o = evaluate(
+            &state,
+            &run,
+            AgentRole::Worker,
+            worker,
+            "tools.browser_navigate",
+            &json!({"url": "https://github.com/freenet/freenet-core"}),
+        );
+        assert_eq!(o.decision, Decision::Allow, "{o:?}");
+        // Unapproved public host: denied with hint when no allow_hosts...
+        let o = evaluate(
+            &state,
+            &run,
+            AgentRole::Worker,
+            worker,
+            "tools.browser_navigate",
+            &json!({"url": "https://app.example.com/login"}),
+        );
+        assert_eq!(o.decision, Decision::Deny, "{o:?}");
+        let reason = o.reason.unwrap();
+        assert!(reason.contains("allow_hosts"), "{reason}");
+        assert!(reason.contains("app.example.com"), "{reason}");
+        // ...and an approval ask when allow_hosts names it (generic ASK_ARG_KEYS check).
+        let o = evaluate(
+            &state,
+            &run,
+            AgentRole::Worker,
+            worker,
+            "tools.browser_navigate",
+            &json!({"url": "https://app.example.com/login", "allow_hosts": ["app.example.com"]}),
+        );
+        assert_eq!(o.decision, Decision::Ask, "{o:?}");
+        assert!(o.reason.unwrap().contains("allow_hosts"));
+        // allow_hosts that does not cover the URL host is still denied.
+        let o = evaluate(
+            &state,
+            &run,
+            AgentRole::Worker,
+            worker,
+            "tools.browser_navigate",
+            &json!({"url": "https://app.example.com/login", "allow_hosts": ["other.example"]}),
+        );
+        assert_eq!(o.decision, Decision::Deny, "{o:?}");
+        // Suffix rule in allow_hosts works and asks.
+        let o = evaluate(
+            &state,
+            &run,
+            AgentRole::Worker,
+            worker,
+            "tools.browser_navigate",
+            &json!({"url": "https://sub.example.com/", "allow_hosts": ["*.example.com"]}),
+        );
+        assert_eq!(o.decision, Decision::Ask, "{o:?}");
+
+        // Non-testnet loopback and private/link-local/metadata addresses are denied even
+        // when listed in allow_hosts; schemes other than http/https are denied.
+        for url in [
+            "http://127.0.0.1:8787/",
+            "http://localhost:8787/api/health",
+            "http://127.0.0.1:7509/",
+            "http://[::1]:8787/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1/",
+            "file:///etc/passwd",
+            "chrome://settings",
+        ] {
+            let o = evaluate(&state, &run, AgentRole::Worker, worker, "tools.browser_navigate", &json!({"url": url}));
+            assert_eq!(o.decision, Decision::Deny, "{url} without allow_hosts: {o:?}");
+            // Even with allow_hosts naming the host (or a wildcard), the target stays denied.
+            let o = evaluate(
+                &state,
+                &run,
+                AgentRole::Worker,
+                worker,
+                "tools.browser_navigate",
+                &json!({
+                    "url": url,
+                    "allow_hosts": ["127.0.0.1", "localhost", "10.0.0.1", "192.168.1.1", "169.254.169.254", "*.example.com"]
+                }),
+            );
+            assert_eq!(o.decision, Decision::Deny, "{url} with allow_hosts: {o:?}");
+        }
+        // Missing/invalid URL and malformed allow_hosts are denied (not asked).
+        for args in [
+            json!({}),
+            json!({"url": ""}),
+            json!({"url": "https://app.example.com/", "allow_hosts": "app.example.com"}),
+        ] {
+            let o = evaluate(&state, &run, AgentRole::Worker, worker, "tools.browser_navigate", &args);
+            assert_eq!(o.decision, Decision::Deny, "{args}: {o:?}");
+        }
+        // Unknown browser_* names stay denied as unknown tools tools.
+        let o = evaluate(&state, &run, AgentRole::Worker, worker, "tools.browser_nuke", &json!({}));
+        assert_eq!(o.decision, Decision::Deny, "{o:?}");
+        assert!(o.reason.unwrap().contains("unknown tools tool"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

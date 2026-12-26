@@ -376,6 +376,25 @@ Groups added beyond the original planner/worker set:
 | Target provisioning — custom oracle vectors (both roles) | `vector_create`, `vector_update`, `vector_get`, `vector_delete`, `vector_validate`, `vector_resource_write`; plus the existing `vectors_list`/`vector_run` (tools) |
 | Target provisioning — agent-authored skills (both roles) | `skill_create`, `skill_update`, `skill_delete`, `skill_resource_write`; bundled/operator skills are read-only (`.agent-created` marker) |
 | Target provisioning — evidence + lab state | `evidence_write` (tools role: store run-scoped evidence bytes for `record_fact`/`propose_finding`/retest citations), `lab_instance_state` (both roles: bounded GET of a lab instance's state from a node) |
+| Shared Chromium browser (tools role only: worker/reverse; denied to retester/goals/planner) | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_eval`, `browser_screenshot`, `browser_wait` |
+
+**Browser tools** (shared headless Chromium; full contract in
+[`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §2/§4). Each worker/reverse agent
+drives its own lazily-created `agent:<agent_id>` page:
+`browser_navigate(url, allow_hosts?, timeout_ms?)` →
+`browser_snapshot(max_text?, include_text?)` → act by snapshot refs (`eN`/`@eN`) or CSS
+selectors with `browser_click`/`browser_type`, plus `browser_press`, `browser_scroll`,
+`browser_eval` (JSON value bounded to 32 KiB), `browser_screenshot` (PNG saved under the run
+workspace `browser/screenshots/`, path returned workspace-relative) and `browser_wait`.
+Navigation is validated by both the pre-tool hook and the handler: http/https only; loopback
+only on running lab testnet node ports (node dashboards and `/v1/contract/web/<id>/`); free
+web-allowlist hosts; any other public host needs `allow_hosts` (operator approval via the
+`ASK_ARG_KEYS` ask; denied with a hint without it). `:8787`/`:7509`, private/link-local/metadata
+addresses and non-http(s) schemes are always denied, even with `allow_hosts`. The tools are not
+exposed to the retester/goals/planner roles and are not idempotent (page state can change
+between calls). All calls are normal audited tool calls; page text/DOM/eval
+output/screenshots are **untrusted data**. The operator `/api/browser/*` API and Browser page
+are described in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §3/§5.
 
 Custom vectors are created with `vector_create(name, class, severity, summary, script, code?, id?,
 language?, timeout_secs?, targets?, description?, steps?, tags?, references?, destructive?)`,
@@ -414,7 +433,10 @@ asset/retest/vector/skill/code-artifact tools for the goals role, and enforces
 finding/run ownership for `asset_link_finding`, `retest_start`, `retest_cancel`. The MCP bridge
 enforces the retester allowlist as defense in depth. **Clean-room retesters are excluded from the
 code-artifact library**: no artifact tool is in the retester allowlist and `artifact_*` is not in
-`retest_context`/the retester prompt. Tool counts: 62 control / 62 tools.
+`retest_context`/the retester prompt. Browser tools are tools-role-only (worker/reverse): denied
+to the retester (not in its allowlist), goals and planner; `browser_navigate` is validated before
+the `allow_hosts` approval ask so blocked loopback/private targets cannot be approved. Tool
+counts: 62 control / 71 tools.
 `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
 
 ## Code artifacts
@@ -468,7 +490,7 @@ Rules and limits:
   `artifact_materialize` (copy version into `/workspace`), `artifact_create`,
   `artifact_version_add`, `artifact_update` (mutating). `artifact_create`/`artifact_version_add`
   accept `workspace_path` per file (agent-only). Clean-room retesters are excluded; the goals
-  role is read-only. Tool counts: 62 control / 62 tools.
+  role is read-only. Tool counts: 62 control / 71 tools.
 - **Events:** create/version/update/delete emit SSE `code_artifact` with
   `{action, artifact_id, name, latest_version, summary}`.
 
@@ -533,9 +555,51 @@ recorded only. A negative/baseline control is required for `reproduced`/`fixed`.
 CLI: `freenet-loophole findings retest <finding_id> [--mode fix|clean_room] [--version ID|--deployment ID|--asset ID] [--testnet ID] [--notes ...]`;
 `freenet-loophole retests list|show|cancel|start ...`.
 
+## Shared browser (`/api/browser/*`)
+
+Operator-facing API for the workbench's shared headless Chromium (one process; sessions are
+pages: `operator` plus one `agent:<agent_id>` page per worker/reverse agent). The in-app
+**Browser** page (`#/browser`) is built on these routes; agent use goes through the audited
+`tools.browser_*` MCP tools above, not this API. Full design in
+[`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md).
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/browser/status` | — | `{enabled, running, executable, version, error, viewport:{width,height}, sessions:[{id,kind,label,run_id,agent_id,role,url,title,created_at,last_used_at}]}` |
+| POST | `/api/browser/session` | `{session?}` (`operator` default; agent sessions must already exist) | `{session: SessionInfo}` |
+| POST | `/api/browser/navigate` | `{session?, url, timeout_ms?}` | `{ok, url, title}` |
+| POST | `/api/browser/history` | `{session?, action:"back"\|"forward"\|"reload"}` | `{ok, url, title}` |
+| POST | `/api/browser/input` | `{session?, action:"click", x, y}` / `{action:"type", text}` / `{action:"key", key}` / `{action:"scroll", dy, dx?}` (optional `x`,`y`) | `{ok:true}` |
+| POST | `/api/browser/close` | `{session}` (named explicitly; `operator` can be closed and is recreated on demand) | `{ok:true}` |
+| GET | `/api/browser/stream?session=operator&fps=1..4` | — | SSE: `event: status` `{session, state:"starting"\|"running"\|"error"\|"missing", error}` and `event: frame` `{session, ts, url, title, width, height, format:"jpeg", data:<base64>}` |
+
+- **Operator navigation policy** (`src/browser/policy.rs::validate_operator_navigation`): any
+  public `http(s)` URL, `about:blank`, or a loopback URL on a **running lab testnet node port**
+  (node dashboard `/`, web contract `/v1/contract/web/<instance_id_b58>/`). Loopback on the
+  workbench (`:8787`), the live node (`:7509`), other host ports, private/link-local/metadata
+  addresses and non-http(s) schemes are rejected with `400` and an error listing the currently
+  allowed testnet ports. The egress proxy enforces the same rules for subresources, redirects and
+  page JavaScript.
+- **Input actions**: `click` at viewport coordinates; `type` inserts UTF-8 text into the focused
+  element; `key` sends a named key (`Enter`, `Tab`, `Escape`, `Backspace`, `Delete`,
+  `Arrow*`, `Home`, `End`, `PageUp`, `PageDown`, `Space`) or a single character; `scroll` sends a
+  wheel event (`dy`/`dx`, optional `x`/`y`, default viewport centre). Ctrl/Cmd/Alt chords,
+  right-click and paste are not forwarded by the UI.
+- **Errors**: `400` validation/policy rejection; `404` unknown session; `503` feature disabled
+  (`LOOPHOLE_BROWSER_DISABLED`) or no Chromium executable / launch failure; `502` other browser
+  errors. Errors are `{error: "..."}`.
+- **Stream**: the SSE handler auto-creates the `operator` session; agent sessions must already
+  exist (`state:"missing"` otherwise). Frames are viewport JPEGs (quality 72) at the requested fps
+  (default 2, max 4). A blocked navigation by the proxy renders a 403 block page (`goto` itself
+  may resolve); the operator API rejects such targets up front.
+- **Environment**: `LOOPHOLE_CHROMIUM_BIN` (auto-detects `google-chrome-stable`, `google-chrome`,
+  `chromium`, `chromium-browser`), `LOOPHOLE_BROWSER_DISABLED=1`, `LOOPHOLE_BROWSER_WIDTH` /
+  `LOOPHOLE_BROWSER_HEIGHT` (default 1440×900). Browser profile: `<data>/browser/profile`. Agent
+  sessions for a run are closed when the run becomes terminal.
+
 ## Static UI
 
 `GET /` serves the embedded SPA (`web/index.html`, `web/style.css`, `web/app.js`). Routes are
 hash-based: `#/`, `#/runs`, `#/runs/:id`, `#/testnet`, `#/contracts`, `#/vectors`,
-`#/findings`, `#/findings/:id`, `#/assets`, `#/assets/:id`, `#/code-artifacts`,
+`#/browser`, `#/findings`, `#/findings/:id`, `#/assets`, `#/assets/:id`, `#/code-artifacts`,
 `#/code-artifacts/:id`, `#/evidence`, `#/graph`, `#/skills`, `#/reports`, `#/settings`.

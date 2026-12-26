@@ -4,12 +4,13 @@ The skills library is the operator/agent playbook set for the workbench. It live
 directory per skill with a `SKILL.md` (YAML frontmatter + Markdown body), and is served by the running
 server at `GET /api/skills` / `GET /api/skills/:id` and by the CLI (`freenet-loophole skills list|show`).
 
-Status at 2026-12-26: **31 skills** — 18 vector/host/recon/control skills covering every `skill:`
+Status at 2026-12-26: **32 skills** — 18 vector/host/recon/control skills covering every `skill:`
 referenced by `src/vectors.rs` (30 catalog vectors: 6 Calliope findings, 9 Radica findings, 9 host
 advisories, 6 negative controls; **21 executable** — all contract findings, the three Radica client-fold
 findings and the negative controls). The 9 host entries are catalog-only advisories (no executable
-host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 13 workflow/reverse-reference skills: the
-9 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents and
+host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 14 workflow/reverse-reference skills: the
+10 workflow skills (including `agent-toolbox` for autonomous-run sandbox agents and
+`web-app-pentesting` for the shared Chromium browser,
 `target-provisioning` for new targets/custom vectors), the Calliope reverse bundle index
 `calliope-reverse`, `contract-reverse-engineering`, `rust-crate-sources` and
 `contract-assets-and-retests`. Note: the count/toollist snapshot above refers to the built-in library;
@@ -48,7 +49,8 @@ autonomous agents can also author new skills at runtime with `skill_create`/`ski
 | `evidence-and-findings` | workflow | — | Evidence roles/capture, finding model, confirmation gate, false-positive handling, review. |
 | `exploit-report-authoring` | workflow | — | Generate/review md/json/csv reports: scope, per-finding detail, evidence manifest, disproven leads, remediation. |
 | `mcp-and-api-driving` | workflow | — | REST/SSE/CLI and MCP JSON-RPC driving for external agents; tools, polling, safety, reload. |
-| `agent-toolbox` | workflow | — | Autonomous-run agents inside the bwrap sandbox: tool catalog, testnet relay, free allowlisted web egress, nix, read-only Freenet source at `/freenet-src` (`get_freenet_source_path`), evidence/fact/finding recording, budget and untrusted-data rules. |
+| `agent-toolbox` | workflow | — | Autonomous-run agents inside the bwrap sandbox: tool catalog, shared Chromium browser (`browser_*`; worker/reverse only), testnet relay, free allowlisted web egress, nix, read-only Freenet source at `/freenet-src` (`get_freenet_source_path`), evidence/fact/finding recording, budget and untrusted-data rules. |
+| `web-app-pentesting` | workflow | — (`vector_ids: []`) | Web-app and testnet-UI testing with the shared Chromium browser tools (`browser_navigate`/`snapshot`/`click`/`type`/`press`/`scroll`/`eval`/`screenshot`/`wait`): recon/element map, auth/session/cookie/localStorage inspection, form and input fuzzing, XSS/CSRF checks, screenshot evidence, `allow_hosts` approvals, testnet UI URLs, scope and untrusted-data rules. |
 | `rust-crate-sources` | workflow | — (`vector_ids: []`) | `fetch_crate_source` / `crate_source_list` / read-only `/crate-src`; exact-vs-latest versions; common Freenet contract crates (`freenet-stdlib` 0.8.5, ciborium 0.2, ed25519-dalek 2, blake3, serde, byteorder); inspecting sources, comparing Cargo deps, serialization/signature notes, curl fallback. |
 | `contract-assets-and-retests` | workflow | — (`vector_ids: []`) | Asset kinds app/utility/blob, registering/versioning/linking, read-only `asset_capture_real` (never mutate 7509), `asset_import` to lab testnets, run/intent asset scope, clean-room vs fix retests (`retest_start`/`retest_context`/`retest_record_result`, verdicts + negative control), `_display`/`_reason`. |
 | `target-provisioning` | workflow | — (`vector_ids: []`) | New-target route: sandbox intake (clone/hash/map), `asset_register`/`asset_version_add(workspace_path=…)`/`asset_link`/`asset_import`, `lab_instance_state`, authoring custom oracle vectors (`vector_create`/`vector_update`/`vector_get`/`vector_validate`/`vector_resource_write`, verdict JSON protocol, resources at `/vector`), `vector_run`, `evidence_write`, fix/clean-room retests, agent-authored skills (`skill_create`/`skill_resource_write`), pitfalls from live runs; ships `resources/vector-template.py`. |

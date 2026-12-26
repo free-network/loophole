@@ -178,6 +178,17 @@ pub const TOOLS_TOOLS: &[&str] = &[
     "artifact_create",
     "artifact_version_add",
     "artifact_update",
+    // shared Chromium browser (tools role only: worker/reverse; denied to the
+    // retester, goals and planner by policy; see src/browser/tools.rs)
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "browser_scroll",
+    "browser_eval",
+    "browser_screenshot",
+    "browser_wait",
 ];
 
 /// Read-only / idempotent tools: safe to re-run after a crash interrupted them.
@@ -1144,6 +1155,22 @@ mod tests {
             assert!(!hcl_control.contains(name), "control must not expose {name}");
             assert!(hcl_tools.contains(name), "tools must expose {name}");
         }
+        // Shared Chromium browser tools: tools role only (worker/reverse), never control
+        // (goals/planner) and never idempotent (page state can change between calls).
+        for name in crate::browser::tools::TOOL_NAMES {
+            assert!(!hcl_control.contains(*name), "control must not expose {name}");
+            assert!(hcl_tools.contains(*name), "tools must expose {name}");
+            assert!(
+                !CONTROL_IDEMPOTENT.contains(name),
+                "control idempotent must not include browser tool {name}"
+            );
+            assert!(
+                !TOOLS_IDEMPOTENT.contains(name),
+                "tools idempotent must not include browser tool {name}"
+            );
+        }
+        assert_eq!(hcl_control.len(), 62, "control tool count");
+        assert_eq!(hcl_tools.len(), 71, "tools tool count");
         // Shared code-artifact tools are exposed on both servers (planner/worker/
         // reverse); the policy + dispatch retester allowlist gates the clean-room
         // retester (see subnet::policy::tests).

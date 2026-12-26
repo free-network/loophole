@@ -28,3 +28,6 @@ research/**/scripts/_cases_*.json
 # Nix toolbox build output (scripts/build-toolbox.sh) and vendored subnet build target.
 /nix/toolbox/result
 /target/
+# Nix build result symlinks (`nix build`, `nix build .#subnet`, ...).
+/result
+/result-*

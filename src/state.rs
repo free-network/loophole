@@ -118,6 +118,8 @@ pub struct AppState {
     pub subnet: TokioMutex<Option<crate::subnet::Sidecar>>,
     /// Active sandbox tool calls: key -> host PID, so run cancel can kill them.
     pub active_sandboxes: Mutex<HashMap<String, u32>>,
+    /// Shared Chromium browser (chromiumoxide) for agents and the operator Browser page.
+    pub browser: Arc<crate::browser::BrowserManager>,
 }
 
 impl AppState {
@@ -129,6 +131,7 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .context("build http client")?;
+        let browser = crate::browser::BrowserManager::new(&config)?;
         let state = Arc::new(Self {
             db,
             config,
@@ -142,7 +145,9 @@ impl AppState {
             bootstrap_lock: TokioMutex::new(()),
             subnet: TokioMutex::new(None),
             active_sandboxes: Mutex::new(HashMap::new()),
+            browser,
         });
+        state.browser.attach_state(&state);
         Ok(state)
     }
 
@@ -422,6 +427,21 @@ impl AppState {
         f(&mut run);
         self.db.save_run(&run)?;
         self.emit("run", Some(run_id), None, serde_json::to_value(&run).unwrap_or(serde_json::Value::Null));
+        // When a run reaches a terminal state, close the agent browser pages it left open so
+        // Chromium memory does not accumulate across runs. The operator page is kept. This is
+        // best-effort and only spawned when a Tokio runtime is available (sync unit tests).
+        if run.status.is_terminal() && !run.id.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let browser = self.browser.clone();
+                let run_id = run.id.clone();
+                handle.spawn(async move {
+                    let n = browser.close_run_sessions(&run_id).await;
+                    if n > 0 {
+                        tracing::debug!(run = %run_id, closed = n, "closed agent browser sessions for finished run");
+                    }
+                });
+            }
+        }
         Ok(Some(run))
     }
 

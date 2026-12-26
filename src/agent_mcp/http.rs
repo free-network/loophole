@@ -344,8 +344,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["role"], "tools");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 62);
-        assert_eq!(body["count"], 62);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 71);
+        assert_eq!(body["count"], 71);
         let names: Vec<&str> = body["tools"]
             .as_array()
             .unwrap()
@@ -368,6 +368,9 @@ mod tests {
         assert!(names.contains(&"artifact_create"));
         assert!(names.contains(&"artifact_version_add"));
         assert!(names.contains(&"artifact_update"));
+        for t in crate::browser::tools::TOOL_NAMES {
+            assert!(names.contains(t), "tools role missing browser tool {t}");
+        }
         assert!(!names.contains(&"goal_add"));
         // Every tool schema carries the optional `_display` transcript label.
         for t in body["tools"].as_array().unwrap() {

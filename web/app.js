@@ -9,7 +9,7 @@
      3. safe markdown renderer (skills, reports)
      4. shared view helpers (badges, cards, evidence, instances, graph)
      5. shell chrome: sidebar, topbar, global search, SSE, router
-     6. pages: dashboard, testnet, contracts, attack lab, runs, run detail,
+     6. pages: dashboard, testnet, contracts, attack lab, browser, runs, run detail,
         findings, finding detail, evidence, graph, skills, reports, settings
      7. boot
 
@@ -2746,6 +2746,7 @@ function miniGraphSVG(nodes, edges, opts = {}) {
 
 const ROUTE_NAV = {
   dashboard: 'dashboard', testnet: 'testnet', contracts: 'contracts', vectors: 'vectors',
+  browser: 'browser',
   runs: 'runs', run: 'runs', findings: 'findings', finding: 'findings',
   assets: 'assets', asset: 'assets',
   codeArtifacts: 'code-artifacts', codeArtifact: 'code-artifacts',
@@ -2773,6 +2774,7 @@ function parseRoute() {
   else if (head === 'testnet') name = 'testnet';
   else if (head === 'contracts') name = 'contracts';
   else if (head === 'vectors') name = 'vectors';
+  else if (head === 'browser') name = 'browser';
   else if (head === 'findings') { name = second ? 'finding' : 'findings'; id = second; }
   else if (head === 'assets') { name = second ? 'asset' : 'assets'; id = second; }
   else if (head === 'code-artifacts') { name = second ? 'codeArtifact' : 'codeArtifacts'; id = second; }
@@ -2819,6 +2821,7 @@ function crumbsFor(route) {
     case 'testnet': return [{ label: 'Test network' }];
     case 'contracts': return [{ label: 'Contracts' }];
     case 'vectors': return [{ label: 'Attack lab' }];
+    case 'browser': return [{ label: 'Browser' }];
     case 'findings': return [{ label: 'Findings' }];
     case 'finding': return [{ label: 'Findings', href: '#/findings' }, { label: id || 'finding' }];
     case 'assets': return [{ label: 'Assets' }];
@@ -2842,6 +2845,7 @@ function titleFor(route) {
     case 'testnet': return 'Test network';
     case 'contracts': return 'Contracts';
     case 'vectors': return 'Attack lab';
+    case 'browser': return 'Browser';
     case 'findings': return 'Findings';
     case 'finding': return 'Finding';
     case 'assets': return 'Assets';
@@ -2913,6 +2917,7 @@ async function renderRoute() {
       case 'testnet': await pageTestnet(view, token); break;
       case 'contracts': await pageContracts(view, token); break;
       case 'vectors': await pageVectors(view, token); break;
+      case 'browser': await pageBrowser(view, token); break;
       case 'findings': await pageFindings(view, token); break;
       case 'finding': await pageFindingDetail(view, token, route.id); break;
       case 'assets': await pageAssets(view, token); break;
@@ -2954,6 +2959,7 @@ const QUICK_LINKS = [
   { label: 'Attack lab', sub: 'Exploit vector catalog — run real WASM attacks', href: '#/vectors', icon: 'crosshair' },
   { label: 'Agent runs', sub: 'Event-sourced planner / worker runs', href: '#/runs', icon: 'activity' },
   { label: 'Test network', sub: 'Spawn local nodes, import contracts, read logs', href: '#/testnet', icon: 'network' },
+  { label: 'Browser', sub: 'Shared Chromium — live view, click/type/scroll, testnet quick-open, agent sessions', href: '#/browser', icon: 'browser' },
   { label: 'Findings', sub: 'Evidence-backed vulnerabilities', href: '#/findings', icon: 'shield' },
   { label: 'Assets', sub: 'Contract assets — app / utility / blob, versions, deployments, findings & retests', href: '#/assets', icon: 'layers' },
   { label: 'Code artifacts', sub: 'Shared source, decompiled code, PoCs, patches and notes — versioned with ZIP export', href: '#/code-artifacts', icon: 'code' },
@@ -11110,6 +11116,1259 @@ async function pageSettings(view, token) {
 
   await load();
 }
+
+
+// ---------------------------------------------------------------------------
+// 6n. Shared browser (headless Chromium: live view, input, testnet quick-open)
+// ---------------------------------------------------------------------------
+
+const BW_SPECIAL_KEYS = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
+
+// Browser testnet nodes expose both a WebSocket endpoint and an HTTP dashboard on the same
+// loopback port (`ws://127.0.0.1:<port>/…` → `http://127.0.0.1:<port>/`).
+function browserNodeHttpBase(node) {
+  const raw = String((node && node.ws_url) || '').trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    const port = u.port || (u.protocol === 'wss:' ? '443' : '80');
+    let host = u.hostname;
+    if (!host || host === 'localhost' || host === '[::1]' || host === '::1') host = '127.0.0.1';
+    return `http://${host}:${port}`;
+  } catch { return null; }
+}
+function browserNodePort(node) {
+  const base = browserNodeHttpBase(node);
+  if (!base) return '';
+  try { return new URL(base).port; } catch { return ''; }
+}
+// URL bar validation: http/https/about:blank only. Bare hosts get a scheme
+// (loopback / host:port → http, everything else → https); other schemes are rejected.
+function browserNormalizeUrl(raw) {
+  let v = String(raw == null ? '' : raw).trim();
+  if (!v) return { error: 'Enter a URL to open.' };
+  if (/^about:blank$/i.test(v)) return { url: 'about:blank' };
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(v) || /^(about|data|file|javascript|chrome|view-source|blob):/i.test(v);
+  if (!hasScheme) {
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(v);
+    const hostPort = /^[^/\s:]+:\d+(\/|$)/.test(v);
+    v = (local || hostPort ? 'http://' : 'https://') + v;
+  }
+  let u;
+  try { u = new URL(v); } catch { return { error: 'That does not look like a valid URL. Enter an http:// or https:// address.' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { error: 'Only http://, https:// and about:blank can be opened in the shared browser.' };
+  }
+  if (!u.hostname) return { error: 'The URL is missing a host.' };
+  return { url: u.href };
+}
+function browserSessionLabel(s) {
+  if (!s || s.id === 'operator' || s.kind === 'operator') return 'Operator — shared operator tab';
+  const name = String(s.label || (s.role ? `${s.role} agent` : 'Agent')).trim() || 'Agent';
+  const lower = name.toLowerCase();
+  const parts = [name];
+  // The server label already carries role / short run / short agent for agent sessions; only
+  // append the tokens the label does not already show (role, agent short id, run short id).
+  if (s.role) {
+    const role = String(s.role);
+    if (!lower.includes(role.toLowerCase()) && !lower.includes(role.toLowerCase().replace(/_/g, ' '))) parts.push(`role ${role}`);
+  }
+  if (s.agent_id) {
+    const aid = String(s.agent_id).replace(/^agent:/, '');
+    if (!lower.includes(aid.slice(0, 8).toLowerCase())) parts.push(`agent ${shortId(aid, 8)}`);
+  }
+  if (s.run_id) {
+    const rid = String(s.run_id);
+    const raw = rid.replace(/^run_/, '');
+    if (!lower.includes(raw.slice(0, 8).toLowerCase()) && !lower.includes(rid.slice(0, 8).toLowerCase())) parts.push(`run ${shortId(raw, 10)}`);
+  }
+  return parts.join(' · ');
+}
+function normalizeBrowserStatus(raw) {
+  const src = asObject(raw);
+  const sessions = safeArray(src.sessions).filter((s) => s && typeof s === 'object' && s.id).map((s) => ({
+    id: String(s.id),
+    kind: s.kind || (s.id === 'operator' ? 'operator' : 'agent'),
+    label: s.label || '',
+    run_id: s.run_id || '',
+    agent_id: s.agent_id || '',
+    role: s.role || '',
+    url: s.url || '',
+    title: s.title || '',
+    created_at: s.created_at || '',
+    last_used_at: s.last_used_at || '',
+  }));
+  const vp = asObject(src.viewport);
+  return {
+    enabled: src.enabled !== false,
+    running: !!src.running,
+    executable: typeof src.executable === 'string' && src.executable ? src.executable : null,
+    version: typeof src.version === 'string' && src.version ? src.version : null,
+    error: typeof src.error === 'string' && src.error ? src.error : null,
+    viewport: { width: Number(vp.width) || 0, height: Number(vp.height) || 0 },
+    sessions,
+  };
+}
+
+async function pageBrowser(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  view.innerHTML = `${pageHead({
+    kicker: 'BROWSER',
+    title: 'Shared browser',
+    sub: 'One headless Chromium shared by the Operator and the agents. Watch or take over the Operator tab and any agent browser session on the live view, click, scroll and type directly into the remote page, and jump to running testnet node dashboards and deployed web contracts.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="bw-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/testnet">${icon('network')} Test network</a>`,
+  })}
+  <div class="bw-layout reveal">
+    <div class="bw-main">
+      <section class="panel bw-toolbar-panel" aria-label="Browser controls">
+        <div class="bw-toolbar">
+          <div class="bw-row bw-row-session">
+            <label class="bw-label" for="bw-session">Session</label>
+            <select id="bw-session" class="select bw-session-select" aria-label="Browser session to view and control">
+              <option value="operator">Operator — shared operator tab</option>
+            </select>
+            <span class="bw-agent-count" id="bw-agent-count" hidden></span>
+            <button class="btn btn-xs btn-danger-ghost" type="button" id="bw-close-session" hidden title="Close this agent's browser page">${icon('x')} Close session</button>
+            <span class="bw-session-hint">${icon('info')} Operator tab plus one page per agent</span>
+          </div>
+          <form class="bw-row bw-row-url" id="bw-url-form" novalidate autocomplete="off">
+            <div class="bw-nav-group" role="group" aria-label="History navigation">
+              <button class="icon-btn bw-nav-btn" type="button" id="bw-back" aria-label="Back" title="Back — browser history">${icon('arrow-left')}</button>
+              <button class="icon-btn bw-nav-btn" type="button" id="bw-forward" aria-label="Forward" title="Forward — browser history">${icon('arrow-right')}</button>
+              <button class="icon-btn bw-nav-btn" type="button" id="bw-reload" aria-label="Reload remote page" title="Reload the remote page">${icon('refresh')}</button>
+            </div>
+            <div class="bw-url-field">
+              <span class="bw-url-icon" aria-hidden="true">${icon('globe')}</span>
+              <input class="input mono bw-url-input" id="bw-url" type="url" name="url" inputmode="url" placeholder="https://example.com/  or  http://127.0.0.1:7509/" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="URL to open in the shared browser" aria-describedby="bw-url-error">
+            </div>
+            <button class="btn btn-sm btn-primary bw-go-btn" type="submit" id="bw-go">${icon('arrow-right')} Go</button>
+          </form>
+          <div class="form-error bw-url-error" id="bw-url-error" role="alert" hidden></div>
+          <div class="bw-statusbar" id="bw-statusbar">
+            <span class="bw-conn"><span class="dot is-idle" id="bw-conn-dot"></span><span class="bw-conn-label" id="bw-conn-label">connecting</span></span>
+            <span class="bw-status-sep" aria-hidden="true">·</span>
+            <span class="bw-status-url mono" id="bw-current-url" title="Current URL">—</span>
+            <span class="bw-status-title" id="bw-page-title"></span>
+            <span class="spacer"></span>
+            <span class="bw-status-viewport mono" id="bw-viewport" title="Browser viewport">—</span>
+          </div>
+        </div>
+      </section>
+      <section class="panel bw-view-panel reveal" aria-labelledby="bw-view-title">
+        <div class="bw-view-head">
+          <div class="panel-kicker bw-view-kicker" id="bw-view-title">${icon('eye')} Live view</div>
+          <span class="bw-view-session" id="bw-view-session">Operator</span>
+          <span class="spacer"></span>
+          <span class="bw-view-note">Click to click · scroll to scroll · click, then type to send keys</span>
+        </div>
+        <div class="bw-frame" id="bw-frame" tabindex="-1" role="application" aria-label="Shared Chromium live view. Click and scroll to interact; focus the frame and type to send keys to the remote page." aria-describedby="bw-hint" title="Click to click · scroll to scroll · click, then type to send keys. Right-click and Ctrl/Cmd shortcuts are not forwarded.">
+          <img class="bw-img" id="bw-img" alt="Shared browser live view" draggable="false" hidden>
+          <div class="bw-capture" id="bw-capture" hidden><span class="dot is-live"></span><span>Keyboard captured</span><button class="btn btn-xs btn-secondary" type="button" id="bw-release-keys" title="Stop sending keys to the remote page (Shift+Tab also leaves the frame)">Release keyboard</button></div>
+          <div class="bw-overlay" id="bw-overlay" hidden></div>
+        </div>
+        <div class="bw-hintbar" id="bw-hint">
+          <span class="bw-hint-item">${icon('crosshair')} Click the page to click there</span>
+          <span class="bw-hint-item">${icon('sliders')} Scroll over the page to scroll</span>
+          <span class="bw-hint-item">${icon('terminal')} Click the page, then type: single characters and Enter, Tab, Esc, Backspace, Delete, arrows, Home/End, PageUp/PageDown, Space are forwarded</span>
+          <span class="bw-hint-item bw-hint-muted">${icon('lock')} Ctrl/Cmd/Alt shortcuts stay in the workbench · Shift+Tab leaves the frame · right-click is not forwarded</span>
+        </div>
+      </section>
+    </div>
+    <aside class="bw-side" aria-label="Browser side panels">
+      <section class="panel bw-side-panel bw-testnets-panel reveal" aria-labelledby="bw-testnets-title">
+        <div class="panel-head">
+          <div class="panel-head-main">
+            <div class="panel-kicker">${icon('network')} Quick open</div>
+            <div class="panel-title" id="bw-testnets-title">Testnet quick-open</div>
+            <div class="panel-sub">Open a running testnet node dashboard or a deployed web contract in the <strong>Operator</strong> tab (agent pages are never navigated).</div>
+          </div>
+          <div class="panel-actions"><button class="btn btn-xs btn-secondary" type="button" id="bw-testnets-refresh">${icon('refresh')} Refresh</button></div>
+        </div>
+        <div id="bw-testnets-body"><div class="sk sk-line w-30"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></div>
+        <div class="bw-side-note">${icon('info')}<span>Web contract routes (<code>/v1/contract/web/&lt;instance_id_b58&gt;/</code>) are served by the testnet node itself; node dashboards live at <code>/</code> on the node's HTTP port.</span></div>
+      </section>
+      <section class="panel bw-side-panel reveal" aria-labelledby="bw-runtime-title">
+        <div class="panel-head">
+          <div class="panel-head-main">
+            <div class="panel-kicker">${icon('cpu')} Runtime</div>
+            <div class="panel-title" id="bw-runtime-title">Browser runtime</div>
+          </div>
+        </div>
+        <div class="bw-rt" id="bw-runtime"><div class="bw-rt-row"><span class="bw-rt-key">Status</span><span class="bw-rt-val dim">checking…</span></div></div>
+        <p class="hint bw-rt-hint">${icon('info')}<span>Set <code>LOOPHOLE_CHROMIUM_BIN</code> to the Chrome/Chromium binary, <code>LOOPHOLE_BROWSER_DISABLED=1</code> to turn the feature off, and <code>LOOPHOLE_BROWSER_WIDTH</code> / <code>LOOPHOLE_BROWSER_HEIGHT</code> for the viewport. Restart the workbench after changing env.</span></p>
+      </section>
+      <section class="panel bw-side-panel bw-help reveal" aria-labelledby="bw-help-title">
+        <div class="panel-head">
+          <div class="panel-head-main">
+            <div class="panel-kicker">${icon('info')} Notes</div>
+            <div class="panel-title" id="bw-help-title">Using this browser</div>
+          </div>
+        </div>
+        <ul class="bw-help-list">
+          <li><b>Shared, one profile.</b> Agents and the Operator share one headless Chromium profile (cookies/localStorage per origin). Each agent gets its own page; pick it in the session selector to mirror its page, or take over and interact. Close an agent session to drop its page — its next browser tool call creates a new one.</li>
+          <li><b>Egress is restricted.</b> The embedded browser sends traffic through the workbench egress proxy: public web is allowed, and loopback is limited to the ports of running testnet nodes. This workbench, the live node and other host services are blocked. Your normal browser can reach anything — this one cannot.</li>
+          <li><b>Testnet apps.</b> Node dashboard: <code>http://127.0.0.1:&lt;port&gt;/</code> · web contract: <code>http://127.0.0.1:&lt;port&gt;/v1/contract/web/&lt;instance_id_b58&gt;/</code>. Use the quick-open panel or paste the address into the URL bar.</li>
+          <li><b>Keyboard.</b> Click the frame to focus it (the capture badge shows keyboard is live), then type. Single characters and Enter, Tab, Esc, Backspace, Delete, arrows, Home/End, PageUp/PageDown and Space are forwarded to the focused remote element. Ctrl/Cmd/Alt chords and function keys stay with the workbench; Shift+Tab leaves the frame, as does clicking outside or <em>Release keyboard</em>.</li>
+          <li><b>Input limits.</b> Right-click, file dialogs, paste via Ctrl+V, IME composition and hover-only menus are not forwarded. Use the agent tools (<code>browser_snapshot</code>, <code>browser_type</code>, …) or paste text into a focused field through the agent when you need those.</li>
+        </ul>
+      </section>
+    </aside>
+  </div>`;
+
+  // ---- element refs --------------------------------------------------------
+  const sessionSelect = q('#bw-session');
+  const agentCountEl = q('#bw-agent-count');
+  const closeBtn = q('#bw-close-session');
+  const urlForm = q('#bw-url-form');
+  const urlInput = q('#bw-url');
+  const urlErrorEl = q('#bw-url-error');
+  const goBtn = q('#bw-go');
+  const backBtn = q('#bw-back');
+  const forwardBtn = q('#bw-forward');
+  const reloadBtn = q('#bw-reload');
+  const connDot = q('#bw-conn-dot');
+  const connLabel = q('#bw-conn-label');
+  const curUrlEl = q('#bw-current-url');
+  const pageTitleEl = q('#bw-page-title');
+  const viewportEl = q('#bw-viewport');
+  const viewSessionEl = q('#bw-view-session');
+  const frameEl = q('#bw-frame');
+  const imgEl = q('#bw-img');
+  const captureEl = q('#bw-capture');
+  const releaseBtn = q('#bw-release-keys');
+  const overlayEl = q('#bw-overlay');
+  const testnetsBody = q('#bw-testnets-body');
+  const testnetsRefreshBtn = q('#bw-testnets-refresh');
+  const runtimeEl = q('#bw-runtime');
+
+  // ---- page state ----------------------------------------------------------
+  let closed = false;
+  let status = null;            // normalized /api/browser/status
+  let statusError = null;
+  let statusSeq = 0;
+  let statusTimer = null;
+  let currentSession = 'operator';
+  let currentUrl = '';
+  let currentTitle = '';
+  let urlDirty = false;
+  let sessionsSig = '';
+  let stream = null;            // EventSource
+  let streamSession = null;
+  let streamConn = 'idle';      // idle | connecting | live | reconnecting
+  let streamState = 'idle';     // idle | starting | running | error | missing
+  let streamError = '';
+  let streamAttempts = 0;
+  let streamBlocked = false;
+  let streamReconnectTimer = null;
+  let streamOpenedAt = 0;
+  let runningSince = 0;
+  let lastFrameAt = 0;
+  let frameWatchdog = null;
+  let frame = null;             // last accepted frame metadata
+  let frameW = 0;
+  let frameH = 0;
+  let overlaySig = '';
+  let inputChain = Promise.resolve();
+  let lastInputErr = { msg: '', at: 0 };
+  const pendingScroll = { dy: 0, x: null, y: null, timer: null };
+  let testnets = [];
+  let instancesByTn = {};
+  let testnetsSig = '';
+  let testnetsLoaded = false;
+  let testnetsSeq = 0;
+  let testnetsTimer = null;
+  let testnetsRenderedSig = '';
+  const quickSel = {};          // testnet id → { contractId, nodeIndex }
+
+  const statusSoon = debounce(() => { if (!closed && isCurrent(token)) refreshStatus(); }, 400);
+  const testnetsSoon = debounce(() => { if (!closed && isCurrent(token)) loadTestnets(); }, 500);
+
+  // ---- validation / URL bar ------------------------------------------------
+  function showUrlError(message) {
+    if (!urlErrorEl) return;
+    urlErrorEl.hidden = false;
+    urlErrorEl.innerHTML = `${icon('alert')}<span>${esc(message || 'Navigation failed.')}</span>`;
+    urlInput.classList.add('is-invalid');
+    urlInput.setAttribute('aria-invalid', 'true');
+  }
+  function clearUrlError() {
+    if (!urlErrorEl) return;
+    urlErrorEl.hidden = true;
+    urlErrorEl.innerHTML = '';
+    urlInput.classList.remove('is-invalid');
+    urlInput.removeAttribute('aria-invalid');
+  }
+  function setUrlInput(value) {
+    const v = String(value == null ? '' : value);
+    if (urlInput.value !== v) urlInput.value = v;
+  }
+  function updateCurrentUrl(url, title) {
+    currentUrl = String(url || '');
+    currentTitle = String(title || '');
+    if (curUrlEl) {
+      curUrlEl.textContent = currentUrl || '—';
+      curUrlEl.title = currentUrl || 'Current URL';
+    }
+    if (pageTitleEl) {
+      pageTitleEl.textContent = currentTitle ? `— ${currentTitle}` : '';
+      pageTitleEl.title = currentTitle;
+    }
+  }
+  function updateUrlFromFrame() {
+    if (!frame) return;
+    if (urlDirty || document.activeElement === urlInput) return;
+    setUrlInput(frame.url || '');
+  }
+
+  // ---- stream lifecycle ----------------------------------------------------
+  function stopStream() {
+    if (streamReconnectTimer) { clearTimeout(streamReconnectTimer); streamReconnectTimer = null; }
+    if (stream) {
+      const es = stream;
+      stream = null;
+      try { es.close(); } catch { /* noop */ }
+    }
+    streamSession = null;
+    streamConn = 'idle';
+  }
+  function cancelPendingScroll() {
+    if (pendingScroll.timer) { clearTimeout(pendingScroll.timer); pendingScroll.timer = null; }
+    pendingScroll.dy = 0; pendingScroll.x = null; pendingScroll.y = null;
+  }
+  function resetStream() {
+    stopStream();
+    cancelPendingScroll();
+    frame = null;
+    streamState = 'idle';
+    streamConn = 'idle';
+    streamError = '';
+    streamAttempts = 0;
+    streamOpenedAt = 0;
+    runningSince = 0;
+    lastFrameAt = 0;
+    overlaySig = '';
+    if (imgEl) { imgEl.hidden = true; imgEl.removeAttribute('src'); imgEl.alt = 'Shared browser live view'; }
+    if (captureEl) captureEl.hidden = true;
+    frameEl.classList.remove('is-focused');
+  }
+  function streamAllowed() {
+    if (closed) return false;
+    if (!status || status.enabled === false) return false;
+    // If a launch already failed (or status reports no executable), don't hammer the stream;
+    // the overlay explains the state and Retry (or a fixed status) re-attempts.
+    if (streamBlocked && !status.running && (status.error || !status.executable)) return false;
+    return true;
+  }
+  function ensureStream() {
+    if (closed || !isCurrent(token)) return;
+    if (!streamAllowed()) {
+      if (stream) stopStream();
+      return;
+    }
+    if (stream && streamSession === currentSession) return;
+    startStream();
+  }
+  function scheduleStreamReconnect() {
+    if (streamReconnectTimer || closed) return;
+    streamConn = 'reconnecting';
+    const delay = Math.min(8000, 1500 * Math.pow(2, Math.min(3, streamAttempts++)));
+    streamReconnectTimer = setTimeout(() => {
+      streamReconnectTimer = null;
+      if (closed || !isCurrent(token)) return;
+      if (!streamAllowed()) { renderUi(); return; }
+      if (!stream || streamSession !== currentSession) startStream();
+      refreshStatus();
+    }, delay);
+  }
+  // A stream that stays open but stops delivering frames (stalled proxy/SSE pipe) would leave
+  // a stale last frame on screen; the watchdog reconnects it instead of waiting forever.
+  function reconnectStalledStream() {
+    if (closed || streamReconnectTimer) return;
+    if (stream) {
+      const es = stream;
+      stream = null;
+      try { es.close(); } catch { /* noop */ }
+    }
+    streamConn = 'reconnecting';
+    streamAttempts = 0;
+    renderUi();
+    scheduleStreamReconnect();
+    statusSoon();
+  }
+  function startStream() {
+    if (closed || !isCurrent(token)) return;
+    if (typeof EventSource === 'undefined') {
+      streamState = 'error';
+      streamError = 'This browser does not support EventSource, which the live view needs.';
+      renderUi();
+      return;
+    }
+    stopStream();
+    cancelPendingScroll();
+    const sess = currentSession;
+    streamSession = sess;
+    streamConn = 'connecting';
+    streamState = 'idle';
+    streamError = '';
+    overlaySig = '';
+    streamOpenedAt = Date.now();
+    runningSince = 0;
+    lastFrameAt = 0;
+    let es;
+    try { es = new EventSource(`/api/browser/stream?session=${enc(sess)}&fps=2`); }
+    catch {
+      streamSession = null;
+      streamConn = 'reconnecting';
+      scheduleStreamReconnect();
+      renderUi();
+      return;
+    }
+    stream = es;
+    renderUi();
+    es.addEventListener('frame', (e) => {
+      if (stream !== es || closed || sess !== currentSession) return;
+      let data;
+      try { data = JSON.parse(e.data); } catch { return; }
+      applyFramePayload(data);
+    });
+    es.addEventListener('status', (e) => {
+      if (stream !== es || closed || sess !== currentSession) return;
+      let data;
+      try { data = JSON.parse(e.data); } catch { return; }
+      applyStreamStatus(data);
+    });
+    es.onopen = () => {
+      if (stream !== es || closed) return;
+      streamConn = 'live';
+      streamAttempts = 0;
+      renderUi();
+    };
+    es.onerror = () => {
+      if (stream !== es || closed) return;
+      streamConn = 'reconnecting';
+      renderUi();
+      // readyState 2 (CLOSED): the server ended the stream (restart/404) — reconnect manually with backoff.
+      // readyState 0/1: the browser retries on its own; `onopen` restores the live state.
+      if (es.readyState === 2) {
+        if (stream === es) {
+          try { es.close(); } catch { /* noop */ }
+          stream = null;
+        }
+        if (status && !status.running && (status.error || !status.executable)) {
+          // No executable / known launch error: one failed attempt is enough — surface the
+          // status-based guidance overlay instead of a reconnect loop.
+          streamBlocked = true;
+          streamConn = 'idle';
+          renderUi();
+          return;
+        }
+        scheduleStreamReconnect();
+      }
+    };
+  }
+
+  // ---- stream payloads -----------------------------------------------------
+  function setFrameAspect(w, h) {
+    const width = Number(w) || 0;
+    const height = Number(h) || 0;
+    if (!width || !height) return;
+    if (width === frameW && height === frameH) return;
+    frameW = width;
+    frameH = height;
+    frameEl.style.aspectRatio = `${width} / ${height}`;
+    if (viewportEl) {
+      viewportEl.textContent = `${width}×${height}`;
+      viewportEl.title = `Browser viewport ${width}×${height} px`;
+    }
+  }
+  function applyFramePayload(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.session && data.session !== currentSession) return;
+    if (typeof data.data !== 'string' || !data.data) return;
+    const vpW = status && status.viewport && status.viewport.width ? status.viewport.width : 0;
+    const vpH = status && status.viewport && status.viewport.height ? status.viewport.height : 0;
+    const w = Number(data.width) || frameW || vpW || 1440;
+    const h = Number(data.height) || frameH || vpH || 900;
+    setFrameAspect(w, h);
+    const fmt = String(data.format || 'jpeg').toLowerCase();
+    const mime = fmt === 'png' ? 'image/png' : 'image/jpeg';
+    const url = typeof data.url === 'string' ? data.url : '';
+    const title = typeof data.title === 'string' ? data.title : '';
+    const staleStatus = !status || !status.running || !!status.error || streamBlocked;
+    lastFrameAt = Date.now();
+    frame = { width: w, height: h, url, title, ts: data.ts || null };
+    streamConn = 'live';
+    streamState = 'running';
+    streamError = '';
+    if (status && (!status.running || status.error || streamBlocked)) {
+      // A frame means the browser is up: reflect that in the runtime panel immediately; the
+      // next status poll confirms executable/version/sessions.
+      status.running = true;
+      status.error = null;
+      streamBlocked = false;
+      renderRuntime();
+    }
+    imgEl.alt = title ? `Shared browser live view: ${title}` : 'Shared browser live view';
+    imgEl.src = `data:${mime};base64,${data.data}`;
+    imgEl.hidden = false;
+    updateUrlFromFrame();
+    updateCurrentUrl(url, title);
+    renderViewChrome();
+    if (staleStatus) statusSoon();
+    else maybeRefreshStatusFromFrame();
+  }
+  function applyStreamStatus(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.session && data.session !== currentSession) return;
+    const st = String(data.state || '').toLowerCase();
+    let staleStatus = false;
+    if (st === 'starting') {
+      streamState = 'starting';
+      streamError = '';
+      runningSince = 0;
+      frame = null;
+      imgEl.hidden = true;
+    } else if (st === 'running') {
+      streamState = 'running';
+      streamError = '';
+      runningSince = Date.now();
+      if (status && (!status.running || status.error || streamBlocked)) {
+        status.running = true;
+        status.error = null;
+        streamBlocked = false;
+        staleStatus = true;
+      }
+    } else if (st === 'error') {
+      streamState = 'error';
+      streamError = String(data.error || 'The browser could not be started.');
+      runningSince = 0;
+    } else if (st === 'missing') {
+      streamState = 'missing';
+      streamError = '';
+      runningSince = 0;
+      frame = null;
+      imgEl.hidden = true;
+    } else {
+      return;
+    }
+    renderUi();
+    if (st === 'running') { if (staleStatus) statusSoon(); else maybeRefreshStatusFromFrame(); }
+    if (st === 'error' || st === 'missing') statusSoon();
+  }
+  function maybeRefreshStatusFromFrame() {
+    // Refresh status when a page comes alive (running/sessions may be stale) or when an
+    // agent session shows up in the stream before the poll has listed it.
+    if (!status || !status.running) { statusSoon(); return; }
+    if (currentSession !== 'operator' && !safeArray(status.sessions).some((s) => s.id === currentSession)) statusSoon();
+  }
+
+  // ---- status + controls ---------------------------------------------------
+  function sessionList() {
+    const raw = status ? safeArray(status.sessions).filter((s) => s && s.id) : [];
+    const operator = raw.find((s) => s.id === 'operator') || { id: 'operator', kind: 'operator', label: 'Operator' };
+    const agents = raw.filter((s) => s.id !== 'operator').sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || String(a.id).localeCompare(String(b.id)));
+    return [operator, ...agents];
+  }
+  function syncSessions() {
+    if (closed) return;
+    const list = sessionList();
+    const sig = list.map((s) => [s.id, s.kind || '', s.label || '', s.role || '', s.agent_id || '', s.run_id || ''].join('\u0001')).join('\u0002');
+    if (sig !== sessionsSig) {
+      sessionsSig = sig;
+      sessionSelect.innerHTML = list.map((s) => `<option value="${esc(s.id)}">${esc(browserSessionLabel(s))}</option>`).join('');
+    }
+    const selectedGone = currentSession !== 'operator' && !list.some((s) => s.id === currentSession);
+    if (selectedGone) {
+      const gone = currentSession;
+      currentSession = 'operator';
+      urlDirty = false;
+      clearUrlError();
+      resetStream();
+      sessionSelect.value = 'operator';
+      const op = list.find((s) => s.id === 'operator');
+      setUrlInput(op && op.url ? op.url : '');
+      updateCurrentUrl(op && op.url ? op.url : '', op && op.title ? op.title : '');
+      renderUi();
+      ensureStream();
+      statusSoon();
+      toast({ type: 'info', title: 'Session closed', message: `Agent session ${shortId(gone, 18)} is no longer open — switched to Operator.` });
+    }
+    if (sessionSelect.value !== currentSession) sessionSelect.value = currentSession;
+    const cur = list.find((s) => s.id === currentSession);
+    sessionSelect.title = cur ? browserSessionLabel(cur) : '';
+    const agents = list.filter((s) => s.id !== 'operator').length;
+    if (agentCountEl) {
+      agentCountEl.hidden = agents === 0;
+      agentCountEl.textContent = agents ? `${agents} agent session${agents === 1 ? '' : 's'}` : '';
+    }
+    if (closeBtn) {
+      const isAgent = currentSession !== 'operator';
+      closeBtn.hidden = !isAgent;
+      closeBtn.disabled = !isAgent;
+      closeBtn.title = cur && isAgent ? `Close ${browserSessionLabel(cur)}` : 'Close agent browser session';
+    }
+    if (viewSessionEl) {
+      viewSessionEl.textContent = cur ? browserSessionLabel(cur) : currentSession;
+      viewSessionEl.title = cur ? `${browserSessionLabel(cur)} (${currentSession})` : currentSession;
+    }
+  }
+  function canInteract() {
+    if (closed || (status && status.enabled === false)) return false;
+    return streamState === 'running' && !!frame;
+  }
+  function navAllowed() {
+    if (closed) return false;
+    if (streamState === 'missing' || streamState === 'error') return false;
+    if (status && status.enabled === false) return false;
+    if (streamState === 'running' || streamState === 'starting') return true;
+    if (statusError && streamConn !== 'live') return false;
+    if (!status) return false;
+    return !!(status.running || status.executable);
+  }
+  function pageReady() {
+    if (status && status.enabled === false) return false;
+    if (streamState === 'running') return true;
+    if (streamState === 'starting' || streamState === 'missing' || streamState === 'error') return false;
+    return !!(status && status.running && navAllowed());
+  }
+  function syncCapture() {
+    const focused = !closed && document.activeElement === frameEl && canInteract();
+    if (captureEl) captureEl.hidden = !focused;
+    frameEl.classList.toggle('is-focused', focused);
+  }
+  function updateControls() {
+    if (!urlInput || !goBtn) return;
+    const navOk = navAllowed();
+    const ready = pageReady();
+    const live = canInteract();
+    urlInput.disabled = !navOk;
+    goBtn.disabled = !navOk;
+    backBtn.disabled = !ready;
+    forwardBtn.disabled = !ready;
+    reloadBtn.disabled = !ready;
+    frameEl.classList.toggle('is-interactive', live);
+    frameEl.tabIndex = live ? 0 : -1;
+    if (!live && document.activeElement === frameEl) {
+      try { frameEl.blur(); } catch { /* noop */ }
+    }
+    syncCapture();
+  }
+  function connInfo() {
+    if (status && status.enabled === false) return { tone: 'is-idle', label: 'disabled' };
+    if (streamState === 'error') return { tone: 'is-bad', label: 'error' };
+    if (streamState === 'missing') return { tone: 'is-warn', label: 'no session' };
+    if (streamState === 'starting') return { tone: 'is-warn', label: 'starting' };
+    if (streamState === 'running' && streamConn === 'live') return { tone: 'is-live', label: 'live' };
+    if (streamConn === 'reconnecting') return { tone: 'is-warn', label: 'reconnecting' };
+    return { tone: streamState === 'running' ? 'is-live' : 'is-idle', label: streamState === 'running' ? 'live' : 'connecting' };
+  }
+  function renderStatusbar() {
+    if (!connDot || !connLabel) return;
+    const info = connInfo();
+    connDot.className = `dot ${info.tone}`;
+    connLabel.textContent = info.label;
+    const vp = frame ? { width: frame.width, height: frame.height } : (status && status.viewport && status.viewport.width ? status.viewport : null);
+    if (viewportEl) {
+      viewportEl.textContent = vp && vp.width ? `${vp.width}×${vp.height}` : '—';
+      viewportEl.title = vp && vp.width ? `Browser viewport ${vp.width}×${vp.height} px` : 'Browser viewport';
+    }
+  }
+  const ENV_HINT = 'Set <code>LOOPHOLE_CHROMIUM_BIN</code> to the Chrome/Chromium executable (or install <code>google-chrome</code> / <code>chromium</code> on <code>PATH</code>) and restart the workbench.';
+  function currentOverlay() {
+    if (!status && statusError) {
+      return { key: 'status-error', mode: 'error', iconName: 'alert', title: 'Browser API unavailable', text: statusError.message || 'Could not load /api/browser/status.', hintHtml: 'The API server may be starting, or this build may not expose <code>/api/browser/*</code>. Rebuild or restart the workbench, then retry.', actions: [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }] };
+    }
+    if (status && status.enabled === false) {
+      return { key: 'disabled', mode: 'warn', iconName: 'alert', title: 'Shared browser is disabled', text: 'The browser feature is turned off for this workbench (LOOPHOLE_BROWSER_DISABLED). Agent browser tools and the live view are unavailable.', hintHtml: `Remove <code>LOOPHOLE_BROWSER_DISABLED</code> from the environment and restart the workbench. ${ENV_HINT}`, actions: [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }] };
+    }
+    if (streamState === 'error') {
+      return { key: 'error', mode: 'error', iconName: 'alert', title: 'Browser unavailable', text: streamError || (status && status.error) || 'The browser could not be started.', hintHtml: ENV_HINT, actions: [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }] };
+    }
+    if (streamState === 'missing') {
+      return {
+        key: 'missing', mode: 'warn', iconName: 'alert', title: 'Session not found',
+        text: `No browser page is open for "${currentSession}". It may have been closed, or the agent has not used a browser tool yet.`,
+        hintHtml: 'Pick another session, or return to the Operator tab.',
+        actions: currentSession !== 'operator'
+          ? [{ label: 'View Operator', icon: 'browser', action: 'operator', variant: 'btn-primary' }]
+          : [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }],
+      };
+    }
+    if (streamState === 'starting') {
+      return { key: 'starting', mode: 'loading', title: 'Starting shared browser…', text: 'Launching headless Chromium; the first launch can take a few seconds.' };
+    }
+    if (streamState === 'running' && frame) return null;
+    if (streamState === 'running') {
+      return { key: 'waiting', mode: 'loading', title: 'Waiting for the first frame…', text: 'The page is open; the first capture is on its way.' };
+    }
+    if (status && !status.running && status.error) {
+      return { key: 'launch-error', mode: 'error', iconName: 'alert', title: 'Browser unavailable', text: status.error, hintHtml: ENV_HINT, actions: [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }] };
+    }
+    if (status && !status.running && !status.executable) {
+      return { key: 'no-exec', mode: 'warn', iconName: 'alert', title: 'No Chromium executable found', text: 'The workbench could not find Chrome/Chromium to launch the shared browser.', hintHtml: ENV_HINT, actions: [{ label: 'Retry', icon: 'refresh', action: 'retry', variant: 'btn-primary' }] };
+    }
+    if (streamConn === 'reconnecting') {
+      return { key: 'reconnecting', mode: 'loading', title: 'Reconnecting to the live view…', text: 'The browser stream dropped; retrying.' };
+    }
+    return { key: 'connecting', mode: 'loading', title: 'Connecting to the shared browser…', text: status && status.running ? 'Opening the live-view stream.' : 'Launching or attaching headless Chromium on first use.' };
+  }
+  function renderOverlay() {
+    if (!overlayEl) return;
+    const ov = currentOverlay();
+    const sig = ov ? [ov.key, ov.title, ov.text || '', ov.hintHtml || '', (ov.actions || []).map((a) => a.action).join(',')].join('|') : 'none';
+    if (sig === overlaySig) return;
+    overlaySig = sig;
+    if (!ov) {
+      overlayEl.hidden = true;
+      overlayEl.innerHTML = '';
+      return;
+    }
+    overlayEl.hidden = false;
+    overlayEl.className = `bw-overlay bw-overlay--${ov.mode || 'loading'}`;
+    overlayEl.innerHTML = `<div class="bw-overlay-card">
+      <div class="bw-overlay-icon">${ov.mode === 'loading' ? spinner('spinner-lg') : icon(ov.iconName || 'alert')}</div>
+      <div class="bw-overlay-title">${esc(ov.title)}</div>
+      ${ov.text ? `<p class="bw-overlay-text">${esc(ov.text)}</p>` : ''}
+      ${ov.hintHtml ? `<p class="bw-overlay-hint">${ov.hintHtml}</p>` : ''}
+      ${(ov.actions && ov.actions.length) ? `<div class="bw-overlay-actions">${ov.actions.map((a) => `<button class="btn btn-sm ${a.variant || 'btn-secondary'}" type="button" data-bw-overlay-action="${esc(a.action)}">${icon(a.icon || 'refresh')}<span>${esc(a.label)}</span></button>`).join('')}</div>` : ''}
+    </div>`;
+  }
+  function runtimeRow(label, value) {
+    return `<div class="bw-rt-row"><span class="bw-rt-key">${esc(label)}</span><span class="bw-rt-val">${value}</span></div>`;
+  }
+  function renderRuntime() {
+    if (!runtimeEl) return;
+    if (!status && statusError) {
+      runtimeEl.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Status unavailable</span>${esc(statusError.message || 'Could not load /api/browser/status.')}</div></div>`;
+      return;
+    }
+    if (!status) {
+      runtimeEl.innerHTML = runtimeRow('Status', '<span class="dim">checking…</span>');
+      return;
+    }
+    const cur = sessionList().find((s) => s.id === currentSession) || { id: currentSession, kind: 'operator' };
+    const feature = status.enabled ? pill('enabled', 'green', { dot: true }) : pill('disabled', 'gray', { dot: true });
+    const proc = !status.enabled
+      ? pill('off', 'gray', { dot: true })
+      : status.running
+        ? pill('running', 'green', { dot: true })
+        : status.error
+          ? pill('launch failed', 'red', { dot: true })
+          : pill('idle — launches on use', 'gray', { dot: true });
+    const exe = status.executable
+      ? `<span class="bw-rt-path mono" title="${esc(status.executable)}">${esc(truncate(status.executable, 30))}</span>${copyBtn(status.executable, 'Copy executable path')}`
+      : '<span class="dim">not found</span>';
+    const vp = frame ? `${frame.width}×${frame.height}` : (status.viewport && status.viewport.width ? `${status.viewport.width}×${status.viewport.height}` : '');
+    const sessLabel = browserSessionLabel(cur);
+    const err = status.error || (streamState === 'error' ? streamError : '');
+    runtimeEl.innerHTML = [
+      runtimeRow('Feature', feature),
+      runtimeRow('Process', proc),
+      runtimeRow('Session', `<span class="bw-rt-session" title="${esc(sessLabel)} (${esc(currentSession)})">${esc(truncate(sessLabel, 44))}</span>`),
+      runtimeRow('Executable', exe),
+      runtimeRow('Version', status.version ? `<span class="mono">${esc(status.version)}</span>` : '<span class="dim">—</span>'),
+      runtimeRow('Viewport', vp ? `<span class="mono">${esc(vp)}</span>` : '<span class="dim">—</span>'),
+      err ? `<div class="alert alert-error bw-rt-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Browser error</span>${esc(err)}</div></div>` : '',
+    ].join('');
+  }
+  function renderViewChrome() {
+    renderStatusbar();
+    renderOverlay();
+    updateControls();
+    syncCapture();
+  }
+  function renderUi() {
+    renderStatusbar();
+    renderOverlay();
+    updateControls();
+    renderRuntime();
+  }
+
+  // ---- status polling ------------------------------------------------------
+  async function refreshStatus() {
+    if (closed || !isCurrent(token)) return;
+    const seq = ++statusSeq;
+    let raw;
+    try {
+      raw = await api.get('/api/browser/status');
+    } catch (err) {
+      if (seq !== statusSeq || closed || !isCurrent(token)) return;
+      if (err && err.name === 'AbortError') return;
+      statusError = err || new Error('Could not load browser status.');
+      renderUi();
+      return;
+    }
+    if (seq !== statusSeq || closed || !isCurrent(token)) return;
+    status = normalizeBrowserStatus(raw);
+    statusError = null;
+    if (status.running || (status.executable && !status.error) || status.enabled === false) streamBlocked = false;
+    if (status.viewport && status.viewport.width) setFrameAspect(status.viewport.width, status.viewport.height);
+    syncSessions();
+    ensureStream();
+    renderUi();
+  }
+
+  // ---- input (queued, ordered) ---------------------------------------------
+  function queueInput(payload) {
+    if (!canInteract()) return;
+    const session = currentSession;
+    inputChain = inputChain.then(async () => {
+      if (closed || session !== currentSession || !canInteract()) return;
+      try {
+        await api.post('/api/browser/input', { session, ...payload });
+      } catch (err) {
+        const msg = (err && err.message) || 'Input failed';
+        const now = Date.now();
+        if (msg !== lastInputErr.msg || now - lastInputErr.at > 4000) {
+          lastInputErr = { msg, at: now };
+          toast({ type: 'error', title: 'Browser input failed', message: msg });
+        }
+      }
+    });
+  }
+  function viewportPoint(e) {
+    if (!imgEl || !frame) return null;
+    const fw = frame.width || frameW || 0;
+    const fh = frame.height || frameH || 0;
+    if (!fw || !fh) return null;
+    const r = imgEl.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    const scale = Math.min(r.width / fw, r.height / fh);
+    if (!scale) return null;
+    const dw = fw * scale;
+    const dh = fh * scale;
+    const ox = r.left + (r.width - dw) / 2;
+    const oy = r.top + (r.height - dh) / 2;
+    const px = (e.clientX - ox) / scale;
+    const py = (e.clientY - oy) / scale;
+    if (px < -0.01 || py < -0.01 || px > fw + 0.01 || py > fh + 0.01) return null;
+    return { x: Math.round(Math.max(0, Math.min(fw, px)) * 10) / 10, y: Math.round(Math.max(0, Math.min(fh, py)) * 10) / 10 };
+  }
+  function flushScroll() {
+    pendingScroll.timer = null;
+    const dy = pendingScroll.dy;
+    const x = pendingScroll.x;
+    const y = pendingScroll.y;
+    pendingScroll.dy = 0; pendingScroll.x = null; pendingScroll.y = null;
+    if (!dy) return;
+    const payload = { action: 'scroll', dy: Math.round(dy) };
+    if (x != null && y != null) { payload.x = Math.round(x * 10) / 10; payload.y = Math.round(y * 10) / 10; }
+    queueInput(payload);
+  }
+  function onFrameKeydown(e) {
+    if (closed || e.target !== frameEl) return;
+    if (!canInteract()) return;
+    // Shift+Tab leaves the frame so keyboard users can always reach workbench controls.
+    if (e.key === 'Tab' && e.shiftKey) return;
+    // Ctrl/Cmd/Alt chords stay with the workbench browser tab (copy/paste, tab switch, …).
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // IME composition is not forwarded; plain single characters below are.
+    if (e.isComposing || e.key === 'Process' || e.key === 'Dead') return;
+    let key = null;
+    if (BW_SPECIAL_KEYS.has(e.key)) key = e.key;
+    else if (e.key === ' ' || e.key === 'Spacebar') key = 'Space';
+    else if (typeof e.key === 'string' && e.key.length === 1) key = e.key;
+    if (key == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    queueInput({ action: 'key', key });
+  }
+
+  // ---- navigation / history ------------------------------------------------
+  function applyNavigateResult(res, fallbackUrl) {
+    const url = res && typeof res.url === 'string' && res.url ? res.url : fallbackUrl;
+    const title = res && typeof res.title === 'string' ? res.title : '';
+    urlDirty = false;
+    setUrlInput(url);
+    updateCurrentUrl(url, title);
+    urlInput.classList.remove('is-invalid');
+  }
+  async function navigateToUrl(raw, { source = 'url', button = null } = {}) {
+    if (!navAllowed()) {
+      let msg = 'The shared browser is not available right now.';
+      if (status && status.enabled === false) msg = 'The shared browser is disabled for this workbench.';
+      else if (streamState === 'missing') msg = 'The selected session is not open.';
+      showUrlError(msg);
+      if (source !== 'url') toast({ type: 'warning', title: 'Cannot open URL', message: msg });
+      return;
+    }
+    const parsed = browserNormalizeUrl(raw);
+    if (parsed.error) { showUrlError(parsed.error); return; }
+    clearUrlError();
+    const session = currentSession;
+    const run = async () => {
+      try {
+        // Best-effort warm-up: ensures the operator page exists (launches Chromium lazily).
+        // Navigation errors below are authoritative, so a missing /session fallback is harmless.
+        try { await api.post('/api/browser/session', { session }); } catch { /* navigate reports the real error */ }
+        if (closed || session !== currentSession) return;
+        const res = await api.post('/api/browser/navigate', { session, url: parsed.url });
+        if (closed || session !== currentSession) return;
+        applyNavigateResult(res, parsed.url);
+        statusSoon();
+      } catch (err) {
+        if (closed || session !== currentSession) return;
+        const msg = (err && err.message) || 'Navigation failed.';
+        showUrlError(msg);
+        if (source !== 'url') toast({ type: 'error', title: 'Could not open URL', message: msg });
+        statusSoon();
+      }
+    };
+    if (button) await withBusy(button, '', run);
+    else await run();
+  }
+  async function runHistory(action, btn) {
+    if (!pageReady()) return;
+    const session = currentSession;
+    const labels = { back: 'Back failed', forward: 'Forward failed', reload: 'Reload failed' };
+    await withBusy(btn, '', async () => {
+      try {
+        const res = await api.post('/api/browser/history', { session, action });
+        if (closed || session !== currentSession) return;
+        const url = res && typeof res.url === 'string' && res.url ? res.url : null;
+        const title = res && typeof res.title === 'string' ? res.title : '';
+        if (url) {
+          urlDirty = false;
+          setUrlInput(url);
+          updateCurrentUrl(url, title || currentTitle);
+        } else if (title) {
+          updateCurrentUrl(currentUrl, title);
+        }
+        clearUrlError();
+        statusSoon();
+      } catch (err) {
+        toast({ type: 'error', title: labels[action] || 'History action failed', message: (err && err.message) || 'Unknown error' });
+      }
+    });
+  }
+
+  // ---- session switching ---------------------------------------------------
+  function selectSession(id, { reason = 'select' } = {}) {
+    if (closed) return;
+    let next = id || 'operator';
+    if (next !== 'operator' && !sessionList().some((s) => s.id === next)) next = 'operator';
+    if (next === currentSession) { syncSessions(); renderUi(); return; }
+    currentSession = next;
+    urlDirty = false;
+    clearUrlError();
+    resetStream();
+    const info = sessionList().find((s) => s.id === next);
+    setUrlInput(info && info.url ? info.url : '');
+    updateCurrentUrl(info && info.url ? info.url : '', info && info.title ? info.title : '');
+    syncSessions();
+    renderUi();
+    ensureStream();
+    statusSoon();
+    if (reason === 'select') {
+      try { sessionSelect.focus({ preventScroll: true }); } catch { /* noop */ }
+    }
+  }
+  async function retryBrowser() {
+    if (closed) return;
+    clearUrlError();
+    streamBlocked = false;
+    resetStream();
+    streamConn = 'connecting';
+    overlaySig = '';
+    renderUi();
+    await refreshStatus();
+    ensureStream();
+    renderUi();
+  }
+
+  // ---- testnet quick-open --------------------------------------------------
+  function renderTestnetsError(err) {
+    if (!testnetsBody) return;
+    testnetsSig = '';
+    testnetsRenderedSig = '';
+    testnetsBody.innerHTML = errorState(err, { title: 'Could not load testnets', retry: true, hint: 'The quick-open panel refreshes automatically once the API responds.' });
+    bindRetry(testnetsBody, () => loadTestnets());
+  }
+  function renderTestnets() {
+    if (!testnetsBody) return;
+    if (!testnets.length) {
+      testnetsBody.innerHTML = emptyState({
+        iconName: 'network',
+        title: 'No running testnet',
+        text: 'Start a local testnet to open its node dashboards and web contracts here. Quick-open loads the address in the Operator session and updates as testnets change.',
+        actions: [{ label: 'Open Test network', href: '#/testnet', variant: 'btn-secondary', icon: 'network' }],
+        inline: true,
+      });
+      return;
+    }
+    testnetsBody.innerHTML = testnets.map((t, ti) => {
+      const nodes = safeArray(t.nodes).slice().sort((a, b) => Number(a.index) - Number(b.index));
+      const webInstances = safeArray(instancesByTn[t.id]).filter((x) => x && x.instance_id_b58);
+      const sel = quickSel[t.id] || {};
+      const defaultNode = nodes.find((n) => n.alive && String(n.role || '').toLowerCase().includes('gateway') && browserNodeHttpBase(n))
+        || nodes.find((n) => n.alive && browserNodeHttpBase(n))
+        || nodes.find((n) => browserNodeHttpBase(n))
+        || null;
+      const selectedNodeIdx = nodes.some((n) => browserNodeHttpBase(n) && Number(n.index) === Number(sel.nodeIndex)) ? Number(sel.nodeIndex) : (defaultNode ? Number(defaultNode.index) : -1);
+      const selectedInstId = webInstances.some((x) => x.id === sel.contractId) ? sel.contractId : (webInstances[0] ? webInstances[0].id : '');
+      const name = t.name || 'testnet';
+      const nodeOptions = nodes.map((n) => {
+        const base = browserNodeHttpBase(n);
+        const p = browserNodePort(n);
+        return `<option value="${esc(n.index)}"${Number(n.index) === selectedNodeIdx ? ' selected' : ''}${base ? '' : ' disabled'}>#${esc(n.index)} ${esc(n.role || 'node')}${p ? ` · :${esc(p)}` : ''}${n.alive ? '' : ' (down)'}</option>`;
+      }).join('');
+      const instOptions = webInstances.map((x) => `<option value="${esc(x.id)}"${x.id === selectedInstId ? ' selected' : ''}>${esc(x.name || 'contract')} · ${esc(x.kind || 'contract')} · ${esc(shortId(x.instance_id_b58, 10))}</option>`).join('');
+      const nodeButtons = nodes.length
+        ? nodes.map((n) => {
+          const base = browserNodeHttpBase(n);
+          const p = browserNodePort(n);
+          return `<button class="bw-node-btn" type="button" data-bw-node-open="${ti}:${esc(n.index)}"${base ? '' : ' disabled'} aria-label="${esc(`Open node dashboard for ${n.role || 'node'} #${n.index}${p ? ` on port ${p}` : ''} in the Operator browser`)}" title="${esc(base ? `Open ${base}/ in the Operator browser` : 'This node reported no WebSocket URL')}">
+            <span class="dot ${n.alive ? 'is-live' : 'is-idle'}"></span>
+            <span class="bw-node-id">#${esc(n.index)} <span class="bw-node-role">${esc(n.role || 'node')}</span></span>
+            <span class="bw-node-port mono">${p ? `:${esc(p)}` : 'no port'}</span>
+            <span class="bw-node-open-label">Open node ${icon('arrow-up-right')}</span>
+          </button>`;
+        }).join('')
+        : `<div class="hint">No nodes reported by the server for this testnet yet.</div>`;
+      const contract = webInstances.length
+        ? `<div class="bw-contract">
+            <div class="bw-contract-label">Web contract</div>
+            <select class="select bw-contract-select" data-bw-contract-select="${ti}" aria-label="Web contract on ${esc(name)}">${instOptions}</select>
+            <div class="bw-contract-row">
+              <select class="select bw-contract-node" data-bw-contract-node="${ti}" aria-label="Node serving the web contract on ${esc(name)}">${nodeOptions}</select>
+              <button class="btn btn-sm btn-primary bw-contract-open" type="button" data-bw-contract-open="${ti}"${defaultNode ? '' : ' disabled'}>${icon('external')} Open contract</button>
+            </div>
+          </div>`
+        : `<div class="bw-contract-empty">${icon('info')}<span>No web contract instances imported on this testnet. <a href="#/testnet">Import a contract</a> to open it here.</span></div>`;
+      return `<div class="bw-tn" data-bw-tn-id="${esc(t.id)}">
+        <div class="bw-tn-head">
+          <div class="bw-tn-name" title="${esc(`${name} · ${t.id}`)}">${esc(name)} <span class="bw-tn-id mono">· ${esc(shortId(t.id, 10))}</span></div>
+          ${pill('running', 'green', { dot: true })}
+        </div>
+        <div class="bw-tn-meta"><span>${nodes.length} node${nodes.length === 1 ? '' : 's'}</span><span aria-hidden="true">·</span><span>${webInstances.length} web contract${webInstances.length === 1 ? '' : 's'}</span></div>
+        <div class="bw-node-list" role="group" aria-label="Open a node dashboard for ${esc(name)}">${nodeButtons}</div>
+        ${contract}
+      </div>`;
+    }).join('');
+  }
+  function renderTestnetsIfChanged() {
+    if (testnetsSig === testnetsRenderedSig) return;
+    testnetsRenderedSig = testnetsSig;
+    renderTestnets();
+  }
+  async function loadTestnets() {
+    if (closed || !isCurrent(token)) return;
+    const seq = ++testnetsSeq;
+    try {
+      const res = await api.get('/api/testnets');
+      if (seq !== testnetsSeq || closed || !isCurrent(token)) return;
+      const all = safeArray(res && res.testnets ? res.testnets : res).filter((t) => t && t.id);
+      const running = all.filter((t) => t.status === 'running');
+      const instEntries = await Promise.all(running.map(async (t) => {
+        try {
+          const r = await api.get(`/api/testnets/${enc(t.id)}/instances`);
+          return [t.id, safeArray(r && r.instances ? r.instances : r)];
+        } catch { return [t.id, instancesByTn[t.id] || []]; }
+      }));
+      if (seq !== testnetsSeq || closed || !isCurrent(token)) return;
+      testnets = running;
+      const nextInst = {};
+      for (const [id, inst] of instEntries) nextInst[id] = inst;
+      instancesByTn = nextInst;
+      testnetsLoaded = true;
+      const sig = JSON.stringify({
+        t: running.map((t) => ({ id: t.id, name: t.name || '', nodes: safeArray(t.nodes).map((n) => ({ i: n.index, r: n.role || '', w: n.ws_url || '', a: !!n.alive })) })),
+        i: running.map((t) => ({ id: t.id, inst: safeArray(nextInst[t.id]).filter((x) => x && x.instance_id_b58).map((x) => ({ id: x.id, n: x.name || '', k: x.kind || '', c: x.instance_id_b58 })) })),
+      });
+      testnetsSig = sig;
+      renderTestnetsIfChanged();
+    } catch (err) {
+      if (seq !== testnetsSeq || closed || !isCurrent(token)) return;
+      if (!testnetsLoaded) renderTestnetsError(err || new Error('Could not load testnets.'));
+    }
+  }
+  async function quickOpenUrl(url, btn) {
+    // Quick-open always targets the Operator tab so an agent's page is never navigated away.
+    if (currentSession !== 'operator') selectSession('operator', { reason: 'quick-open' });
+    await navigateToUrl(url, { source: 'quick', button: btn });
+  }
+  function onTestnetsChange(e) {
+    const sel = e.target && e.target.closest ? e.target.closest('select') : null;
+    if (!sel) return;
+    const ci = sel.getAttribute('data-bw-contract-select');
+    const ni = sel.getAttribute('data-bw-contract-node');
+    const tn = testnets[Number(ci != null ? ci : ni)];
+    if (!tn) return;
+    const cur = quickSel[tn.id] || {};
+    if (ci != null) cur.contractId = sel.value;
+    if (ni != null) cur.nodeIndex = Number(sel.value);
+    quickSel[tn.id] = cur;
+  }
+  async function onTestnetsClick(e) {
+    if (closed) return;
+    const nodeBtn = e.target.closest ? e.target.closest('[data-bw-node-open]') : null;
+    if (nodeBtn) {
+      const parts = String(nodeBtn.getAttribute('data-bw-node-open') || '').split(':');
+      const tn = testnets[Number(parts[0])];
+      const node = tn && safeArray(tn.nodes).find((n) => String(n.index) === String(parts[1]));
+      const base = browserNodeHttpBase(node);
+      if (!base) { toast({ type: 'warning', title: 'Node has no HTTP endpoint', message: 'This node reported no WebSocket URL, so its dashboard port is unknown.' }); return; }
+      await quickOpenUrl(`${base}/`, nodeBtn);
+      return;
+    }
+    const contractBtn = e.target.closest ? e.target.closest('[data-bw-contract-open]') : null;
+    if (contractBtn) {
+      const ti = Number(contractBtn.getAttribute('data-bw-contract-open'));
+      const tn = testnets[ti];
+      if (!tn) return;
+      const instSel = testnetsBody.querySelector(`select[data-bw-contract-select="${ti}"]`);
+      const nodeSel = testnetsBody.querySelector(`select[data-bw-contract-node="${ti}"]`);
+      const inst = safeArray(instancesByTn[tn.id]).find((x) => x && x.id === (instSel ? instSel.value : '')) || null;
+      const node = safeArray(tn.nodes).find((n) => String(n.index) === String(nodeSel ? nodeSel.value : '')) || null;
+      const base = browserNodeHttpBase(node);
+      if (!inst || !inst.instance_id_b58) { toast({ type: 'warning', title: 'No web contract selected', message: 'Pick an imported contract instance first.' }); return; }
+      if (!base) { toast({ type: 'warning', title: 'Node has no HTTP endpoint', message: 'Pick a node with a known HTTP port.' }); return; }
+      await quickOpenUrl(`${base}/v1/contract/web/${encodeURIComponent(inst.instance_id_b58)}/`, contractBtn);
+      return;
+    }
+  }
+
+  // ---- bindings ------------------------------------------------------------
+  sessionSelect.addEventListener('change', () => {
+    selectSession(sessionSelect.value || 'operator', { reason: 'select' });
+  });
+  closeBtn.addEventListener('click', async () => {
+    if (currentSession === 'operator') return;
+    const cur = sessionList().find((s) => s.id === currentSession);
+    const label = cur ? browserSessionLabel(cur) : currentSession;
+    const ok = await confirmDialog({
+      kicker: 'CLOSE BROWSER SESSION',
+      title: 'Close agent browser session?',
+      message: `Closes the shared-browser page for "${label}". The agent's next browser tool call creates a new page.`,
+      confirmLabel: 'Close session',
+      danger: true,
+    });
+    if (!ok || closed) return;
+    const closing = currentSession;
+    await withBusy(closeBtn, 'Closing…', async () => {
+      try {
+        await api.post('/api/browser/close', { session: closing });
+        if (closed) return;
+        toast({ type: 'success', title: 'Browser session closed', message: shortId(closing, 30) });
+        selectSession('operator', { reason: 'close' });
+        await refreshStatus();
+      } catch (err) {
+        toast({ type: 'error', title: 'Could not close session', message: (err && err.message) || 'Unknown error' });
+      }
+    });
+  });
+  urlForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await navigateToUrl(urlInput.value, { source: 'url', button: goBtn });
+  });
+  urlInput.addEventListener('input', () => {
+    urlDirty = true;
+    if (urlInput.classList.contains('is-invalid')) clearUrlError();
+  });
+  urlInput.addEventListener('blur', () => {
+    // If the user abandoned an edit (did not press Go), restore the live URL once focus settles.
+    setTimeout(() => {
+      if (closed) return;
+      const active = document.activeElement;
+      if (active === urlInput || active === goBtn) return;
+      urlDirty = false;
+      setUrlInput(currentUrl);
+    }, 0);
+  });
+  backBtn.addEventListener('click', () => runHistory('back', backBtn));
+  forwardBtn.addEventListener('click', () => runHistory('forward', forwardBtn));
+  reloadBtn.addEventListener('click', () => runHistory('reload', reloadBtn));
+  q('#bw-refresh-btn')?.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => {
+      await Promise.all([refreshStatus(), loadTestnets()]);
+    });
+  });
+  testnetsRefreshBtn.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await loadTestnets(); });
+  });
+  testnetsBody.addEventListener('click', onTestnetsClick);
+  testnetsBody.addEventListener('change', onTestnetsChange);
+
+  overlayEl.addEventListener('click', (e) => {
+    const btn = e.target.closest ? e.target.closest('[data-bw-overlay-action]') : null;
+    if (!btn) return;
+    const action = btn.getAttribute('data-bw-overlay-action');
+    if (action === 'retry') retryBrowser();
+    else if (action === 'operator') selectSession('operator', { reason: 'overlay' });
+    else if (action === 'refresh') loadTestnets();
+  });
+
+  // frame interaction: click, wheel, keyboard
+  frameEl.addEventListener('pointerdown', (e) => {
+    if (closed || e.button !== 0) return;
+    if (e.target.closest && e.target.closest('.bw-overlay, #bw-capture, button, a, input, select, textarea')) return;
+    try { frameEl.focus({ preventScroll: true }); } catch { /* noop */ }
+  });
+  frameEl.addEventListener('click', (e) => {
+    if (closed || !canInteract()) return;
+    if (e.target !== imgEl) return;
+    const pt = viewportPoint(e);
+    if (!pt) return;
+    queueInput({ action: 'click', x: pt.x, y: pt.y });
+  });
+  frameEl.addEventListener('contextmenu', (e) => {
+    if (e.target === imgEl || (e.target.closest && e.target.closest('#bw-capture'))) e.preventDefault();
+  });
+  imgEl.addEventListener('dragstart', (e) => e.preventDefault());
+  frameEl.addEventListener('wheel', (e) => {
+    if (closed || !canInteract() || e.target !== imgEl) return;
+    e.preventDefault();
+    const pt = viewportPoint(e);
+    let dy = Number(e.deltaY) || 0;
+    if (e.deltaMode === 1) dy *= 16;
+    else if (e.deltaMode === 2) dy *= Math.max(1, frame ? frame.height : 900);
+    pendingScroll.dy += dy;
+    if (pt) { pendingScroll.x = pt.x; pendingScroll.y = pt.y; }
+    if (!pendingScroll.timer) pendingScroll.timer = setTimeout(flushScroll, 55);
+  }, { passive: false });
+  frameEl.addEventListener('keydown', onFrameKeydown);
+  frameEl.addEventListener('focus', syncCapture);
+  frameEl.addEventListener('blur', syncCapture);
+  releaseBtn.addEventListener('mousedown', (e) => { e.preventDefault(); try { frameEl.blur(); } catch { /* noop */ } });
+  releaseBtn.addEventListener('click', (e) => { e.preventDefault(); try { frameEl.blur(); } catch { /* noop */ } });
+
+  // ---- SSE + polling -------------------------------------------------------
+  state.pageEventHandler = (ev) => {
+    if (!ev || closed) return;
+    if (ev.kind === 'testnet' || ev.kind === 'instance' || ev.kind === 'contract') testnetsSoon();
+  };
+  // Frame watchdog: 2 fps frames normally arrive every ~500 ms. If a live stream delivers no
+  // frame for 8 s (running) or stays silent for 20 s before its first status, reconnect it.
+  frameWatchdog = setInterval(() => {
+    if (closed || document.hidden || !stream || streamConn !== 'live') return;
+    if (streamSession !== currentSession) return;
+    const now = Date.now();
+    const stalled = streamState === 'running'
+      ? (lastFrameAt ? now - lastFrameAt > 8000 : runningSince ? now - runningSince > 8000 : false)
+      : ((streamState === 'idle' || streamState === 'starting') && streamOpenedAt > 0 && now - streamOpenedAt > 20000);
+    if (stalled) reconnectStalledStream();
+  }, 2000);
+  onLeave(() => {
+    closed = true;
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+    if (testnetsTimer) { clearInterval(testnetsTimer); testnetsTimer = null; }
+    if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
+    cancelPendingScroll();
+    statusSoon.cancel();
+    testnetsSoon.cancel();
+    stopStream();
+  });
+
+  // ---- initial load --------------------------------------------------------
+  await refreshStatus();
+  if (!closed && isCurrent(token)) {
+    await loadTestnets();
+    if (closed || !isCurrent(token)) return;
+    statusTimer = setInterval(() => { if (!closed && !document.hidden) refreshStatus(); }, 3000);
+    testnetsTimer = setInterval(() => { if (!closed && !document.hidden) loadTestnets(); }, 8000);
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // 7. Boot

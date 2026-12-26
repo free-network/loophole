@@ -6,9 +6,9 @@ fonts/images/CDNs and no runtime dependencies.
 
 | File | Role | Size |
 | --- | --- | --- |
-| `web/index.html` | Document shell, sidebar (incl. Code artifacts), topbar, theme bootstrap script, inline SVG icon sprite (61 symbols), inline SVG logo/favicon data URI | ~239 lines / 19 KB |
-| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, responsive rules, print styles, reduced-motion support | ~4,350 lines / 293 KB |
-| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata), search | ~11,130 lines / 682 KB |
+| `web/index.html` | Document shell, sidebar (incl. Code artifacts + Browser), topbar, theme bootstrap script, inline SVG icon sprite (62 symbols), inline SVG logo/favicon data URI | ~243 lines / 19 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,525 lines / 307 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata), search | ~12,400 lines / 746 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -42,6 +42,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
+| `#/browser` | **Browser** (shared Chromium) | `GET /api/browser/status` (3 s poll), `GET /api/browser/stream?session=<id>&fps=2` (per-session SSE), `POST /api/browser/{session,navigate,history,input,close}`, `GET /api/testnets`, `GET /api/testnets/:id/instances` | Live headless-Chromium view shared by Operator + agents: session selector (Operator first, then agent sessions labelled with role/agent/run short ids; agent-session count badge; **Close session** for agents), URL bar + **Go** (auto-scheme for bare hosts, accepts only `http(s)`/`about:blank`, inline validation and server errors), Back/Forward/Reload via `POST /api/browser/history`, live `<img>` fed by SSE `frame` events (aspect-preserving fit; overlay states: connecting/starting/waiting for first frame/error/missing session/disabled/no executable/status unavailable, each with `LOOPHOLE_CHROMIUM_BIN` guidance where relevant), click → `input.click` viewport coordinates, wheel → throttled/accumulated `input.scroll`, keyboard capture (focusable frame + focus ring + "Keyboard captured" badge + Release keyboard; single characters and Enter/Tab/Esc/Backspace/Delete/arrows/Home/End/PageUp/PageDown/Space; Shift+Tab leaves; Ctrl/Cmd/Alt chords stay with the workbench), status bar (connection, current URL/title, viewport), runtime panel (feature/process/session/executable/version/viewport/launch error), **Testnet quick-open** (running testnets by cluster name + short id; per-node **Open node** → `http://127.0.0.1:<port>/`; per-testnet web-contract + node selects → `/v1/contract/web/<instance_id_b58>/`), help notes (shared profile, egress restrictions, Testnet app URLs, keyboard/input limits); quick-open always navigates the Operator session |
 | `#/contracts` | **Contracts & artifacts** | `GET/POST /api/contracts`, `GET /api/instances`, `GET /api/testnets`, `GET /api/contracts/:id/wasm` | Artifact cards (kind/source/hashes/params/WASM/default state), "WASM & state" modal with raw JSON + download, register modal (preset / WASM path / base64 + params/state), instances table, "Import to testnet" deep link |
 | `#/vectors` | **Attack Lab** | `GET /api/vectors`, `POST /api/vectors/:id/run`, `POST /api/runs`, `GET /api/testnets`, `GET /api/instances` | Class chips, search, status filter (all/implemented/proven/unproven), vector cards with severity, class, targets, implemented/**custom**/proven/state-write chips, expandable description/preconditions/steps/tags/references (custom vectors also show language, script file/sha256, timeout, author and a note that they are agent-authored sandbox scripts editable via the `vector_*` MCP tools), per-vector run modal (testnet, instance, node, params JSON), resulting proven/finding/observations inline + persistent banner, "Run all compatible" sweep modal, playbook links. Custom vectors created by agents through MCP appear alongside the built-in catalog (same run modal works for them) |
 | `#/findings` | **Findings** | `GET /api/findings`, `GET /api/assets` (asset index), `GET /api/findings/:id/export`, `POST /api/findings/export` | Search, severity chips, class + triage-status selects, card/table toggle (persisted), severity stripes, evidence/confidence metadata, linked-asset chips (`finding.asset_ids`); **multi-select export**: a checkbox on every card and table row (plus select-all visible in the bulk bar and table header), a bulk bar showing the selected count (including how many are outside the current filters), **Select all visible**, **Clear**, and **Export ZIP of MD** (POSTs the selected ids and downloads one `.md` per finding in a ZIP; selection survives filtering, card/table toggles and refresh, and is pruned when findings disappear); each card has an **MD** link and each table row an export icon for a single finding via `GET /api/findings/:id/export` |
@@ -68,12 +69,13 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/skills` | `q`, `category` | Initial filters |
 | `#/graph` | `run_id` | Scope graph to a run |
 | `#/testnet` | `import=<artifact_id>` | Open the import modal preselected (used by "Import to testnet" on Contracts) |
+| `#/browser` | — | No query parameters. The selected session is in-page state; it resets to `operator` when the page is re-entered |
 | `#/code-artifacts` | `q`, `kind`, `language`, `asset_id`, `finding_id`, `new=1` | Initial filters; `new=1` opens the create modal (optionally prefilled with `asset_id` / `finding_id`) then clears the query |
 
 ### Global chrome
 
 - **Sidebar**: `Loophole` wordmark + `Freenet Security Workbench` subtitle, grouped
-  navigation (Overview, Test network, Contracts, Attack lab, Agent runs / Findings,
+  navigation (Overview, Test network, Contracts, Attack lab, **Browser**, Agent runs / Findings,
   Assets, Code artifacts, Evidence, Graph explorer, Skills library, Reports / Settings), live badges for
   running testnets, vector catalog size, active runs, findings (hot when critical >
   0), evidence; system-status pill + version + MCP hint. Collapses to an icon rail
@@ -178,7 +180,17 @@ adding components, prefer the tokens and append to that section.
   markdown (`md`), skill cards, report list/preview/CSV table, **code-artifact cards +
   tree/viewer** (`.ca-card*`, `.ca-layout`, `.ca-tree`, `.ca-pre`, `.ca-ln`/`.ca-lc`,
   `.ca-version-table`, `.ca-stage`/`.ca-paste` file stager), settings sections/
-  health/API list, logs drawer, state modal, smoke results. `.hero`/`.how-*` rules
+  health/API list, logs drawer, state modal, smoke results, **shared-browser page**
+  (`.bw-layout`, `.bw-toolbar`, `.bw-row`, `.bw-session-select`, `.bw-agent-count`,
+  `.bw-nav-group`/`.bw-nav-btn`, `.bw-url-field`/`.bw-url-input`/`.bw-go-btn`,
+  `.bw-url-error`, `.bw-statusbar` (`.bw-conn`, `.bw-status-url`, `.bw-status-title`,
+  `.bw-status-viewport`), `.bw-view-panel`/`.bw-view-head`/`.bw-view-session`,
+  `.bw-frame`/`.bw-img`, `.bw-capture` (keyboard-captured badge),
+  `.bw-overlay`/`.bw-overlay-card`/`.bw-overlay-icon`/`.bw-overlay-title`/
+  `.bw-overlay-text`/`.bw-overlay-hint`/`.bw-overlay-actions`, `.bw-hintbar`,
+  `.bw-side-panel`, testnet quick-open (`.bw-tn`, `.bw-node-btn`, `.bw-contract*`,
+  `.bw-contract-empty`), runtime (`.bw-rt*`), help (`.bw-help-list`, `.bw-side-note`)).
+  `.hero`/`.how-*` rules
   remain only as the overridden legacy layer.
 
 ### Layout & breakpoints
@@ -199,6 +211,16 @@ Tables wider than the viewport scroll inside `.table-wrap` (`table.data` has a
 720 px min-width so mobile columns stay legible instead of squishing). CSV preview
 tables scroll inside `.rep-csv-wrap`.
 
+**Browser page** (`.bw-layout`, main live view + 340 px side column): at ≤1180 px the
+side column narrows to 300 px and the "Operator tab plus one page per agent" hint
+hides; at ≤1020 px the layout stacks to one column and quick-open / runtime / help
+become a 2-col grid below the live view (help spans both); at ≤760 px the frame
+max-height is 58vh, the session select is full width, the "click · scroll · type"
+note hides and the side panels return to one column; at ≤560 px the URL field and
+Go button each take a full row, the frame max-height is 54vh, and the overlay /
+capture badge compact. Verified at 1600×1100, 1000×900, 760×900, 560×900 and
+390×844 with no horizontal overflow.
+
 ### Motion & accessibility
 
 - The enterprise theme is **static**: no reveal/shimmer/pulse/radar-sweep animations, no glow,
@@ -217,6 +239,16 @@ tables scroll inside `.rep-csv-wrap`.
   `:focus-visible` rings, `aria-live` on toast/search counts/feed, `role="log"`
   transcript, keyboard-operable graph nodes (`tabindex`, Enter/Space, Esc),
   `aria-pressed` on chips/legend, `aria-expanded` on search.
+- **Browser frame**: `.bw-frame` is a focusable `role="application"` region
+  (`aria-label` + `aria-describedby="bw-hint"`), `tabindex="0"` only while the live
+  view is interactive and `tabindex="-1"` otherwise (so it is skipped when the
+  browser is disabled/erroring). Clicking focuses it and shows a teal focus ring;
+  a "Keyboard captured" badge with a **Release keyboard** button appears while it
+  has focus. Shift+Tab leaves the frame (not forwarded) so keyboard users can
+  reach the rest of the workbench; overlay actions are regular focusable buttons.
+  The page's global `/` and `R` shortcuts do not fire while the frame is focused
+  (the frame handler stops propagation for forwarded keys); Ctrl/Cmd/Alt chords
+  are never forwarded and keep their workbench/browser-tab meaning.
 - Body scroll locks while a modal/drawer is open.
 
 ### Keyboard shortcuts
@@ -226,6 +258,9 @@ tables scroll inside `.rep-csv-wrap`.
 | `/` | any non-input | Focus global search & show quick links |
 | `Esc` | layered | Close modal → drawer → search → mobile sidebar; in graph clears node selection; in markdown closes nothing else |
 | `R` | not typing, no modal/drawer/search | Refresh current view (spin indicator) |
+| `/` `R` | Browser live frame focused | **Not** workbench shortcuts — forwarded to the remote page (along with every printable key); use `Shift+Tab` to leave the frame |
+| Printable char, `Enter`, `Tab`, `Esc`, `Backspace`, `Delete`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `Space` | Browser live frame focused | Forwarded as `POST /api/browser/input {action:"key"}` (Space is sent as `"Space"`; Shift+letter sends the shifted character) |
+| `Shift+Tab`, `Ctrl/Cmd/Alt` chords, function keys | Browser live frame focused | Not forwarded: Shift+Tab moves workbench focus out of the frame; Ctrl/Cmd/Alt stay with the browser tab; use the Reload button for the remote page |
 | `↑` `↓` `Enter` `Tab` | global search | Move / open highlighted result / dismiss |
 | `Enter` `Space` | focused graph node | Select node; `Esc` deselects |
 | `Enter` `Space` | toast with link | Follow toast link |
@@ -258,7 +293,9 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 `GET /api/evidence` · `GET /api/evidence/:id` · `GET /api/evidence/:id/raw` ·
 `GET /api/skills` · `GET /api/skills/:id` · `POST /api/skills/reload` ·
 `GET/POST /api/reports` · `GET /api/reports/:id` · `GET /api/reports/:id/download` ·
-`GET /mcp` (opened in a new tab from the dashboard/API card).
+`GET /mcp` (opened in a new tab from the dashboard/API card) ·
+`GET /api/browser/status` · `GET /api/browser/stream` (per-session SSE) ·
+`POST /api/browser/{session,navigate,history,input,close}` (Browser page).
 
 **Contract assets & retests** (added with the asset/retest workstreams; all JSON):
 
@@ -278,6 +315,19 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 | GET | `/api/retests/:id`, `/api/retests/:id/transcript` | retest detail / transcript modal |
 | POST | `/api/retests/:id/cancel` | cancel an active retest |
 
+**Shared browser** (Browser page; all JSON except the stream, `session` defaults to
+`operator` server-side — the UI always sends it explicitly):
+
+| Method | Path | Used by |
+| --- | --- | --- |
+| GET | `/api/browser/status` | runtime panel, session options, overlay states (polled every 3 s while the page is open) |
+| GET | `/api/browser/stream?session=<id>&fps=2` | live view `EventSource` (`frame` + `status` events) |
+| POST | `/api/browser/session` | best-effort warm-up before navigation (`{session}`) so the operator page exists / Chromium launches lazily; errors here are ignored because `/navigate` reports the authoritative failure |
+| POST | `/api/browser/navigate` | URL bar **Go** and testnet quick-open (`{session, url}` → `{ok, url, title}`) |
+| POST | `/api/browser/history` | **Back / Forward / Reload** (`{session, action}` → `{ok, url, title}`) |
+| POST | `/api/browser/input` | click / scroll / key (`{session, action, …}`; the UI does not send `type`) |
+| POST | `/api/browser/close` | **Close session** for agent sessions (`{session}`) — the operator session is never closed from the UI |
+
 ### Request bodies sent
 
 - `POST /api/testnets` → `{name?, gateways, peers, binary?}` (only non-empty optionals).
@@ -290,6 +340,11 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 - `PATCH /api/findings/:id` → `{status}`.
 - `PUT /api/settings` → object with `llm_base_url`, `llm_model`, `autonomy`, `default_gateways`, `default_peers`, `default_workers`, `default_max_steps`, `freenet_binary`, plus `llm_api_key` **only when a new key was typed** (masked/blank keys are never sent).
 - `POST /api/reports` → `{format}` + optional `title`, `run_id`.
+- `POST /api/browser/session` → `{session}` (operator or agent id).
+- `POST /api/browser/navigate` → `{session, url}`; `url` is normalised client-side first: `http://`/`https://`/`about:blank` only, bare `localhost`/`127.0.0.1`/`host:port` hosts get `http://`, other bare hosts get `https://`.
+- `POST /api/browser/history` → `{session, action}` with `action` ∈ `back | forward | reload`.
+- `POST /api/browser/input` → `{session, action}`: `click {x, y}` (viewport pixels, 1-decimal precision), `scroll {dy, x?, y?}` (accumulated wheel delta, throttled ~55 ms; `deltaMode` lines/pages normalised to pixels), `key {key}` (`Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, `ArrowUp/Down/Left/Right`, `Home`, `End`, `PageUp`, `PageDown`, `"Space"` for the space bar, or the single character from `KeyboardEvent.key`). Inputs are sent through a promise chain so keys/clicks/scrolls arrive in order, and are dropped if the session/stream changed before they flush.
+- `POST /api/browser/close` → `{session}` (agent session only).
 
 ### Defensive normalization (API drift tolerance)
 
@@ -303,6 +358,10 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 | `GET /api/testnets/:id/logs` | `{node, path, exists?, lines[], tail}`; empty logs show a precise message (missing file vs no lines captured) and the path; failures show the error inside the drawer |
 | `GET /api/settings` | Accepts `{settings, raw}` or a flat object; `raw` may be an array of `[key, value]` pairs (current server), an array of `{key, value}` objects, or a map. Secret-looking keys (`key/secret/token/password/auth`) are always masked in the UI |
 | `GET /api/reports/:id/download` | Fetched as text for preview; markdown rendered, JSON pretty-printed, CSV parsed to a table (with raw fallback); download links use the endpoint directly |
+| `GET /api/browser/status` | Normalised defensively: `enabled` defaults to true unless explicitly `false`; `executable`/`version`/`error` accept `null`; `viewport` missing → 1440×900 aspect until a frame arrives; `sessions` non-array coerces to `[]`; a synthetic `operator` option is always offered so the selector works before the operator page exists. If the request fails entirely (404/500/network) and no prior status was loaded, the page shows a "Browser API unavailable" overlay with Retry; a later failure keeps the last good state/live view and the stream itself drives error/missing overlays |
+| `GET /api/browser/stream` | Separate `EventSource`; `frame` events with a non-string/empty `data` are ignored; `width`/`height` fall back to the last known/status viewport; `format` other than `png` is treated as JPEG; frames tagged for another session are ignored. `status` events: `starting`, `running`, `error` (uses `error` text), `missing` (clears the frame, offers **View Operator** for agent sessions). Unknown states are ignored |
+| `POST /api/browser/{navigate,history,session,close,input}` | Success payloads tolerate missing `url`/`title`/`session` (falls back to the submitted URL or the last known values); non-2xx `{error}` messages are shown inline under the URL bar (and as a toast for quick-open) or as an action toast (history/close/input). Input failures are toast-throttled (same message within 4 s shown once) so a dead browser does not flood notifications |
+| `GET /api/testnets` + `GET /api/testnets/:id/instances` (Browser quick-open) | Testnets response may be an array or `{testnets: [...]}`; only `status === "running"` testnets are listed; instances may be an array or `{instances: [...]}`; each testnet's instance fetch is independent (a failure keeps that testnet's previous/empty list rather than hiding all). Node HTTP base is parsed from `nodes[].ws_url` (`ws://127.0.0.1:<port>/…` → `http://127.0.0.1:<port>`; `localhost`/`::1` mapped to `127.0.0.1`); nodes without a parseable WS URL get a disabled **Open node** button. Only instances with `instance_id_b58` are offered as web contracts |
 | Skills | `id` = directory name under `skills/`; vector `skill` links resolve to `#/skills/<id>`; a missing skill renders the defensive error state with Retry and a way back to the library |
 | SSE payloads | Tolerates flat or wrapped payloads (see §4) and ignores malformed frames |
 
@@ -346,6 +405,12 @@ kind the server can emit:
 The URL can be filtered server-side by `?run_id=`, but the UI opens the global
 stream and filters client-side.
 
+The **Browser page** additionally opens one per-session
+`EventSource('/api/browser/stream?session=<id>&fps=2')` while it is mounted (see
+"Browser live view stream" below). It is independent of `/api/events`: the global
+stream still drives shell status, toasts and the quick-open panel, while the browser
+stream carries frames and browser status for the selected session.
+
 ### Connection lifecycle
 
 - `onopen` → status `live`, green pulsing dot + `live` label in the topbar.
@@ -356,6 +421,41 @@ stream and filters client-side.
   a shell refresh/reconnect.
 - `updateSseUi()` refreshes the tooltip (`last event …`) and is called on every
   event, on a 20 s interval and from the run-detail ticker.
+
+### Browser live view stream
+
+- Opened in `pageBrowser()` with `new EventSource('/api/browser/stream?session=<id>&fps=2')`;
+  `fps=2` (server clamps 1..4). Only one browser stream is open at a time.
+- Named listeners: `frame` → `{session, ts, url, title, width, height, format:"jpeg", data}`
+  sets `<img id="bw-img">` `src` to `data:image/jpeg;base64,<data>` (PNG tolerated),
+  updates the status bar URL/title, the URL bar (unless the operator is editing it),
+  the viewport readout and the frame aspect ratio, marks the connection `live` /
+  state `running`, and triggers a debounced `/api/browser/status` refresh when the
+  session is not yet listed or status still says not running. `status` → `starting`
+  (clears frame, spinner overlay), `running` (waiting-for-first-frame until the first
+  `frame`), `error` (overlay with the server's `error` text + `LOOPHOLE_CHROMIUM_BIN`
+  hint), `missing` (overlay + **View Operator**, clears the frame).
+- `onopen` → `live`, resets reconnect backoff. `onerror`: state `reconnecting`
+  (status bar turns amber; the last frame and input remain usable while the browser
+  retries automatically when `readyState` is CONNECTING/OPEN). If the server closes
+  the stream (`readyState === CLOSED`), the UI reconnects manually with backoff
+  1.5 s → 3 s → 6 s → 8 s; if the connection closed while status shows no executable /
+  a launch error and the browser is not running (e.g. a 503 stream response), it
+  stops retrying and leaves the status-based guidance overlay up instead of looping
+  (the current server normally keeps the SSE open and emits `status: error` instead).
+  `Retry` on any overlay resets the stream and re-runs status.
+- Switching session closes the old stream, clears the frame/URL bar (prefilled from
+  the session's status `url`/`title`), and opens a stream for the new session. The
+  stream is closed on route leave (`onLeave`), together with the poll timers and any
+  pending scroll flush.
+- **Frame watchdog** (2 s tick): if the stream is `live` and `running` but no frame
+  has arrived for 8 s (or no first frame/status for 20 s while idle/starting), the
+  stream is treated as stalled and reconnected (close + backoff reconnect); a
+  stalled proxy/SSE pipe therefore recovers instead of leaving a stale last frame
+  on screen. Reconnect is silent (no toast); the overlay/status bar show the
+  reconnect while it happens.
+- Pressing **Release keyboard**, clicking outside the frame, or shifting focus does
+  not close the stream; the page stays live. Nothing is persisted client-side.
 
 ### Event normalization & feed
 
@@ -400,6 +500,7 @@ Unknown kinds fall back to a generic terminal row.
 | --- | --- | --- |
 | Dashboard | New event prepended to the live feed; sections (overview, stats, donut, coverage, runs, findings, status) re-fetched after 900 ms debounce; feed DOM not re-ordered | 20 s fetch; refresh on tab visible |
 | Testnet | `testnet`/`log`/`instance`/`contract` → reload list after 500 ms | Auto-reload every **1.3 s while any testnet is `starting`**, else 8 s; plus explicit refresh |
+| Browser | `testnet`/`instance`/`contract` → quick-open panel reload (testnets + per-testnet instances) after 500 ms; quick-open also has its own **Refresh** | `/api/browser/status` every **3 s** (plus immediately-ish after navigation, frame arrival when status is stale/unknown session, stream status errors/missing, and session switches); quick-open testnets every **8 s**; browser stream reconnects with backoff; explicit **Refresh** in the page head refreshes status + testnets |
 | Contracts | none | Manual refresh; contract/instance events update shell counts |
 | Attack Lab | `finding`/`run`/`agent_event` → reload vectors after 1.2 s (proven/finding counts) | Explicit refresh |
 | Runs list | `run`; terminal/finding/spawned `agent_event`; `finding` → reload after 0.9 s | Explicit refresh |
@@ -510,12 +611,21 @@ logs tail, report preview tab) lives in page closures and is discarded on
 navigation. Modals close on navigation; toast links navigate through the hash
 router.
 
+The **Browser** page adds no `localStorage` keys: the selected session (default
+`operator`), URL-bar dirty flag, last frame metadata, input queue and quick-open
+contract/node selections (`quickSel`, keyed by testnet id) are page closure state.
+Re-entering the page starts at `operator`; a selected agent session that disappears
+while the page is open falls back to `operator` with an info toast. The browser
+stream and all timers are closed on navigation.
+
 ---
 
 ## 6. Server notes, assumptions & gaps
 
-The UI works against the current server with **no API additions required**.
-Things worth keeping in mind (or tightening server-side):
+The non-browser pages work against the current server with **no API additions required**.
+The Browser page consumes the `/api/browser/*` endpoints added with the shared-Chromium
+backend (see the request/response notes below). Things worth keeping in mind (or
+tightening server-side):
 
 1. **Static assets**: only `/`, `/style.css`, `/app.js` are requested. If the
    embedded asset list changes, the UI does not need extra routes. Rebuild the
@@ -568,6 +678,52 @@ Things worth keeping in mind (or tightening server-side):
     report preview fetches text via `/download` (no separate preview endpoint).
 12. **MCP**: `/mcp` is linked as a GET endpoint for inspection; the UI does not
     invoke MCP tools itself.
+13. **Shared browser (`/api/browser/*`)**: the Browser page is written against the
+    plan contract (`docs/plans/browser-and-nix.md` §3) and the current server
+    handlers. Assumptions/notes:
+    - `GET /api/browser/status` reports `error` for both config problems
+      (`LOOPHOLE_BROWSER_DISABLED`, no executable) and a failed launch, and
+      `running:false`; the overlay prefers the stream's `error` status event when
+      one arrives, otherwise the status `error` text, so the operator sees the real
+      message plus a `LOOPHOLE_CHROMIUM_BIN` hint. `enabled:false` takes precedence
+      and shows the disabled overlay.
+    - `POST /api/browser/session` is best-effort warm-up before every navigation
+      (it ensures the operator page/Chromium launch); its failure is ignored and
+      `/navigate` reports the authoritative error. `POST /api/browser/navigate`
+      and `/api/browser/history` return `{ok, url, title}` (no `session`); the UI
+      falls back to the submitted URL and updates the URL bar/title from the
+      response and the next frames.
+    - The stream emits `status: running` (no `starting` event in the current
+      handler) followed by `frame` events; while Chromium launches the overlay
+      shows "Connecting to the shared browser…" and the stream's error/missing
+      events drive the error and session-missing overlays. The UI also handles a
+      `starting` event if one is sent. If the stream connection itself closes while
+      status reports no executable / a launch error and the browser is not running
+      (not the normal SSE path — that emits `status: error`), the UI stops
+      reconnecting and leaves the status-based guidance overlay up (Retry
+      re-attempts).
+    - Agent sessions are created by agent browser tools, not by the UI; the stream
+      for a non-existent agent session yields `missing` and the selector only
+      lists sessions from `/api/browser/status`. Agent-session labels from the
+      server already include role/run/agent tokens; the UI appends any of
+      role/agent/run short ids that the label does not already show.
+    - Quick-open always navigates the **operator** session (switching the selector
+      to Operator first) so an agent's page is never hijacked. Node HTTP URLs come
+      from `nodes[].ws_url`; web contracts use `/v1/contract/web/<instance_id_b58>/`
+      served by the chosen node (default: alive gateway, else first alive node).
+      A testnet with no `instance_id_b58` instances shows an "Import a contract"
+      hint instead of a contract picker.
+    - Typing is character-by-character via `input.key`; **paste (Ctrl+V), IME
+      composition, right-click, file dialogs and hover-only menus are not
+      forwarded** (the UI documents this in the help panel). The `input.type`
+      action exists in the API for agents/tools but the Browser page does not use
+      it. `POST /api/browser/close` is only offered for non-operator sessions.
+    - The UI opens `/api/browser/stream?session=<id>&fps=2` (fps 2 of the 1..4
+      range) only while the Browser page is mounted and only after status says the
+      feature is enabled; it does not open a stream when status is unavailable.
+    - Served from the workbench origin, so `EventSource` and `fetch` need no CORS
+      handling; if auth is ever added, the browser stream URL needs the same
+      token treatment as `/api/events`.
 
 ---
 
@@ -609,6 +765,67 @@ Exercised in headless Chromium (Playwright) against the real release server:
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.
+- **Browser page (2026-12-26)** — verified in headless Chromium (Playwright) against a
+  local **mock** of the browser + testnet API (the real `/api/browser/*` backend was being
+  implemented concurrently; no live data was touched). The mock serves the real
+  `web/` SPA and implements `status`/`stream` (SSE `frame`/`status` with real JPEG
+  captures)/`session`/`navigate`/`history`/`input`/`close`, `/api/testnets` +
+  `/api/testnets/:id/instances`, and switchable modes (ok, disabled, no-executable,
+  launch error, SSE error, missing session, status 500, navigate 502, no running testnet).
+  **26/26 checks passed**: initial live view + 3 s status sync; session selector
+  (Operator + agent label with role/agent/run short ids, agent-count badge, close only
+  for agents); click coordinate mapping (desktop + 390 px); wheel accumulation/throttle
+  (`dy=360` coalesced, x/y included); keyboard forwarding of printable chars + all
+  special keys (`Space` → `"Space"`, Shift+A → `A`), Shift+Tab focus release, Ctrl+A not
+  forwarded, typed `r`/`/` not triggering workbench shortcuts; URL validation
+  (`javascript:`, malformed), scheme normalisation (`example.com` → `https://example.com/`),
+  `about:blank`; Back/Forward/Reload via `/history`; node quick-open; web-contract
+  quick-open with selected instance + node; selection preserved on quick-open refresh;
+  agent session mirroring, selection surviving status polls, and **Close session**
+  confirm → `/close` → Operator; quick-open from an agent session switching to Operator
+  without navigating the agent page; overlays for disabled / no-executable / launch
+  error / SSE error / missing session / status unavailable with controls disabled and
+  `LOOPHOLE_CHROMIUM_BIN` guidance; server navigation error shown inline; empty
+  quick-open state + refresh; agent-session disappearance falling back to Operator with
+  a toast; a silent stalled SSE stream reconnected by the frame watchdog (second stream
+  opened, live view recovers silently); light + dark themes; 1600×1100, 1000×900,
+  760×900, 560×900 and 390×844 with no horizontal overflow. Console/page errors: zero
+  in normal runs; only the expected
+  failed resource entries for the injected status-500 / navigate-502 scenarios and the
+  browser-disabled/no-executable/launch-error modes (the stream/status attempt is
+  refused), never page errors. Screenshots: `/tmp/browser-ui-*.png` (not committed);
+  `node --check web/app.js` passes; sprite count is 62 symbols.
+- **Browser page — real backend (2026-12-27):** tested against an isolated temp workbench
+  (debug binary built from the in-progress browser backend, `--addr 127.0.0.1:8899`,
+  data dir `/tmp/bw-real/data`, `LOOPHOLE_CHROMIUM_BIN=/run/current-system/sw/bin/google-chrome`)
+  with the current `web/` served by a small local streaming proxy; the live `:8787`
+  workbench and `data/` were **not** touched. Verified: real headless Chromium launch
+  (~1.3 s; connecting overlay → live `about:blank` frame); real navigation to
+  `https://example.com/` (title/URL/frames updated); real proxy rejection shown inline
+  for `http://127.0.0.1:8787/` (`loopback target 127.0.0.1:8787 is blocked in the shared
+  browser; only running lab testnet node ports are reachable…`); **real click + type +
+  Enter**: clicked the Wikipedia search input at mapped viewport coordinates, typed
+  `Freenet`, pressed Enter → the remote page navigated to
+  `https://de.wikipedia.org/wiki/Freenet`, URL bar/title/frame updated, keyboard-captured
+  badge shown; a temp 1-gateway/2-peer testnet was spawned on the temp workbench and
+  `preset-calliope-board-lab` imported, quick-open listed `browser-e2e · tn_bc2a1f0…`
+  with 3 nodes + the contract, **Open node** rendered the real Freenet node dashboard
+  (`Freenet: 2 peers`) in the live view, **Open contract** navigated to
+  `http://127.0.0.1:51919/v1/contract/web/<instance_id_b58>/` and rendered the node's
+  response (that preset returned `failed unpacking contract: <id>` from the temp testnet
+  — a contract/testnet issue, not a UI one; URL, title and frames were correct); zero
+  console/page errors throughout. Error modes were also checked against real temp
+  workbenches: with `LOOPHOLE_BROWSER_DISABLED=1` the page showed the "Shared browser is
+  disabled" overlay + env guidance, controls disabled, no stream opened, runtime feature
+  `DISABLED`; with `LOOPHOLE_CHROMIUM_BIN=/nonexistent/…` the server reports the path as
+  `executable` and the stream's launch failure drove the "Browser unavailable" overlay
+  (`failed to launch Chromium (/nonexistent/…): No such file or directory`) with the
+  `LOOPHOLE_CHROMIUM_BIN` hint, controls disabled and runtime/error text — zero
+  console/page errors in both. Real **agent-session** creation via agent browser tools
+  was not driven from this workstream (needs an agent run/MCP tool call) — the selector,
+  mirroring, close flow and missing-session handling were verified with the mock; the
+  final rebuilt binary embedding the current `web/` should still get the lead's full E2E
+  (including agent sessions and the live `:8787` testnet).
 
 ---
 
@@ -621,6 +838,10 @@ Exercised in headless Chromium (Playwright) against the real release server:
    `isCurrent(token)`, bind listeners on elements inside the page (they disappear
    on navigation) or register cleanup with `onLeave()` for `view`/document/window
    listeners and timers. Register `state.pageEventHandler` for SSE.
+   A page that needs its own stream (as `#/browser` does with
+   `/api/browser/stream`) keeps the `EventSource` in its page closure, closes it
+   on session change and in `onLeave()`, and guards every handler with
+   `closed`/`isCurrent(token)` so late frames from a torn-down page are ignored.
 2. **New SSE kind**: add it to `SSE_EVENTS`, `eventPresentation()` (feed/toast
    text), optionally `maybeToastForEvent()` and the shell-refresh list, and the
    relevant page handlers.
