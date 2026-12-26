@@ -353,12 +353,15 @@ async fn main() -> Result<()> {
     // already set in the environment win; values are never logged. RUST_LOG from `.env` takes
     // effect because this runs before the tracing subscriber is initialized.
     let dotenv = freenet_loophole::config::load_dotenv();
+    // Logs go to stderr: `agent-mcp` is a stdio MCP bridge whose stdout must stay
+    // pure newline-delimited JSON-RPC (the subagent-net node parses it).
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,freenet_loophole=info")),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
     match dotenv {
         Ok(Some(loaded)) => tracing::info!(
