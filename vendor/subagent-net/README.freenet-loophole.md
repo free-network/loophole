@@ -48,4 +48,3 @@ flow (the rest of the snapshot stays as taken):
 The workbench calls this from `POST /api/runs/:id/tokens` (`src/subnet/mod.rs`
 `grant_run_tokens`): an active run's planner is topped up in place; a run that failed on its
 token budget is resumed with a fresh planner carrying the grant via `Run.token_grant_pending`.
-
