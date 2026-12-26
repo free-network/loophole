@@ -1,0 +1,31 @@
+{
+  "label": "fda_c01_over_ceiling_wipe_300at2pow32",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "11fcb982058590847d4085bb82fb3f4f5b1fd19442e98320238311d590c5479b",
+  "base_state_blake3": "8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8",
+  "update_variant_index": 1,
+  "update_variant_name": "Delta",
+  "update_cbor_len": 27462,
+  "update_cbor_blake3": "dfdae9172efe6a155e5a9dce7f56fb2ed9e468a41d8fb6ca714742efce72c721",
+  "update_bincode_len": 27482,
+  "update_bincode_blake3": "c8098c75ebdfecfe9fa8370c3bbd9bdca3378ae4eb1d072f2b1f4f53d9588641",
+  "update_bincode_hex_head": "010000000000000001000000466b000000000000a265706f73747399012ca863",
+  "update_result": "Ok(new_state 18 bytes)",
+  "output_state_len": 18,
+  "output_state_blake3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+  "output_state_sha256": "15dfc4bb6d3ca108deca3de874be5993a9d34e3a922648f8bda5b3fec5fd1fcd",
+  "output_state_json": {
+    "posts": [],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 33 bytes)",
+  "summary_json": {
+    "post_ids": [],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 33,
+  "summary_cbor_blake3": "92c4223f57c46d70d15e82f75048b4461189318355e27ecb02af8ac231d3b1bf"
+}

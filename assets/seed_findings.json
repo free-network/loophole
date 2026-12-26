@@ -1,0 +1,450 @@
+{
+  "findings": [
+    {
+      "id": "FDA-H-01",
+      "vector_id": "host.put-vs-update-asymmetry",
+      "code": "FDA-H-01",
+      "title": "First-install trust asymmetry: fresh PUT/GET-cache runs validate_state only; existing writes run update_state",
+      "severity": "High",
+      "class": "host_trust",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "Fresh PUT and GET-cache installs run validate_state only and store the bytes; existing holders merge through update_state (contract_ops.rs / executor_impl.rs).",
+      "root_cause": "Fresh PUT and GET-cache installs run validate_state only and store the bytes; existing holders merge through update_state (contract_ops.rs / executor_impl.rs). Contracts whose validate_state is weaker than their merge (Calliope board/thread, Radica feed/log) admit first-install poison and persistent replica divergence.",
+      "exploit_steps": [
+        "Read executor_impl.rs:737-900,970-1100 and contract_ops.rs:427-560",
+        "First-PUT a state that validate accepts but update_state would filter; show a second node drops/diverges on merge",
+        "Cite Calliope FDA-C-03 and Radica FDA-R-02 as live manifestations"
+      ],
+      "remediation": "Route first installs through the same canonical merge/semantics or require an authenticated genesis/anchor for signed-state contracts; add host guidance for validate/update consistency.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-01 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-01\", \"vector_id\": \"host.put-vs-update-asymmetry\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-02",
+      "vector_id": "host.stateanddelta-drops-delta",
+      "code": "FDA-H-02",
+      "title": "Host UpdateData::StateAndDelta silently drops the delta",
+      "severity": "Medium",
+      "class": "host_trust",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "contract.rs maps UpdateData::StateAndDelta to a full-state merge and never forwards the delta; related StateAndDelta is different.",
+      "root_cause": "contract.rs maps UpdateData::StateAndDelta to a full-state merge and never forwards the delta; related StateAndDelta is different. A client relying on both halves loses the delta with a success response.",
+      "exploit_steps": [
+        "Cite contract.rs StateAndDelta -> Either::Left(state) mapping",
+        "Send StateAndDelta with a delta-only effect; observe only state applied"
+      ],
+      "remediation": "Fix the host mapping or reject StateAndDelta explicitly; document the limitation.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-02 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-02\", \"vector_id\": \"host.stateanddelta-drops-delta\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-03",
+      "vector_id": "host.identical-update-coalesced",
+      "code": "FDA-H-03",
+      "title": "Identical concurrent client UPDATEs are coalesced; second update lost but both ACKed",
+      "severity": "Medium",
+      "class": "order_execution",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "RequestRouter dedups in-flight UPDATEs by key and exact bytes.",
+      "root_cause": "RequestRouter dedups in-flight UPDATEs by key and exact bytes. Both clients receive success while update_state executes once; non-idempotent contracts or apply-count expectations lose the second write.",
+      "exploit_steps": [
+        "Read request_router.rs:122-195,354-470 and in-tree test_update_request_deduplication",
+        "Send two identical concurrent updates to a non-idempotent contract; compare with sequential sends"
+      ],
+      "remediation": "Do not coalesce non-idempotent updates, or expose an idempotency/application count to clients.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-03 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-03\", \"vector_id\": \"host.identical-update-coalesced\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-04",
+      "vector_id": "host.dedup-antientropy-trust",
+      "code": "FDA-H-04",
+      "title": "Dedup caches and summary/delta anti-entropy assume an idempotent, truthful semilattice",
+      "severity": "Medium",
+      "class": "stale_state",
+      "confidence": "medium",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "60 s broadcast dedup, 15 min AppliedPayloads and summary-based healing trust contract idempotence and summary/delta completeness.",
+      "root_cause": "60 s broadcast dedup, 15 min AppliedPayloads and summary-based healing trust contract idempotence and summary/delta completeness. Non-idempotent updates can be dropped and lossy summaries (Calliope board equal-bump) silently disable healing.",
+      "exploit_steps": [
+        "Cite applied_payloads.rs and interest.rs staleness logic",
+        "Show Calliope equal-bump: identical summaries + empty delta, persistent divergence"
+      ],
+      "remediation": "Document and enforce merge-law expectations; include a state digest in summaries or provide a host force-sync/audit mode.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-04 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-04\", \"vector_id\": \"host.dedup-antientropy-trust\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-05",
+      "vector_id": "host.related-state-unvalidated",
+      "code": "FDA-H-05",
+      "title": "Client/relay-supplied related-contract state reaches update_state unvalidated",
+      "severity": "Medium",
+      "class": "host_trust",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "RelatedStateAndDelta and PUT related_contracts are forwarded to update_state while validate_state never sees caller-supplied related state.",
+      "root_cause": "RelatedStateAndDelta and PUT related_contracts are forwarded to update_state while validate_state never sees caller-supplied related state. A contract trusting related state in update_state can be steered; no current target uses related contracts.",
+      "exploit_steps": [
+        "Cite contract.rs related handling and validate_state call sites",
+        "Craft RelatedState inconsistent with the real related contract and observe update_state trust"
+      ],
+      "remediation": "Validate related state at the host or require contracts to bind/hash it; document the trust boundary.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-05 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-05\", \"vector_id\": \"host.related-state-unvalidated\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-06",
+      "vector_id": "host.update-validates-trust",
+      "code": "FDA-H-06",
+      "title": "__frnt__update_validates is export-detected and skips host validation with a process-lifetime cache",
+      "severity": "Low",
+      "class": "host_trust",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "wasmtime_engine.rs detects the marker by export presence only.",
+      "root_cause": "wasmtime_engine.rs detects the marker by export presence only. Once stored state validates, host skips incoming and output validation for that contract. A marker contract with non-deterministic validation or host-clock dependency breaks the cache assumption; no Calliope/Radica target opts in.",
+      "exploit_steps": [
+        "Run wasm-objdump export scan on targets (none export the marker)",
+        "Read executor_impl.rs verified_stored_state_hash and update_validates paths"
+      ],
+      "remediation": "Require purity/clock-free attestations for opt-in, shorten cache lifetime, and audit marker contracts.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-06 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-06\", \"vector_id\": \"host.update-validates-trust\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-07",
+      "vector_id": "host.init-queue-ack-drop",
+      "code": "FDA-H-07",
+      "title": "Init queue ACKs queued UPDATEs as NoChange before apply and can drop them",
+      "severity": "Low",
+      "class": "stale_state",
+      "confidence": "medium",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "Queued updates during contract initialization return NoChange before apply and replays can be dropped on init failure/stale cleanup.",
+      "root_cause": "Queued updates during contract initialization return NoChange before apply and replays can be dropped on init failure/stale cleanup. Reachability from the single serial contract loop is limited.",
+      "exploit_steps": [
+        "Read init_tracker.rs and executor_impl.rs queue/replay paths",
+        "Attempt to race UPDATE against fresh initialization on one node"
+      ],
+      "remediation": "Do not ACK before apply, or return a pending status and make replay explicit.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-07 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-07\", \"vector_id\": \"host.init-queue-ack-drop\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-08",
+      "vector_id": "host.concurrent-order-race",
+      "code": "FDA-H-08",
+      "title": "Cross-node ordering/lost-update model: client UPDATE forwards the post-merge full state, fire-and-forget",
+      "severity": "Medium",
+      "class": "order_execution",
+      "confidence": "high",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "A client UPDATE applies locally then forwards the post-merge full state, not the original delta; there is no retry or cross-node ordering.",
+      "root_cause": "A client UPDATE applies locally then forwards the post-merge full state, not the original delta; there is no retry or cross-node ordering. Replicas rely entirely on contract commutativity and anti-entropy, which is insufficient for non-commutative merges.",
+      "exploit_steps": [
+        "Cite update/op_ctx_task.rs forwarding path",
+        "Apply conflicting orders on two nodes and compare states/summaries"
+      ],
+      "remediation": "Forward the client delta with ordering metadata and a retry/ack path; add contract guidance on commutative merges.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-08 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-08\", \"vector_id\": \"host.concurrent-order-race\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-H-09",
+      "vector_id": "host.web-container-boundary",
+      "code": "FDA-H-09",
+      "title": "Web-container token/CSP/Origin boundary is hardened; residual design risks only",
+      "severity": "Info",
+      "class": "host_trust",
+      "confidence": "medium",
+      "status": "open",
+      "target": "freenet-core 1.0.0 host (HEAD 3e3f24cb4) / Calliope & Radica targets",
+      "summary": "Review confirms token minting is bound to trusted Host + successful fetch, HttpOnly/SameSite cookie, CSP frame restrictions, iframe sandbox without allow-same-origin, Origin/Host checks and NodeQueries blocking for app tokens.",
+      "root_cause": "Review confirms token minting is bound to trusted Host + successful fetch, HttpOnly/SameSite cookie, CSP frame restrictions, iframe sandbox without allow-same-origin, Origin/Host checks and NodeQueries blocking for app tokens. Residual: bridge postMessage authenticates by event.source only (safe while CSP/XFO hold), localhost-origin trust is broad, non-hosted LAN bind is unauthenticated, app token can reach delegates.",
+      "exploit_steps": [
+        "Review server/client_api.rs, websocket.rs, permission_prompts.rs, path_handlers.rs, assets/shell_bridge.js",
+        "Run the auth-boundary probe checks A1-A13 from research/host/TOOL_CHECKS.md on a private node"
+      ],
+      "remediation": "Keep CSP/XFO regression tests, narrow localhost-origin trust where possible, and consider explicit approval for delegate access from web apps.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "host"
+      ],
+      "details": {
+        "research": "research/host/FINDINGS.md",
+        "evidence_class": "code-proven",
+        "code_proven": true
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-H-09 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-H-09\", \"vector_id\": \"host.web-container-boundary\", \"evidence_class\": \"code-proven\", \"research\": \"research/host/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-R-07",
+      "vector_id": "radica.room-takeover",
+      "code": "FDA-R-07",
+      "title": "Private-room takeover via self-declared room descriptor; future messages readable by attacker",
+      "severity": "Critical",
+      "class": "authorization",
+      "confidence": "high",
+      "status": "confirmed",
+      "target": "Radica client folds + log-contract (private node evidence)",
+      "summary": "A later self-declared room descriptor becomes creator in shared/roomFold.js; PrivateRoomManager adopts attacker keys_enc_pub and the victim encrypts future messages under the attacker's room key.",
+      "root_cause": "A later self-declared room descriptor becomes creator in shared/roomFold.js; PrivateRoomManager adopts attacker keys_enc_pub and the victim encrypts future messages under the attacker's room key. Room ids leak via public inbox room_invite entries. Node accepted and stored the attacker descriptor.",
+      "exploit_steps": [
+        "Read shared/roomFold.js:55-75 and ui/src/privateRooms.ts:139-170,428-459",
+        "Publish an attacker private_room descriptor with a later ts; fold as the victim",
+        "Derive the room key via the attacker's encrypted_keys entry and decrypt a victim message"
+      ],
+      "remediation": "Sign room descriptors with the room identity key, bind creator to room id, reject creator/key changes unless authenticated by the current creator or a roster transition, pin keys per epoch, and seal invite room ids.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "radica"
+      ],
+      "details": {
+        "research": "research/radica/FINDINGS.md",
+        "evidence_class": "research-proven",
+        "code_proven": false
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-R-07 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-R-07\", \"vector_id\": \"radica.room-takeover\", \"evidence_class\": \"research-proven\", \"research\": \"research/radica/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-R-08",
+      "vector_id": "radica.handles-fold-trust",
+      "code": "FDA-R-08",
+      "title": "handles fold trusts attestation author and claim_sig without verification (defense-in-depth)",
+      "severity": "Low",
+      "class": "host_trust",
+      "confidence": "high",
+      "status": "open",
+      "target": "Radica client folds + log-contract (private node evidence)",
+      "summary": "foldHandles/planHandleAttestations do not verify entry signatures or PoW; shipped LogStore and attester verify first, so no remote bypass was found.",
+      "root_cause": "foldHandles/planHandleAttestations do not verify entry signatures or PoW; shipped LogStore and attester verify first, so no remote bypass was found. Any new caller that folds raw entries would accept a forged attestation.",
+      "exploit_steps": [
+        "Inspect shared/handles.js analyzeEntries",
+        "Forge an attestation from a trusted issuer and run foldHandles directly; verifyLogEntry rejects it"
+      ],
+      "remediation": "Verify entries inside the fold or expose only a guarded loader.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "radica"
+      ],
+      "details": {
+        "research": "research/radica/FINDINGS.md",
+        "evidence_class": "research-proven",
+        "code_proven": false
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-R-08 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-R-08\", \"vector_id\": \"radica.handles-fold-trust\", \"evidence_class\": \"research-proven\", \"research\": \"research/radica/FINDINGS.md\"}"
+        }
+      ]
+    },
+    {
+      "id": "FDA-R-09",
+      "vector_id": "radica.chat-delete-local",
+      "code": "FDA-R-09",
+      "title": "Inbox chat_delete/chat_burn handler honors any entry author (client integrity, code-confirmed)",
+      "severity": "Low",
+      "class": "authorization",
+      "confidence": "medium",
+      "status": "open",
+      "target": "Radica client folds + log-contract (private node evidence)",
+      "summary": "ui/src/freenet.ts around the inbox delete/burn fold removes local messages without checking the entry author.",
+      "root_cause": "ui/src/freenet.ts around the inbox delete/burn fold removes local messages without checking the entry author. End-to-end persistence was not reproduced; catalogued as likely.",
+      "exploit_steps": [
+        "Read ui/src/freenet.ts:1935-1942",
+        "Append a delete/burn entry from a non-sender key and observe local state"
+      ],
+      "remediation": "Require entry.author == message.sender or an authorized moderator before removing local state.",
+      "source": "research-seed",
+      "tags": [
+        "research",
+        "seed",
+        "radica"
+      ],
+      "details": {
+        "research": "research/radica/FINDINGS.md",
+        "evidence_class": "research-proven",
+        "code_proven": false
+      },
+      "evidence": [
+        {
+          "kind": "note",
+          "label": "FDA-R-09 code proof / research summary (not a live replay)",
+          "content_type": "application/json",
+          "content": "{\"code\": \"FDA-R-09\", \"vector_id\": \"radica.chat-delete-local\", \"evidence_class\": \"research-proven\", \"research\": \"research/radica/FINDINGS.md\"}"
+        }
+      ]
+    }
+  ]
+}

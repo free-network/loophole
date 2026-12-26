@@ -249,7 +249,6 @@ impl AgentEventKind {
         }
         let s = |k: &str| data.get(k).and_then(Value::as_str).map(ToString::to_string);
         let b = |k: &str| data.get(k).and_then(Value::as_bool);
-        let v = |k: &str| data.get(k).cloned().unwrap_or(Value::Null);
         let sv = |k: &str| {
             data.get(k)
                 .and_then(Value::as_array)
@@ -420,10 +419,11 @@ impl Default for AgentState {
 }
 
 impl AgentState {
-    /// Create a fresh state for a new agent. Timestamps are only used for the
-    /// initial projection; the event log is authoritative.
+    /// Create a fresh state for a new agent. Timestamps stay empty until the
+    /// first persisted event is folded, so `new(...) + apply_persisted(events)`
+    /// is byte-for-byte identical to `replay(...)` regardless of the wall clock
+    /// (the fold never reads the clock).
     pub fn new(id: &str, run_id: &str, role: &str, name: &str, model: Option<String>) -> Self {
-        let now = now_iso();
         Self {
             id: id.to_string(),
             run_id: run_id.to_string(),
@@ -431,8 +431,6 @@ impl AgentState {
             name: name.to_string(),
             status: AgentStatus::Idle,
             model,
-            created_at: now.clone(),
-            updated_at: now,
             ..Default::default()
         }
     }
@@ -609,6 +607,9 @@ impl AgentSession {
         let id = new_id("agent");
         let mut agent = AgentState::new(&id, run_id, role, name, model.clone());
         // The row must exist before the first event so `agent_event` can bump it.
+        let now = now_iso();
+        agent.created_at = now.clone();
+        agent.updated_at = now;
         state.db.save_agent(&agent.to_agent())?;
         let mut session = Self { state, agent };
         session.emit(AgentEventKind::Spawned {

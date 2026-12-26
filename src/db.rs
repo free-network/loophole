@@ -46,7 +46,7 @@ impl Db {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS testnets (
@@ -126,14 +126,14 @@ impl Db {
     // ---- meta / settings -------------------------------------------------
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -142,14 +142,14 @@ impl Db {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
             .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -158,7 +158,7 @@ impl Db {
     }
 
     pub fn all_settings(&self) -> Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -167,7 +167,7 @@ impl Db {
     // ---- testnets --------------------------------------------------------
 
     pub fn save_testnet(&self, t: &Testnet) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO testnets(id, data, created_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -177,7 +177,7 @@ impl Db {
     }
 
     pub fn get_testnet(&self, id: &str) -> Result<Option<Testnet>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM testnets WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -185,7 +185,7 @@ impl Db {
     }
 
     pub fn list_testnets(&self) -> Result<Vec<Testnet>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM testnets ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -196,7 +196,7 @@ impl Db {
     }
 
     pub fn delete_testnet(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM testnets WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -204,7 +204,7 @@ impl Db {
     // ---- artifacts / instances ------------------------------------------
 
     pub fn save_artifact(&self, a: &ContractArtifact) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO artifacts(id, data, created_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -214,7 +214,7 @@ impl Db {
     }
 
     pub fn get_artifact(&self, id: &str) -> Result<Option<ContractArtifact>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM artifacts WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -222,7 +222,7 @@ impl Db {
     }
 
     pub fn list_artifacts(&self) -> Result<Vec<ContractArtifact>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM artifacts ORDER BY created_at ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -237,7 +237,7 @@ impl Db {
     }
 
     pub fn save_instance(&self, i: &ContractInstance) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO instances(id, data, testnet_id, created_at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -247,7 +247,7 @@ impl Db {
     }
 
     pub fn get_instance(&self, id: &str) -> Result<Option<ContractInstance>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM instances WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -255,7 +255,7 @@ impl Db {
     }
 
     pub fn list_instances(&self) -> Result<Vec<ContractInstance>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM instances ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -274,7 +274,7 @@ impl Db {
     }
 
     pub fn delete_instance(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM instances WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -282,7 +282,7 @@ impl Db {
     // ---- runs ------------------------------------------------------------
 
     pub fn save_run(&self, r: &Run) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO runs(id, data, status, created_at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data, status = excluded.status",
@@ -292,7 +292,7 @@ impl Db {
     }
 
     pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM runs WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -300,7 +300,7 @@ impl Db {
     }
 
     pub fn list_runs(&self, limit: usize) -> Result<Vec<Run>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM runs ORDER BY created_at DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -321,17 +321,17 @@ impl Db {
     // ---- intents ---------------------------------------------------------
 
     pub fn next_intent_sequence(&self, run_id: &str) -> Result<u32> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let max: Option<i64> = conn.query_row(
             "SELECT MAX(sequence) FROM intents WHERE run_id = ?1",
             params![run_id],
             |r| r.get(0),
         )?;
-        Ok(max.unwrap_or(-1) as u32 + 1)
+        Ok(max.map(|m| (m + 1) as u32).unwrap_or(0))
     }
 
     pub fn save_intent(&self, i: &Intent) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO intents(id, run_id, data, status, sequence, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -342,7 +342,7 @@ impl Db {
     }
 
     pub fn get_intent(&self, id: &str) -> Result<Option<Intent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM intents WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -350,7 +350,7 @@ impl Db {
     }
 
     pub fn list_intents(&self, run_id: &str) -> Result<Vec<Intent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt =
             conn.prepare("SELECT data FROM intents WHERE run_id = ?1 ORDER BY sequence ASC")?;
         let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
@@ -364,7 +364,7 @@ impl Db {
     // ---- agents / events -------------------------------------------------
 
     pub fn save_agent(&self, a: &Agent) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO agents(id, run_id, data, created_at, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5)
@@ -375,7 +375,7 @@ impl Db {
     }
 
     pub fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM agents WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -383,7 +383,7 @@ impl Db {
     }
 
     pub fn list_agents(&self, run_id: &str) -> Result<Vec<Agent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM agents WHERE run_id = ?1 ORDER BY created_at ASC")?;
         let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -401,7 +401,7 @@ impl Db {
         message: &str,
         data: serde_json::Value,
     ) -> Result<AgentEvent> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let next_seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq), -1) + 1 FROM agent_events WHERE agent_id = ?1",
             params![agent_id],
@@ -442,7 +442,7 @@ impl Db {
     }
 
     pub fn list_events(&self, run_id: &str, after_id: i64, limit: usize) -> Result<Vec<AgentEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, run_id, seq, message, data, kind, created_at
              FROM agent_events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
@@ -452,7 +452,7 @@ impl Db {
     }
 
     pub fn list_agent_events(&self, agent_id: &str, after_seq: i64, limit: usize) -> Result<Vec<AgentEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, run_id, seq, message, data, kind, created_at
              FROM agent_events WHERE agent_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
@@ -462,7 +462,7 @@ impl Db {
     }
 
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<AgentEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, run_id, seq, message, data, kind, created_at
              FROM agent_events ORDER BY id DESC LIMIT ?1",
@@ -476,7 +476,7 @@ impl Db {
     // ---- facts -----------------------------------------------------------
 
     pub fn save_fact(&self, f: &Fact) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO facts(id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -486,7 +486,7 @@ impl Db {
     }
 
     pub fn list_facts(&self, run_id: &str) -> Result<Vec<Fact>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM facts WHERE run_id = ?1 ORDER BY created_at ASC")?;
         let rows = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -499,7 +499,7 @@ impl Db {
     // ---- findings --------------------------------------------------------
 
     pub fn save_finding(&self, f: &Finding) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO findings(id, data, vector_id, severity, status, instance_id, run_id, created_at, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -523,7 +523,7 @@ impl Db {
     }
 
     pub fn get_finding(&self, id: &str) -> Result<Option<Finding>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM findings WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -531,7 +531,7 @@ impl Db {
     }
 
     pub fn list_findings(&self) -> Result<Vec<Finding>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM findings ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -559,7 +559,7 @@ impl Db {
     // ---- evidence --------------------------------------------------------
 
     pub fn save_evidence(&self, e: &Evidence) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO evidence(id, data, run_id, finding_id, sha256, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -570,7 +570,7 @@ impl Db {
     }
 
     pub fn get_evidence(&self, id: &str) -> Result<Option<Evidence>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM evidence WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -578,7 +578,7 @@ impl Db {
     }
 
     pub fn list_evidence(&self) -> Result<Vec<Evidence>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM evidence ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -609,7 +609,7 @@ impl Db {
     // ---- graph -----------------------------------------------------------
 
     pub fn save_graph_node(&self, n: &GraphNode) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO graph_nodes(id, data, run_id, kind, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -619,7 +619,7 @@ impl Db {
     }
 
     pub fn save_graph_edge(&self, e: &GraphEdge) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO graph_edges(id, data, run_id, from_id, to_id, relation, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -630,7 +630,7 @@ impl Db {
     }
 
     pub fn list_graph(&self, run_id: Option<&str>) -> Result<GraphView> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         match run_id {
@@ -665,7 +665,7 @@ impl Db {
     // ---- reports ---------------------------------------------------------
 
     pub fn save_report(&self, r: &ReportInfo) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO reports(id, data, created_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -675,7 +675,7 @@ impl Db {
     }
 
     pub fn get_report(&self, id: &str) -> Result<Option<ReportInfo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn
             .query_row("SELECT data FROM reports WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
@@ -683,7 +683,7 @@ impl Db {
     }
 
     pub fn list_reports(&self) -> Result<Vec<ReportInfo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT data FROM reports ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();

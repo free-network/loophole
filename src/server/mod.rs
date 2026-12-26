@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::Stream;
 use serde_json::{json, Value};
@@ -1100,9 +1100,9 @@ async fn mcp_call(state: &App, name: &str, args: Value) -> Result<Value, String>
             Ok(json!({ "run": run, "intents": intents, "findings": findings, "agents": agents }))
         }
         "run_vector" => {
-            let vector_id = args.get("vector_id").and_then(|v| v.as_str()).ok_or("vector_id is required")?;
+            let vector_id = args.get("vector_id").and_then(|v| v.as_str()).ok_or("vector_id is required")?.to_string();
             let req: AttackRequest = serde_json::from_value(args).map_err(|e| format!("invalid run_vector arguments: {e}"))?;
-            let detail = pipeline::run_single_vector(state, vector_id, req).await.map_err(|e| e.to_string())?;
+            let detail = pipeline::run_single_vector(state, &vector_id, req).await.map_err(|e| e.to_string())?;
             Ok(json!({ "run": detail.run, "findings": detail.findings, "facts": detail.facts }))
         }
         "export_report" => {
@@ -1132,7 +1132,24 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
     println!("  MCP: http://{local}/mcp");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut term = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = async {
+                        match term.as_mut() {
+                            Some(t) => { t.recv().await; },
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {},
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             println!("\nshutting down…");
         })
         .await?;

@@ -1,1 +1,6281 @@
-console.log("freenet-artex ui placeholder");
+/* ==========================================================================
+   freenet-artex — embedded web console (dependency-free SPA)
+   --------------------------------------------------------------------------
+   Sections:
+     1. constants + utilities
+     2. API client, state, toast / modal / drawer / confirm
+     3. safe markdown renderer (skills, reports)
+     4. shared view helpers (badges, cards, evidence, instances, graph)
+     5. shell chrome: sidebar, topbar, global search, SSE, router
+     6. pages: dashboard, testnet, contracts, attack lab, runs, run detail,
+        findings, finding detail, evidence, graph, skills, reports, settings
+     7. boot
+
+   No external libraries, fonts, images or network calls. Everything dynamic is
+   HTML-escaped; the only HTML injected verbatim comes from renderMarkdown(),
+   which escapes all source text and only emits a fixed tag allow-list.
+   ========================================================================== */
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// 1. Constants & utilities
+// ---------------------------------------------------------------------------
+
+const APP_VERSION_FALLBACK = '0.1.0';
+const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+const FINDING_STATUSES = ['open', 'confirmed', 'fixed', 'false_positive'];
+const RUN_STATUSES = ['queued', 'planning', 'running', 'paused', 'completed', 'failed', 'cancelled'];
+
+const SEV_META = {
+  critical: { label: 'Critical', color: '#fb5570', tone: 'red' },
+  high: { label: 'High', color: '#fb923c', tone: 'orange' },
+  medium: { label: 'Medium', color: '#fbbf24', tone: 'amber' },
+  low: { label: 'Low', color: '#60a5fa', tone: 'blue' },
+  info: { label: 'Info', color: '#94a3b8', tone: 'gray' },
+};
+
+// Mirrors VectorClass::label()/code() in src/model.rs.
+const CLASS_META = {
+  backdating: { label: 'Backdating', code: 'B', tone: 'amber' },
+  stale_state: { label: 'Stale state', code: 'S', tone: 'orange' },
+  signature_spoofing: { label: 'Signature spoofing', code: 'G', tone: 'pink' },
+  order_execution: { label: 'Order execution', code: 'O', tone: 'violet' },
+  authorization: { label: 'Authorization', code: 'A', tone: 'blue' },
+  availability: { label: 'Availability / DoS', code: 'D', tone: 'red' },
+  data_integrity: { label: 'Data integrity', code: 'I', tone: 'cyan' },
+  host_trust: { label: 'Host trust boundary', code: 'H', tone: 'green' },
+  control: { label: 'Negative control', code: 'N', tone: 'gray' },
+};
+
+const RUN_STATUS_META = {
+  queued: { label: 'Queued', tone: 'gray' },
+  planning: { label: 'Planning', tone: 'violet', pulse: true },
+  running: { label: 'Running', tone: 'cyan', pulse: true },
+  paused: { label: 'Paused', tone: 'amber' },
+  completed: { label: 'Completed', tone: 'green' },
+  failed: { label: 'Failed', tone: 'red' },
+  cancelled: { label: 'Cancelled', tone: 'gray' },
+};
+
+const TESTNET_STATUS_META = {
+  starting: { label: 'Starting', tone: 'cyan', pulse: true },
+  running: { label: 'Running', tone: 'green' },
+  stopped: { label: 'Stopped', tone: 'gray' },
+  failed: { label: 'Failed', tone: 'red' },
+};
+
+const AGENT_STATUS_META = {
+  idle: { label: 'Idle', tone: 'gray' },
+  running: { label: 'Running', tone: 'cyan', pulse: true },
+  paused: { label: 'Paused', tone: 'amber' },
+  completed: { label: 'Completed', tone: 'green' },
+  failed: { label: 'Failed', tone: 'red' },
+  cancelled: { label: 'Cancelled', tone: 'gray' },
+};
+
+const INTENT_STATUS_META = {
+  pending: { label: 'Pending', tone: 'gray' },
+  running: { label: 'Running', tone: 'cyan', pulse: true },
+  done: { label: 'Done', tone: 'green' },
+  failed: { label: 'Failed', tone: 'red' },
+  skipped: { label: 'Skipped', tone: 'gray' },
+};
+
+const FINDING_STATUS_META = {
+  open: { label: 'Open', tone: 'amber' },
+  confirmed: { label: 'Confirmed', tone: 'cyan' },
+  fixed: { label: 'Fixed', tone: 'green' },
+  false_positive: { label: 'False positive', tone: 'gray' },
+};
+
+const EVIDENCE_KINDS = ['request', 'response', 'state_before', 'state_after', 'wasm', 'log', 'note', 'artifact'];
+const EVIDENCE_KIND_META = {
+  request: { label: 'Request', icon: 'send' },
+  response: { label: 'Response', icon: 'inbox' },
+  state_before: { label: 'State before', icon: 'database' },
+  state_after: { label: 'State after', icon: 'database' },
+  wasm: { label: 'WASM', icon: 'box' },
+  log: { label: 'Log', icon: 'terminal' },
+  note: { label: 'Note', icon: 'file' },
+  artifact: { label: 'Artifact', icon: 'layers' },
+};
+
+const GRAPH_KINDS = {
+  run: { label: 'Run', color: '#a78bfa', r: 10 },
+  goal: { label: 'Goal', color: '#e879f9', r: 11 },
+  intent: { label: 'Intent', color: '#22d3ee', r: 8 },
+  agent: { label: 'Agent', color: '#38bdf8', r: 7 },
+  fact: { label: 'Fact', color: '#fbbf24', r: 6 },
+  finding: { label: 'Finding', color: '#fb5570', r: 11 },
+  evidence: { label: 'Evidence', color: '#60a5fa', r: 6 },
+  vector: { label: 'Vector', color: '#f472b6', r: 8 },
+  testnet: { label: 'Testnet', color: '#34d399', r: 9 },
+  node: { label: 'Node', color: '#2dd4bf', r: 6 },
+  contract: { label: 'Contract', color: '#f59e0b', r: 8 },
+  instance: { label: 'Instance', color: '#fb923c', r: 8 },
+  skill: { label: 'Skill', color: '#c4b5fd', r: 7 },
+};
+const GRAPH_DEFAULT_STYLE = { label: 'Node', color: '#94a3b8', r: 6 };
+const GRAPH_KIND_ORDER = ['goal', 'run', 'intent', 'agent', 'finding', 'fact', 'evidence', 'vector', 'contract', 'instance', 'testnet', 'node', 'skill'];
+
+const SSE_EVENTS = ['agent_event', 'run', 'finding', 'evidence', 'testnet', 'intent', 'graph', 'log', 'instance', 'contract', 'report'];
+
+const $ = (sel, root = document) => (root || document).querySelector(sel);
+const $$ = (sel, root = document) => Array.from((root || document).querySelectorAll(sel));
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+const attr = esc;
+const enc = (v) => encodeURIComponent(String(v ?? ''));
+
+function icon(name, cls = '') {
+  return `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${esc(name)}"></use></svg>`;
+}
+function spinner(cls = '') {
+  return `<span class="spinner ${cls}" aria-hidden="true"></span>`;
+}
+function safeArray(v) { return Array.isArray(v) ? v : []; }
+function asObject(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+
+function storeGet(key, fallback) {
+  try { const v = window.localStorage.getItem(key); return v == null ? fallback : v; } catch { return fallback; }
+}
+function storeSet(key, value) {
+  try { window.localStorage.setItem(key, String(value)); } catch { /* private mode */ }
+}
+
+function fmtNum(n) {
+  if (n == null || Number.isNaN(Number(n))) return '0';
+  return Number(n).toLocaleString('en-US');
+}
+function fmtBytes(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return '—';
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10240 ? 1 : 0)} KB`;
+  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+function fmtDuration(totalSecs) {
+  const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+function formatUptime(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+function parseDate(value) {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+function timeAgo(value) {
+  const d = parseDate(value);
+  if (!d) return '—';
+  const diff = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (diff < 5) return 'just now';
+  if (diff < 60) return `${Math.floor(diff)}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}d ago`;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+function fmtDateTime(value, withYear = false) {
+  const d = parseDate(value);
+  if (!d) return '—';
+  const opts = { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+  if (withYear || d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+  return d.toLocaleString(undefined, opts);
+}
+function fmtClock(value) {
+  const d = parseDate(value);
+  if (!d) return '--:--:--';
+  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+function shortId(value, n = 12) {
+  const s = String(value ?? '');
+  if (s.length <= n) return s;
+  return s.slice(0, n) + '…';
+}
+function truncate(value, n = 60) {
+  const s = String(value ?? '');
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+function safeJson(value, space = 2) {
+  try { return JSON.stringify(value, null, space); } catch { return String(value); }
+}
+function debounce(fn, ms = 200) {
+  let t = null;
+  const wrapped = (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+  wrapped.cancel = () => clearTimeout(t);
+  return wrapped;
+}
+function highlight(text, query) {
+  const src = String(text ?? '');
+  const q = String(query ?? '').trim();
+  if (!q) return esc(src);
+  const lower = src.toLowerCase();
+  const needle = q.toLowerCase();
+  let out = '';
+  let from = 0;
+  let idx = lower.indexOf(needle);
+  let guard = 0;
+  while (idx !== -1 && guard++ < 30) {
+    out += esc(src.slice(from, idx)) + '<mark>' + esc(src.slice(idx, idx + q.length)) + '</mark>';
+    from = idx + q.length;
+    idx = lower.indexOf(needle, from);
+  }
+  return out + esc(src.slice(from));
+}
+
+// ---------------------------------------------------------------------------
+// 2. API client, state, toasts, modals, drawers, confirmations
+// ---------------------------------------------------------------------------
+
+class ApiError extends Error {
+  constructor(message, status = 0, path = '') {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.path = path;
+  }
+}
+
+const api = {
+  async request(path, { method = 'GET', body, raw = false, headers = {}, signal } = {}) {
+    const init = { method, headers: { Accept: 'application/json', ...headers }, signal };
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      throw new ApiError('Cannot reach the freenet-artex server. Is it running?', 0, path);
+    }
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText || 'Request failed'}`;
+      try {
+        const text = await res.text();
+        if (text) {
+          try {
+            const data = JSON.parse(text);
+            if (data && typeof data.error === 'string' && data.error) msg = data.error;
+            else if (data && typeof data.message === 'string' && data.message) msg = data.message;
+          } catch { if (text.length < 240) msg = text; }
+        }
+      } catch { /* ignore body read errors */ }
+      throw new ApiError(msg, res.status, path);
+    }
+    if (raw) return res;
+    let text = '';
+    try { text = await res.text(); } catch { return null; }
+    if (!text || !text.trim()) return null;
+    try { return JSON.parse(text); } catch { throw new ApiError('Server returned a non-JSON response.', res.status, path); }
+  },
+  get(path, opts = {}) { return this.request(path, { ...opts, method: 'GET' }); },
+  post(path, body, opts = {}) { return this.request(path, { ...opts, method: 'POST', body: body === undefined ? {} : body }); },
+  postNoBody(path, opts = {}) { return this.request(path, { ...opts, method: 'POST' }); },
+  put(path, body, opts = {}) { return this.request(path, { ...opts, method: 'PUT', body }); },
+  patch(path, body, opts = {}) { return this.request(path, { ...opts, method: 'PATCH', body }); },
+  del(path, opts = {}) { return this.request(path, { ...opts, method: 'DELETE' }); },
+};
+
+const state = {
+  route: { name: 'dashboard', params: {}, query: {}, raw: '' },
+  token: 0,
+  cleanup: [],
+  pageEventHandler: null,
+  sse: { connected: false, status: 'connecting', lastAt: null, seq: 0, notified: new Set() },
+  feed: [],
+  feedKeys: new Set(),
+  shell: { health: null, testnets: [], counts: null, loadedAt: 0 },
+  searchCache: { at: 0, findings: [], vectors: [], runs: [] },
+  findingsView: storeGet('artex.findingsView', 'cards') === 'table' ? 'table' : 'cards',
+  evidenceView: storeGet('artex.evidenceView', 'list') === 'grid' ? 'grid' : 'list',
+  vectorFilter: storeGet('artex.vectorFilter', 'all'),
+  lastVectorResult: null,
+};
+
+function onLeave(fn) { if (typeof fn === 'function') state.cleanup.push(fn); }
+function runCleanup() {
+  const fns = state.cleanup;
+  state.cleanup = [];
+  for (const fn of fns) { try { fn(); } catch (e) { console.error('cleanup failed', e); } }
+}
+function isCurrent(token) { return token === state.token; }
+
+// ---- toasts ---------------------------------------------------------------
+
+function toast({ type = 'info', title = '', message = '', href = null, timeout = null, iconName = null } = {}) {
+  const root = $('#toast-root');
+  if (!root) return;
+  const ICONS = { success: 'check', error: 'alert', warning: 'alert', info: 'info', finding: 'shield', run: 'activity' };
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  el.innerHTML = `<span class="toast-icon">${icon(iconName || ICONS[type] || 'info')}</span>
+    <div class="toast-body"><div class="toast-title">${esc(title)}</div>${message ? `<div class="toast-msg">${esc(message)}</div>` : ''}</div>
+    <button class="toast-close" type="button" aria-label="Dismiss notification">${icon('x')}</button>`;
+  let removed = false;
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    el.classList.add('is-leaving');
+    setTimeout(() => el.remove(), 240);
+  };
+  el.querySelector('.toast-close').addEventListener('click', (e) => { e.stopPropagation(); remove(); });
+  if (href && href.startsWith('#/')) {
+    el.classList.add('is-clickable');
+    el.tabIndex = 0;
+    el.setAttribute('role', 'link');
+    el.addEventListener('click', () => { remove(); if (location.hash === href) renderRoute(); else location.hash = href; });
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); } });
+  }
+  root.appendChild(el);
+  while (root.children.length > 4) root.firstElementChild.remove();
+  const ms = timeout != null ? timeout : (type === 'error' ? 8000 : type === 'finding' || type === 'run' ? 6500 : 4800);
+  if (ms > 0) setTimeout(remove, ms);
+  return remove;
+}
+
+// ---- modal ----------------------------------------------------------------
+
+let activeModal = null;
+
+function openModal(opts = {}) {
+  const {
+    kicker = '', title = '', subtitle = '', body = '', footer = '', size = 'md',
+    onMount = null, onClose = null, closable = true, initialFocus = null, className = '',
+  } = opts;
+  closeModal();
+  const root = $('#modal-root');
+  if (!root) return null;
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `<div class="modal modal-${esc(size)} ${esc(className)}" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
+    <header class="modal-head">
+      <div class="modal-head-main">${kicker ? `<div class="modal-kicker">${esc(kicker)}</div>` : ''}<h2 class="modal-title" id="modal-title">${esc(title)}</h2>${subtitle ? `<p class="modal-sub">${esc(subtitle)}</p>` : ''}</div>
+      <button class="icon-btn modal-close" type="button" aria-label="Close dialog">${icon('x')}</button>
+    </header>
+    <div class="modal-body">${body}</div>
+    ${footer ? `<footer class="modal-foot">${footer}</footer>` : ''}
+  </div>`;
+  root.appendChild(backdrop);
+  document.body.classList.add('modal-open');
+  const modalEl = backdrop.querySelector('.modal');
+  const closeBtn = backdrop.querySelector('.modal-close');
+  const record = { backdrop, modalEl, onClose, prevFocus, closable };
+  activeModal = record;
+  if (!closable) closeBtn.style.display = 'none';
+  else closeBtn.addEventListener('click', () => closeModal());
+  backdrop.addEventListener('mousedown', (e) => {
+    if (e.target === backdrop && activeModal === record && record.closable !== false) closeModal();
+  });
+  const modalApi = {
+    el: modalEl,
+    backdrop,
+    body: modalEl.querySelector('.modal-body'),
+    foot: modalEl.querySelector('.modal-foot'),
+    close: () => closeModal(),
+    setClosable: (v) => { record.closable = !!v; },
+    isOpen: () => activeModal === record && backdrop.isConnected,
+  };
+  requestAnimationFrame(() => backdrop.classList.add('show'));
+  if (typeof onMount === 'function') {
+    try { onMount(modalApi); } catch (err) { console.error('modal mount failed', err); }
+  }
+  setTimeout(() => {
+    if (!backdrop.isConnected) return;
+    let target = null;
+    if (initialFocus) target = modalEl.querySelector(initialFocus);
+    if (!target) target = modalEl.querySelector('[autofocus]')
+      || modalEl.querySelector('.modal-body input:not([type="hidden"]):not([disabled]):not([type="checkbox"]):not([type="radio"]), .modal-body select, .modal-body textarea')
+      || modalEl.querySelector('.modal-foot .btn-primary, .modal-foot .btn-danger')
+      || modalEl;
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }, 40);
+  return modalApi;
+}
+
+function closeModal() {
+  const m = activeModal;
+  if (!m) return;
+  activeModal = null;
+  m.backdrop.classList.remove('show');
+  m.backdrop.remove();
+  if (!document.querySelector('.modal-backdrop') && !document.querySelector('.drawer-backdrop')) {
+    document.body.classList.remove('modal-open');
+  }
+  if (typeof m.onClose === 'function') { try { m.onClose(); } catch (e) { console.error(e); } }
+  if (m.prevFocus && m.prevFocus.isConnected) { try { m.prevFocus.focus({ preventScroll: true }); } catch { /* noop */ } }
+}
+
+function confirmDialog({ title = 'Confirm action', message = '', confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false, kicker = 'CONFIRM ACTION', note = '' } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; resolve(v); };
+    openModal({
+      kicker,
+      title,
+      size: 'sm',
+      body: `<div class="confirm-body">${message ? `<p>${esc(message)}</p>` : ''}${note ? `<div class="confirm-warn">${icon('alert')}<span>${esc(note)}</span></div>` : ''}</div>`,
+      footer: `<button class="btn btn-secondary" type="button" data-confirm-cancel>${esc(cancelLabel)}</button><button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" type="button" data-confirm-ok>${esc(confirmLabel)}</button>`,
+      onClose: () => done(false),
+      onMount: (modal) => {
+        modal.el.querySelector('[data-confirm-cancel]').addEventListener('click', () => { done(false); closeModal(); });
+        modal.el.querySelector('[data-confirm-ok]').addEventListener('click', () => { done(true); closeModal(); });
+      },
+      initialFocus: danger ? '[data-confirm-cancel]' : '[data-confirm-ok]',
+    });
+  });
+}
+
+async function withBusy(btn, label, fn) {
+  if (!btn) return fn();
+  if (btn.dataset.busy === '1') return undefined;
+  const orig = btn.innerHTML;
+  btn.dataset.busy = '1';
+  btn.disabled = true;
+  btn.classList.add('is-busy');
+  if (label) btn.innerHTML = `${spinner()}<span>${esc(label)}</span>`;
+  try {
+    return await fn();
+  } finally {
+    btn.dataset.busy = '';
+    btn.disabled = false;
+    btn.classList.remove('is-busy');
+    if (btn.isConnected) btn.innerHTML = orig;
+  }
+}
+
+// ---- drawer ---------------------------------------------------------------
+
+let activeDrawer = null;
+
+function openDrawer({ title = '', kicker = '', body = '', onMount = null, onClose = null, closable = true, className = '' } = {}) {
+  closeDrawer();
+  closeModal();
+  const root = $('#drawer-root');
+  if (!root) return null;
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'drawer-backdrop';
+  backdrop.innerHTML = `<aside class="drawer ${esc(className)}" role="dialog" aria-modal="true" aria-label="${esc(title || 'Panel')}">
+    <header class="drawer-head"><div><div class="modal-kicker">${esc(kicker || 'PANEL')}</div><div class="drawer-title">${esc(title)}</div></div><button class="icon-btn drawer-close" type="button" aria-label="Close panel">${icon('x')}</button></header>
+    <div class="drawer-body">${body}</div>
+  </aside>`;
+  root.appendChild(backdrop);
+  document.body.classList.add('modal-open');
+  const record = { backdrop, onClose, prevFocus, closable };
+  activeDrawer = record;
+  const closeBtn = backdrop.querySelector('.drawer-close');
+  const close = () => closeDrawer();
+  if (!closable) closeBtn.style.display = 'none';
+  else closeBtn.addEventListener('click', close);
+  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop && activeDrawer === record && record.closable !== false) close(); });
+  const drawerApi = { el: backdrop.querySelector('.drawer'), body: backdrop.querySelector('.drawer-body'), close, setClosable: (v) => { record.closable = !!v; }, isOpen: () => activeDrawer === record && backdrop.isConnected };
+  requestAnimationFrame(() => backdrop.classList.add('show'));
+  closeBtn.focus({ preventScroll: true });
+  if (typeof onMount === 'function') { try { onMount(drawerApi); } catch (e) { console.error('drawer mount failed', e); } }
+  return drawerApi;
+}
+
+function closeDrawer() {
+  const d = activeDrawer;
+  if (!d) return;
+  activeDrawer = null;
+  d.backdrop.remove();
+  if (!document.querySelector('.modal-backdrop') && !document.querySelector('.drawer-backdrop')) {
+    document.body.classList.remove('modal-open');
+  }
+  if (typeof d.onClose === 'function') { try { d.onClose(); } catch (e) { console.error(e); } }
+  if (d.prevFocus && d.prevFocus.isConnected) { try { d.prevFocus.focus({ preventScroll: true }); } catch { /* noop */ } }
+}
+
+function closeOverlays() {
+  closeModal();
+  closeDrawer();
+  closeSearch();
+  closeSidebar();
+}
+
+// ---- copy helpers ----------------------------------------------------------
+
+async function copyText(value, { silent = false } = {}) {
+  const text = String(value ?? '');
+  let ok = false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch { ok = false; }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch { ok = false; }
+  }
+  if (!silent) {
+    if (ok) toast({ type: 'success', title: 'Copied to clipboard', message: text.length > 72 ? text.slice(0, 72) + '…' : text, timeout: 2200 });
+    else toast({ type: 'error', title: 'Copy failed', message: 'Your browser blocked clipboard access.' });
+  }
+  return ok;
+}
+
+function copyBtn(text, label = 'Copy', cls = '') {
+  return `<button class="copy-btn ${cls}" type="button" data-copy="${esc(text)}" aria-label="${esc(label)}" title="${esc(label)}">${icon('copy')}</button>`;
+}
+function hashCopy(text, display, { cls = '' } = {}) {
+  const raw = String(text ?? '');
+  if (!raw) return '<span class="dim">—</span>';
+  return `<span class="copyable ${cls}"><span class="mono" title="${esc(raw)}">${esc(display ?? shortId(raw, 18))}</span>${copyBtn(raw, 'Copy value')}</span>`;
+}
+
+// delegated global clicks: copy buttons + in-page markdown anchors
+document.addEventListener('click', (e) => {
+  const copyEl = e.target.closest('[data-copy]');
+  if (copyEl) {
+    e.preventDefault();
+    e.stopPropagation();
+    copyText(copyEl.getAttribute('data-copy'));
+    return;
+  }
+  const anchorEl = e.target.closest('[data-scroll-to]');
+  if (anchorEl) {
+    e.preventDefault();
+    const target = document.getElementById(anchorEl.getAttribute('data-scroll-to'));
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Safe markdown renderer (headings, fenced code, lists, tables, links, emphasis)
+// ---------------------------------------------------------------------------
+
+function safeHref(url) {
+  const u = String(url ?? '').trim();
+  if (!u) return null;
+  if (/^https?:\/\//i.test(u)) return u;
+  if (/^mailto:/i.test(u)) return u;
+  if (u.startsWith('#/')) return u;
+  if (u.startsWith('/')) return u;
+  return null;
+}
+
+function renderInline(text) {
+  const codes = [];
+  let s = String(text ?? '');
+  s = s.replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return `\u0002${codes.length - 1}\u0002`; });
+  s = esc(s);
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (m, label, url) => {
+    const decoded = url.replace(/&amp;/g, '&').replace(/&quot;/g, '"');
+    if (decoded.startsWith('#') && !decoded.startsWith('#/')) {
+      return `<a class="md-anchor" role="link" tabindex="0" data-scroll-to="${esc(decoded.slice(1))}">${label}</a>`;
+    }
+    const safe = safeHref(decoded);
+    if (!safe) return label;
+    const ext = /^https?:/i.test(safe) ? ' target="_blank" rel="noopener noreferrer"' : '';
+    return `<a href="${esc(safe)}"${ext}>${label}</a>`;
+  });
+  s = s.replace(/&lt;((?:https?:\/\/|mailto:)[^\s&]+)&gt;/g, (m, url) => `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`);
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(/\u0002(\d+)\u0002/g, (m, i) => `<code class="inline">${esc(codes[Number(i)] ?? '')}</code>`);
+  return s;
+}
+
+function parseListBlock(lines, start, baseIndent, inline) {
+  const firstMatch = lines[start].text.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+  const ordered = firstMatch ? /\d/.test(firstMatch[2]) : false;
+  const firstNum = ordered ? parseInt(firstMatch[2], 10) : 1;
+  const items = [];
+  let i = start;
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (!ln || ln.text === undefined) break;
+    const m = ln.text.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (!m || m[1].length !== baseIndent) break;
+    const item = { text: m[3], children: [], task: null };
+    const task = item.text.match(/^\[([ xX])\]\s+(.*)$/);
+    if (task) { item.task = task[1].toLowerCase() === 'x'; item.text = task[2]; }
+    i++;
+    while (i < lines.length && lines[i].text !== undefined) {
+      const l = lines[i].text;
+      if (!l.trim()) {
+        let j = i + 1;
+        while (j < lines.length && lines[j].text !== undefined && !lines[j].text.trim()) j++;
+        if (j < lines.length && lines[j].text !== undefined) {
+          const nm = lines[j].text.match(/^(\s*)([-*+]|\d+[.)])\s+/);
+          if (nm && nm[1].length > baseIndent) { i++; continue; }
+          if (nm && nm[1].length === baseIndent) { i = j; break; }
+          if (lines[j].text.startsWith(' '.repeat(baseIndent + 2))) { i++; continue; }
+        }
+        i = j;
+        break;
+      }
+      if (/^\s{0,3}(#{1,6}\s|>|```)/.test(l)) break;
+      const cm = l.match(/^(\s*)([-*+]|\d+[.)])\s+/);
+      if (cm && cm[1].length > baseIndent) {
+        const child = parseListBlock(lines, i, cm[1].length, inline);
+        item.children.push(child.html);
+        i = child.next;
+        continue;
+      }
+      if (cm) break;
+      // indented or lazy continuation
+      item.text += '\n' + l.trim();
+      i++;
+    }
+    items.push(item);
+  }
+  const tag = ordered ? 'ol' : 'ul';
+  const startAttr = ordered && firstNum !== 1 ? ` start="${firstNum}"` : '';
+  const html = `<${tag}${startAttr}>${items.map((it) => {
+    const box = it.task == null ? '' : `<input type="checkbox" disabled${it.task ? ' checked' : ''} aria-label="task">`;
+    const label = inline(it.text).replace(/\n/g, '<br>');
+    return `<li${it.task != null ? ' class="task-list-item"' : ''}>${box}${label}${it.children.join('')}</li>`;
+  }).join('')}</${tag}>`;
+  return { html, next: i };
+}
+
+function renderMarkdown(source) {
+  const input = String(source ?? '').replace(/\r\n?/g, '\n').replace(/\u0000/g, '');
+  const rawLines = input.split('\n');
+  const codeBlocks = [];
+  const lines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const m = rawLines[i].match(/^\s*```\s*([\w+#.\-]*)\s*$/);
+    if (m) {
+      const lang = m[1] || '';
+      const body = [];
+      i++;
+      while (i < rawLines.length && !/^\s*```\s*$/.test(rawLines[i])) { body.push(rawLines[i]); i++; }
+      codeBlocks.push({ lang, code: body.join('\n') });
+      lines.push({ code: codeBlocks.length - 1 });
+    } else {
+      lines.push({ text: rawLines[i] });
+    }
+  }
+  const out = [];
+  let i = 0;
+  const inline = renderInline;
+  const isTableSep = (l) => l && l.text !== undefined && /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(l.text);
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (ln.code !== undefined) {
+      const b = codeBlocks[ln.code];
+      out.push(`<pre><code${b.lang ? ` class="lang-${esc(b.lang)}"` : ''}>${esc(b.code)}</code></pre>`);
+      i++;
+      continue;
+    }
+    const t = ln.text;
+    if (!t.trim()) { i++; continue; }
+    const hm = t.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      out.push(`<h${lvl}>${inline(hm[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
+    if (/^\s{0,3}([-*_])\s*(\1\s*){2,}$/.test(t)) { out.push('<hr>'); i++; continue; }
+    // table
+    if (t.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const splitRow = (row) => {
+        let r = row.trim();
+        if (r.startsWith('|')) r = r.slice(1);
+        if (r.endsWith('|')) r = r.slice(0, -1);
+        return r.split('|').map((c) => c.trim());
+      };
+      const header = splitRow(t);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].text !== undefined && lines[i].text.includes('|') && lines[i].text.trim() !== '') {
+        rows.push(splitRow(lines[i].text));
+        i++;
+      }
+      out.push(`<table><thead><tr>${header.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${header.map((_, ci) => `<td>${inline(r[ci] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+      continue;
+    }
+    // blockquote
+    if (/^\s{0,3}>\s?/.test(t)) {
+      const qLines = [];
+      while (i < lines.length && lines[i].text !== undefined && /^\s{0,3}>\s?/.test(lines[i].text)) {
+        qLines.push(lines[i].text.replace(/^\s{0,3}>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${renderMarkdown(qLines.join('\n'))}</blockquote>`);
+      continue;
+    }
+    // list
+    if (/^\s{0,3}([-*+]|\d+[.)])\s+/.test(t)) {
+      const indent = t.match(/^(\s*)/)[1].length;
+      const listRes = parseListBlock(lines, i, indent, inline);
+      if (listRes.next > i) { out.push(listRes.html); i = listRes.next; continue; }
+    }
+    // paragraph
+    const pLines = [];
+    while (i < lines.length && lines[i].text !== undefined && lines[i].text.trim() !== '') {
+      const cur = lines[i].text;
+      if (pLines.length > 0) {
+        if (/^\s{0,3}(#{1,6}\s|>|```)/.test(cur)) break;
+        if (/^\s{0,3}([-*+]|\d+[.)])\s+/.test(cur)) break;
+        if (cur.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) break;
+        if (/^\s{0,3}([-*_])\s*(\1\s*){2,}$/.test(cur)) break;
+      }
+      pLines.push(cur.trim());
+      i++;
+    }
+    if (pLines.length) out.push(`<p>${pLines.map(inline).join('<br>')}</p>`);
+    else { out.push(`<p>${inline(t.trim())}</p>`); i++; }
+  }
+  return out.join('\n');
+}
+
+
+// ---------------------------------------------------------------------------
+// 4. Shared view helpers (badges, states, evidence viewer, graph layout)
+// ---------------------------------------------------------------------------
+
+function pill(text, tone = 'gray', { dot = false, pulse = false, iconName = null, cls = '' } = {}) {
+  return `<span class="pill ${tone}${pulse ? ' pulse' : ''} ${cls}">${dot || pulse ? '<span class="pdot"></span>' : ''}${iconName ? icon(iconName) : ''}${esc(text)}</span>`;
+}
+function sevBadge(sev) {
+  const key = SEVERITIES.includes(sev) ? sev : 'info';
+  const m = SEV_META[key];
+  return `<span class="pill sev sev-${key}">${esc(m.label)}</span>`;
+}
+function classChip(cls) {
+  const key = String(cls || '').toLowerCase();
+  const m = CLASS_META[key] || { label: key ? key.replace(/_/g, ' ') : 'Unclassified', code: '?', tone: 'gray' };
+  return `<span class="class-chip cc-${m.tone}"><span class="cc" aria-hidden="true">${esc(m.code)}</span>${esc(m.label)}</span>`;
+}
+function classLabel(cls) {
+  const key = String(cls || '').toLowerCase();
+  return (CLASS_META[key] || { label: key ? key.replace(/_/g, ' ') : 'Unclassified' }).label;
+}
+function statusPill(text, meta) {
+  const m = meta || { label: text, tone: 'gray' };
+  return pill(m.label || text, m.tone || 'gray', { pulse: !!m.pulse });
+}
+function runStatusPill(status) { return statusPill(status, RUN_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+function testnetStatusPill(status) { return statusPill(status, TESTNET_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+function agentStatusPill(status) { return statusPill(status, AGENT_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+function intentStatusPill(status) { return statusPill(status, INTENT_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+function findingStatusPill(status) { return statusPill(status, FINDING_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+function plannerLabel(planner) {
+  const p = String(planner || '').toLowerCase();
+  if (p === 'deterministic') return 'Deterministic';
+  if (p === 'llm') return 'LLM planner';
+  if (p === 'auto') return 'Auto planner';
+  return planner || 'planner';
+}
+function autonomyLabel(a) {
+  const v = String(a || '').toLowerCase();
+  if (v === 'full') return 'Full';
+  if (v === 'destructive_only') return 'Destructive only';
+  if (v === 'ask') return 'Ask first';
+  return a || '—';
+}
+function vectorById(vectors, id) { return safeArray(vectors).find((v) => v.id === id) || null; }
+function vectorCode(vectors, id) {
+  const v = vectorById(vectors, id);
+  return v ? v.code : id;
+}
+function evidenceKind(kind) {
+  return EVIDENCE_KIND_META[kind] || { label: kind || 'file', icon: 'file' };
+}
+function evidenceKindPill(kind) {
+  const m = evidenceKind(kind);
+  return `<span class="ev-tile-kind ek-${esc(kind || 'file')}">${icon(m.icon)}${esc(m.label)}</span>`;
+}
+
+function pageHead({ kicker = '', title = '', sub = '', actions = '', kickerClass = '' }) {
+  return `<header class="page-head reveal">
+    <div class="page-head-main">
+      ${kicker ? `<div class="kicker ${kickerClass}">${esc(kicker)}</div>` : ''}
+      <h1 class="page-title">${esc(title)}</h1>
+      ${sub ? `<p class="page-sub">${esc(sub)}</p>` : ''}
+    </div>
+    ${actions ? `<div class="page-head-actions">${actions}</div>` : ''}
+  </header>`;
+}
+
+function backLink(href, label = 'Back') {
+  return `<a class="back-link" href="${esc(href)}">${icon('arrow-left')}<span>${esc(label)}</span></a>`;
+}
+
+function emptyState({ iconName = 'inbox', title = 'Nothing here yet', text = '', actions = [], inline = false } = {}) {
+  const acts = safeArray(actions).map((a) => {
+    if (!a) return '';
+    const cls = `btn ${a.variant || 'btn-primary'} btn-sm`;
+    const inner = `${a.icon ? icon(a.icon) : ''}<span>${esc(a.label)}</span>`;
+    if (a.href) return `<a class="${cls}" href="${esc(a.href)}">${inner}</a>`;
+    return `<button class="${cls}" type="button" ${a.attrs || ''}>${inner}</button>`;
+  }).join('');
+  return `<div class="empty ${inline ? 'empty--inline' : ''}">
+    <div class="empty-icon">${icon(iconName)}</div>
+    <div class="empty-title">${esc(title)}</div>
+    ${text ? `<p class="empty-text">${esc(text)}</p>` : ''}
+    ${acts ? `<div class="empty-actions">${acts}</div>` : ''}
+  </div>`;
+}
+
+function errorState(err, { title = 'Something went wrong', retry = true, hint = '' } = {}) {
+  const msg = err && err.message ? err.message : String(err || 'Unknown error');
+  const status = err && err.status ? `HTTP ${err.status}` : '';
+  return `<div class="empty error-panel">
+    <div class="empty-icon">${icon('alert')}</div>
+    <div class="empty-title">${esc(title)}</div>
+    <p class="empty-text">${esc(msg)}${status ? ` <span class="mono dim">(${esc(status)})</span>` : ''}</p>
+    ${hint ? `<p class="empty-text">${esc(hint)}</p>` : ''}
+    ${retry ? `<div class="empty-actions"><button class="btn btn-secondary btn-sm" type="button" data-retry>${icon('refresh')} Retry</button></div>` : ''}
+  </div>`;
+}
+
+function bindRetry(container, fn) {
+  const btn = container && container.querySelector('[data-retry]');
+  if (btn) btn.addEventListener('click', () => fn());
+}
+
+// ---- evidence raw viewer ---------------------------------------------------
+
+function decodeUtf8(bytes) {
+  try { return new TextDecoder('utf-8', { fatal: false }).decode(bytes); } catch { return ''; }
+}
+function printableRatio(text) {
+  if (!text) return 0;
+  const sample = text.length > 6000 ? text.slice(0, 6000) : text;
+  let printable = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const c = sample.charCodeAt(i);
+    if (c === 9 || c === 10 || c === 13 || (c >= 32 && c !== 0xfffd && c < 0xfffe)) printable++;
+  }
+  return printable / sample.length;
+}
+function analyzeEvidence(bytes, contentType, kind) {
+  const ct = String(contentType || '').toLowerCase();
+  const isImage = ct.startsWith('image/');
+  if (isImage) return { type: 'image', binary: true };
+  const ctText = ct.includes('json') || ct.startsWith('text/') || ct.includes('xml') || ct.includes('javascript') || ct.includes('yaml') || ct.includes('csv') || ct.includes('markdown') || ct.includes('x-www-form-urlencoded');
+  const wasm = ct.includes('wasm') || kind === 'wasm';
+  const decoded = decodeUtf8(bytes);
+  const looksText = !wasm && (ctText || (printableRatio(decoded) > 0.92 && !decoded.includes('\uFFFD')));
+  if (!looksText) return { type: 'binary', binary: true };
+  const text = decoded.replace(/^\uFEFF/, '');
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try { return { type: 'json', binary: false, text, pretty: JSON.stringify(JSON.parse(text), null, 2) }; } catch { /* fall through */ }
+  }
+  return { type: 'text', binary: false, text, pretty: text };
+}
+function hexDump(bytes, maxBytes = 32768) {
+  const len = Math.min(bytes.length, maxBytes);
+  let html = '';
+  for (let off = 0; off < len; off += 16) {
+    const chunk = bytes.subarray(off, Math.min(off + 16, len));
+    const hex = Array.from(chunk, (b) => b.toString(16).padStart(2, '0')).join(' ').padEnd(47, ' ');
+    const ascii = Array.from(chunk, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('');
+    html += `<span class="hx">${String(off).padStart(8, '0')}  ${esc(hex)}</span>  <span class="asc">${esc(ascii)}</span>\n`;
+  }
+  return { html, truncated: bytes.length > maxBytes, shown: len };
+}
+function evidenceDownloadLink(ev, cls = 'btn btn-xs btn-secondary') {
+  return `<a class="${cls}" href="/api/evidence/${enc(ev.id)}/raw" download="${esc(ev.id)}.bin" title="Download raw bytes">${icon('download')} Download</a>`;
+}
+function evidenceInspectButton(ev, cls = 'btn btn-xs btn-secondary') {
+  return `<button class="${cls}" type="button" data-ev-view="${esc(ev.id)}">${icon('eye')} Inspect</button>`;
+}
+
+async function openEvidenceViewer(ev) {
+  if (!ev || !ev.id) return;
+  const kmeta = evidenceKind(ev.kind);
+  const modal = openModal({
+    kicker: `EVIDENCE // ${kmeta.label.toUpperCase()}`,
+    title: ev.label || `${kmeta.label} evidence`,
+    subtitle: `${ev.content_type || 'application/octet-stream'} · ${fmtBytes(ev.size)} · captured ${fmtDateTime(ev.created_at)}`,
+    size: 'xl',
+    body: `<div class="evv-loading">${spinner()}<span>Loading content-addressed bytes…</span></div>`,
+    footer: `${evidenceDownloadLink(ev, 'btn btn-sm btn-secondary')}<button class="btn btn-sm btn-primary" type="button" data-evv-close>Close</button>`,
+    onMount: (m) => {
+      const closeBtn = m.el.querySelector('[data-evv-close]');
+      if (closeBtn) closeBtn.addEventListener('click', () => m.close());
+    },
+  });
+  if (!modal) return;
+  let bytes;
+  try {
+    const res = await api.request(`/api/evidence/${enc(ev.id)}/raw`, { raw: true });
+    const buf = await res.arrayBuffer();
+    bytes = new Uint8Array(buf);
+  } catch (err) {
+    if (!modal.isOpen()) return;
+    modal.body.innerHTML = `<div class="evv-error">${errorState(err, { title: 'Could not load raw evidence', retry: false, hint: 'The evidence blob may be missing from the data directory.' })}</div>`;
+    return;
+  }
+  if (!modal.isOpen()) return;
+  const analysis = analyzeEvidence(bytes, ev.content_type, ev.kind);
+  const dump = hexDump(bytes);
+  const tabs = [];
+  if (analysis.type === 'json') tabs.push({ id: 'preview', label: 'Preview', icon: 'eye' }, { id: 'raw', label: 'Raw', icon: 'file' }, { id: 'hex', label: 'Hex', icon: 'code' });
+  else if (analysis.type === 'text') tabs.push({ id: 'preview', label: 'Text', icon: 'file' }, { id: 'hex', label: 'Hex', icon: 'code' });
+  else if (analysis.type === 'image') tabs.push({ id: 'image', label: 'Image', icon: 'image' }, { id: 'hex', label: 'Hex', icon: 'code' });
+  else tabs.push({ id: 'hex', label: 'Hex', icon: 'code' }, { id: 'text', label: 'Text', icon: 'file' });
+  const sha = ev.sha256 || ev.hash || '';
+  const metaHtml = `<div class="evv-meta">
+      ${evidenceKindPill(ev.kind)}
+      <span class="pill gray">${esc(ev.content_type || 'application/octet-stream')}</span>
+      <span class="pill gray">${esc(fmtBytes(bytes.length))}</span>
+      ${sha ? `<span class="copyable"><span class="mono dim" title="${esc(sha)}">blake3 ${esc(shortId(sha, 16))}</span>${copyBtn(sha, 'Copy blake3 hash')}</span>` : ''}
+      ${ev.run_id ? `<a class="evv-finding-link" href="#/runs/${enc(ev.run_id)}">${icon('activity')} run ${esc(shortId(ev.run_id, 10))}</a>` : ''}
+      ${ev.finding_id ? `<a class="evv-finding-link" href="#/findings/${enc(ev.finding_id)}">${icon('shield')} finding ${esc(shortId(ev.finding_id, 10))}</a>` : ''}
+      <a class="evv-finding-link" href="#/evidence">${icon('archive')} vault</a>
+    </div>`;
+  const tabsHtml = `<div class="evv-bar">
+      <div class="evv-tabs" role="tablist" aria-label="Evidence views">${tabs.map((t, i) => `<button class="evv-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" data-evv-tab="${t.id}" aria-selected="${i === 0}">${icon(t.icon)}${esc(t.label)}</button>`).join('')}</div>
+      <span class="spacer" style="flex:1"></span>
+      ${copyBtn(analysis.binary ? Array.from(bytes.slice(0, 1024)).map((b) => b.toString(16).padStart(2, '0')).join('') : (analysis.text || ''), 'Copy content')}
+    </div>
+    <div class="evv-pane" id="evv-pane" role="tabpanel"></div>
+    <div class="evv-note">${icon('info')}<span>${analysis.type === 'image' ? 'Image rendered directly from the raw endpoint.' : analysis.type === 'binary' ? `Binary content shown as a hex dump${dump && dump.truncated ? ` (first ${fmtBytes(dump.shown)} of ${fmtBytes(bytes.length)})` : ''}.` : analysis.type === 'json' ? 'JSON pretty-printed for review.' : 'UTF-8 text content.'} Stored at <code>${esc(ev.path || 'evidence/' + (sha ? sha.slice(0, 2) + '/' + sha : ev.id))}</code>.</span></div>`;
+  modal.body.innerHTML = metaHtml + tabsHtml;
+  const pane = modal.body.querySelector('#evv-pane');
+  const renderTab = (tabId) => {
+    if (tabId === 'preview') pane.innerHTML = `<pre class="evv-pre">${esc(analysis.pretty ?? '')}</pre>`;
+    else if (tabId === 'raw') pane.innerHTML = `<pre class="evv-pre">${esc(analysis.text ?? '')}</pre>`;
+    else if (tabId === 'image') pane.innerHTML = `<div class="evv-img-wrap"><img class="evv-img" src="/api/evidence/${enc(ev.id)}/raw" alt="${esc(ev.label || 'Evidence image')}"></div>`;
+    else if (tabId === 'text') {
+      const lossy = decodeUtf8(bytes).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '·');
+      pane.innerHTML = `<pre class="evv-pre">${esc(lossy)}</pre>`;
+    } else {
+      pane.innerHTML = `<pre class="evv-hex">${dump ? dump.html : ''}</pre>`;
+    }
+  };
+  renderTab(tabs[0].id);
+  modal.body.querySelectorAll('[data-evv-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      modal.body.querySelectorAll('[data-evv-tab]').forEach((b) => { b.classList.toggle('is-active', b === btn); b.setAttribute('aria-selected', b === btn ? 'true' : 'false'); });
+      renderTab(btn.getAttribute('data-evv-tab'));
+    });
+  });
+}
+
+// Global inspect-button handling: fetch fresh metadata then open the viewer.
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-ev-view]');
+  if (!btn) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const id = btn.getAttribute('data-ev-view');
+  if (!id) return;
+  try {
+    const ev = await api.get(`/api/evidence/${enc(id)}`);
+    openEvidenceViewer(ev);
+  } catch (err) {
+    toast({ type: 'error', title: 'Could not open evidence', message: err.message || 'Unknown error' });
+  }
+});
+
+// ---- instances table (shared by testnet + contracts pages) -----------------
+
+function instancesTableHTML(instances, testnets = [], { showTestnet = true } = {}) {
+  const rows = safeArray(instances);
+  if (!rows.length) return '';
+  const tnById = new Map(safeArray(testnets).map((t) => [t.id, t]));
+  return `<div class="table-wrap"><table class="data">
+    <thead><tr>
+      <th>Instance</th>${showTestnet ? '<th>Testnet</th>' : ''}<th>Instance ID</th><th>State</th><th>Nodes</th><th>Created</th><th style="text-align:right">Actions</th>
+    </tr></thead>
+    <tbody>${rows.map((inst) => {
+      const tn = tnById.get(inst.testnet_id);
+      const nodes = safeArray(inst.imported_nodes);
+      return `<tr>
+        <td><div class="inst-name">${icon('box', 'ic-sm')}<span class="cell-main">${esc(inst.name || inst.id)}</span></div><div class="inst-kind">${esc(inst.kind || 'contract')} · <span class="mono">${esc(shortId(inst.id, 14))}</span></div></td>
+        ${showTestnet ? `<td>${tn ? `<a href="#/testnet" title="${esc(tn.name || tn.id)}">${esc(tn.name || shortId(tn.id, 12))}</a>` : `<span class="mono dim" title="${esc(inst.testnet_id)}">${esc(shortId(inst.testnet_id, 12))}</span>`}</td>` : ''}
+        <td>${hashCopy(inst.instance_id_b58 || '', shortId(inst.instance_id_b58 || '', 14))}</td>
+        <td>${stateCellHTML(inst)}</td>
+        <td><span class="mono" style="font-size:10.5px" title="imported nodes">${nodes.length ? nodes.map((n) => `#${esc(n)}`).join(' ') : '—'}</span></td>
+        <td><span class="mono" style="font-size:10px" title="${esc(inst.created_at || '')}">${esc(timeAgo(inst.created_at))}</span></td>
+        <td><div class="row-actions">
+          <button class="btn btn-xs btn-secondary" type="button" data-inst-state="${esc(inst.id)}" title="Read live state from a node">${icon('database')} State</button>
+          <button class="icon-btn" type="button" data-inst-delete="${esc(inst.id)}" aria-label="Delete instance" title="Delete instance record">${icon('trash')}</button>
+        </div></td>
+      </tr>`;
+    }).join('')}</tbody>
+  </table></div>`;
+}
+function stateCellHTML(inst) {
+  const hash = inst.state_hash;
+  const len = inst.state_len;
+  return `<div class="state-cell">${hash ? `<span class="mono" title="${esc(hash)}">${esc(shortId(hash, 16))}</span>` : '<span class="dim">—</span>'}<span class="state-len">${len != null ? `${esc(fmtBytes(len))} · ${fmtNum(len)} B` : 'not read'}</span></div>`;
+}
+
+function bindInstanceActions(container, { instances, testnets, onChanged }) {
+  if (!container) return;
+  const findInst = (id) => safeArray(instances).find((i) => i.id === id);
+  const findTn = (id) => safeArray(testnets).find((t) => t.id === id);
+  container.querySelectorAll('[data-inst-state]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inst = findInst(btn.getAttribute('data-inst-state'));
+      if (inst) openInstanceStateModal(inst, findTn(inst.testnet_id), onChanged);
+    });
+  });
+  container.querySelectorAll('[data-inst-delete]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const inst = findInst(btn.getAttribute('data-inst-delete'));
+      if (!inst) return;
+      const ok = await confirmDialog({
+        kicker: 'DELETE INSTANCE',
+        title: 'Delete instance record?',
+        message: `Remove "${inst.name || inst.id}" from the local registry. The contract remains on any running nodes until the testnet is stopped; findings and evidence are kept.`,
+        confirmLabel: 'Delete instance',
+        danger: true,
+      });
+      if (!ok) return;
+      await withBusy(btn, '', async () => {
+        try {
+          await api.del(`/api/instances/${enc(inst.id)}`);
+          toast({ type: 'success', title: 'Instance deleted', message: inst.name || inst.id });
+          onChanged && onChanged();
+        } catch (err) {
+          toast({ type: 'error', title: 'Delete failed', message: err.message });
+        }
+      });
+    });
+  });
+}
+
+function openInstanceStateModal(inst, testnet, onChanged) {
+  const nodes = safeArray(testnet && testnet.nodes);
+  const imported = safeArray(inst.imported_nodes);
+  const preferred = nodes.find((n) => imported.includes(n.index)) || nodes[0];
+  const nodeOptions = nodes.length
+    ? nodes.map((n) => `<option value="${esc(n.index)}"${preferred && n.index === preferred.index ? ' selected' : ''}>#${esc(n.index)} · ${esc(n.role || 'node')} · ${esc(n.ws_url || '')}</option>`).join('')
+    : `<option value="0">#0 · node</option>`;
+  let closeHandler = null;
+  const modal = openModal({
+    kicker: 'LIVE STATE READ',
+    title: inst.name || inst.id,
+    subtitle: `${inst.kind || 'contract'} · instance ${inst.instance_id_b58 || inst.id}`,
+    size: 'lg',
+    body: `<div class="field"><label class="field-label" for="state-node-select">Read state from node</label><select id="state-node-select" class="select">${nodeOptions}</select><p class="hint">Reads the current contract state over WebSocket from that node. Nodes must be alive.</p></div><div id="state-body" style="margin-top:13px"><div class="evv-loading">${spinner()}<span>Reading state…</span></div></div>`,
+    footer: `<button class="btn btn-secondary" type="button" data-state-refresh>${icon('refresh')} Re-read</button><button class="btn btn-primary" type="button" data-state-close>Close</button>`,
+    onMount: (m) => {
+      closeHandler = m.close;
+      const select = m.el.querySelector('#state-node-select');
+      const body = m.el.querySelector('#state-body');
+      const load = async () => {
+        const node = Number(select.value);
+        body.innerHTML = `<div class="evv-loading">${spinner()}<span>Reading state from node #${esc(node)}…</span></div>`;
+        try {
+          const data = await api.get(`/api/instances/${enc(inst.id)}/state?node=${enc(node)}`);
+          if (!m.isOpen()) return;
+          const hash = data.state_hash || data.state_id || '';
+          const prefix = data.state_hex_prefix || data.state_hex || '';
+          const b64 = data.state_b64 || '';
+          body.innerHTML = `<div class="state-meta">
+              <div class="tn-stat"><div class="tn-stat-label">State hash</div><div class="tn-stat-value mono" title="${esc(hash)}">${esc(shortId(hash, 22))}${hash ? ' ' + copyBtn(hash, 'Copy state hash') : ''}</div></div>
+              <div class="tn-stat"><div class="tn-stat-label">Length</div><div class="tn-stat-value mono">${data.state_len != null ? `${fmtNum(data.state_len)} bytes` : '—'}</div></div>
+              <div class="tn-stat"><div class="tn-stat-label">Node</div><div class="tn-stat-value mono">#${esc(data.node ?? node)}</div></div>
+              ${data.summary_hex ? `<div class="tn-stat"><div class="tn-stat-label">Summary</div><div class="tn-stat-value mono" title="${esc(data.summary_hex)}">${esc(shortId(data.summary_hex, 22))}</div></div>` : ''}
+            </div>
+            <div class="detail-block-title">${icon('code')} State hex ${prefix ? `(prefix, ${prefix.length} chars)` : ''}</div>
+            ${prefix ? `<pre class="code" style="margin-bottom:11px">${esc(prefix)}</pre>` : `<div class="alert alert-info">${icon('info')}<div class="alert-body">Node returned an empty state (0 bytes)${data.state_len ? '' : ' — the contract state may not have been materialized yet'}.</div></div>`}
+            ${b64 ? `<details class="detail-json"><summary>${icon('chevron-right')} Raw base64 (<span class="mono">${fmtNum(b64.length)}</span> chars)</summary><pre class="code" style="max-height:220px;overflow:auto">${esc(b64.length > 8000 ? b64.slice(0, 8000) + '\n… truncated' : b64)}</pre></details>` : ''}
+            <div class="hint" style="margin-top:10px">Read from node <span class="mono">#${esc(data.node ?? node)}</span>${data.instance_id ? ` · instance <span class="mono">${esc(shortId(data.instance_id, 18))}</span>` : ''}.</div>`;
+        } catch (err) {
+          if (!m.isOpen()) return;
+          body.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">State read failed</span>${esc(err.message)}</div></div><p class="hint" style="margin-top:8px">Is the testnet running and the node alive?</p>`;
+        }
+      };
+      m.el.querySelector('[data-state-refresh]').addEventListener('click', load);
+      m.el.querySelector('[data-state-close]').addEventListener('click', () => m.close());
+      select.addEventListener('change', load);
+      load();
+    },
+  });
+  return modal;
+}
+
+// ---- graph layout + mini graph --------------------------------------------
+
+function graphKindMeta(kind) {
+  const k = String(kind || '').toLowerCase();
+  return GRAPH_KINDS[k] || { ...GRAPH_DEFAULT_STYLE, label: kind ? String(kind) : 'Node' };
+}
+function hashSeed(str) {
+  let h = 2166136261;
+  const s = String(str ?? '');
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/**
+ * Deterministic force-directed layout. Pure JS, no deps, runs in a few ms for
+ * the graph sizes the API returns. Returns Map<nodeId, {x, y}>.
+ */
+function layoutGraph(nodes, edges, width, height, opts = {}) {
+  const list = safeArray(nodes);
+  const pos = new Map();
+  const n = list.length;
+  if (!n) return pos;
+  const cx = width / 2;
+  const cy = height / 2;
+  const seed = hashSeed(list.map((x) => x.id).join('|'));
+  let rnd = seed || 1;
+  const rand = () => { rnd = (Math.imul(rnd, 1664525) + 1013904223) >>> 0; return rnd / 4294967296; };
+
+  // deterministic concentric seeding by graph role
+  const buckets = { center: [], inner: [], mid: [], outer: [] };
+  for (const nd of list) {
+    const k = String(nd.kind || '').toLowerCase();
+    if (k === 'run' || k === 'goal') buckets.center.push(nd);
+    else if (k === 'intent' || k === 'finding') buckets.inner.push(nd);
+    else if (k === 'fact' || k === 'evidence' || k === 'agent') buckets.mid.push(nd);
+    else buckets.outer.push(nd);
+  }
+  const place = (items, r0, r1) => {
+    const count = items.length;
+    if (!count) return;
+    items.forEach((nd, i) => {
+      let r;
+      if (r0 === 0) {
+        const spread = Math.min(width * 0.24, count * 46);
+        r = 0;
+        const x = cx + (count === 1 ? 0 : (i - (count - 1) / 2) * (spread / Math.max(1, count - 1)) * 2 * 0.9);
+        pos.set(nd.id, { x, y: cy + (count > 3 ? (i % 2 ? 22 : -22) : 0), vx: 0, vy: 0 });
+        return;
+      }
+      const twoRings = count > 16;
+      const ring = twoRings ? (i % 2) : 0;
+      r = ring === 0 ? r0 : r1;
+      const countInRing = twoRings ? Math.ceil(count / 2) : count;
+      const indexInRing = twoRings ? Math.floor(i / 2) : i;
+      const angle = (indexInRing / Math.max(1, countInRing)) * Math.PI * 2 + (r0 * 0.013) + (rand() - 0.5) * 0.22;
+      const jitter = 0.86 + rand() * 0.28;
+      pos.set(nd.id, { x: cx + Math.cos(angle) * r * jitter, y: cy + Math.sin(angle) * r * jitter, vx: 0, vy: 0 });
+    });
+  };
+  const base = Math.min(width, height);
+  place(buckets.center, 0, 0);
+  place(buckets.inner, base * 0.2, base * 0.28);
+  place(buckets.mid, base * 0.33, base * 0.42);
+  place(buckets.outer, base * 0.44, base * 0.5);
+
+  const arr = list.map((nd) => ({ id: nd.id, p: pos.get(nd.id) }));
+  const edgePairs = [];
+  for (const e of safeArray(edges)) {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    if (a && b && e.from !== e.to) edgePairs.push([a, b]);
+  }
+  const pad = Math.max(28, Math.min(width, height) * 0.075);
+  const ideal = Math.max(54, Math.min(width, height) * 0.185);
+  const repulse = Math.min(120000, Math.max(9000, base * base * 0.18));
+  const iterations = opts.iterations || (n > 160 ? 110 : n > 80 ? 160 : n > 40 ? 210 : 260);
+  const centerGravity = 0.0028;
+  for (let it = 0; it < iterations; it++) {
+    const cool = 1 - it / iterations;
+    // pairwise repulsion
+    for (let i = 0; i < arr.length; i++) {
+      const a = arr[i].p;
+      for (let j = i + 1; j < arr.length; j++) {
+        const b = arr[j].p;
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 0.01) { dx = 0.4 + (i % 5) * 0.1; dy = 0.5; d2 = dx * dx + dy * dy; }
+        const dist = Math.sqrt(d2);
+        if (dist > base * 0.9) continue;
+        const f = Math.min(8, repulse / d2 / 16);
+        const ux = dx / dist;
+        const uy = dy / dist;
+        a.vx += ux * f;
+        a.vy += uy * f;
+        b.vx -= ux * f;
+        b.vy -= uy * f;
+      }
+    }
+    // spring attraction for edges
+    for (const [a, b] of edgePairs) {
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      const f = (dist - ideal) * 0.016;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      a.vx += ux * f;
+      a.vy += uy * f;
+      b.vx -= ux * f;
+      b.vy -= uy * f;
+    }
+    // gravity + integrate
+    for (const node of arr) {
+      const p = node.p;
+      p.vx += (cx - p.x) * centerGravity;
+      p.vy += (cy - p.y) * centerGravity;
+      p.vx *= 0.8;
+      p.vy *= 0.8;
+      const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+      const maxSpeed = 26 * (0.35 + cool * 0.65);
+      if (speed > maxSpeed) { p.vx = (p.vx / speed) * maxSpeed; p.vy = (p.vy / speed) * maxSpeed; }
+      p.x += p.vx * cool;
+      p.y += p.vy * cool;
+      p.x = Math.max(pad, Math.min(width - pad, p.x));
+      p.y = Math.max(pad, Math.min(height - pad - 8, p.y));
+    }
+  }
+  // Fit the settled layout into the canvas so clusters use the available space.
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const node of arr) { minX = Math.min(minX, node.p.x); maxX = Math.max(maxX, node.p.x); minY = Math.min(minY, node.p.y); maxY = Math.max(maxY, node.p.y); }
+  const availW = Math.max(40, width - pad * 2);
+  const availH = Math.max(30, height - pad * 2 - 10);
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  const fit = Math.min(availW / spanX, availH / spanY, 2.2);
+  const offX = (width - spanX * fit) / 2;
+  const offY = (height - spanY * fit) / 2;
+  for (const node of arr) {
+    node.p.x = offX + (node.p.x - minX) * fit;
+    node.p.y = offY + (node.p.y - minY) * fit;
+  }
+  for (const node of arr) pos.set(node.id, { x: node.p.x, y: node.p.y });
+  return pos;
+}
+
+function miniGraphSVG(nodes, edges, opts = {}) {
+  const W = 460;
+  const H = 210;
+  const list = safeArray(nodes);
+  const safeEdges = safeArray(edges).filter((e) => e && e.from && e.to);
+  if (!list.length) return '';
+  const pos = layoutGraph(list, safeEdges, W, H, { iterations: 150 });
+  const showAllLabels = list.length <= 13;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Run exploration graph preview">`;
+  for (const e of safeEdges) {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    if (!a || !b) continue;
+    svg += `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(140,175,235,.22)" stroke-width="1"/>`;
+  }
+  const order = list.slice().sort((a, b) => graphKindMeta(a.kind).r - graphKindMeta(b.kind).r);
+  for (const nd of order) {
+    const p = pos.get(nd.id);
+    if (!p) continue;
+    const m = graphKindMeta(nd.kind);
+    const r = Math.max(3.5, m.r * 0.68);
+    const label = truncate(nd.label || nd.id || '', 17);
+    const kindKey = String(nd.kind || '').toLowerCase();
+    const showLabel = showAllLabels || kindKey === 'finding' || kindKey === 'run';
+    svg += `<g><title>${esc(m.label)}: ${esc(nd.label || nd.id || '')}</title>`;
+    svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${m.color}" fill-opacity="0.24" stroke="${m.color}" stroke-width="1.5"/>`;
+    if (showLabel) {
+      svg += `<text x="${p.x.toFixed(1)}" y="${(p.y + r + 9.5).toFixed(1)}" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="7.8" fill="#aebbd3" paint-order="stroke" stroke="rgba(4,7,13,.92)" stroke-width="2.6">${esc(label)}</text>`;
+    }
+    svg += '</g>';
+  }
+  svg += '</svg>';
+  return svg;
+}
+
+
+// ---------------------------------------------------------------------------
+// 5. Shell chrome: navigation, breadcrumbs, global search, SSE, router
+// ---------------------------------------------------------------------------
+
+const ROUTE_NAV = {
+  dashboard: 'dashboard', testnet: 'testnet', contracts: 'contracts', vectors: 'vectors',
+  runs: 'runs', run: 'runs', findings: 'findings', finding: 'findings',
+  evidence: 'evidence', evidenceView: 'evidence', graph: 'graph',
+  skills: 'skills', skill: 'skills', reports: 'reports', report: 'reports', settings: 'settings',
+};
+
+function parseRoute() {
+  let raw = location.hash || '#/';
+  if (raw === '#' || raw === '') raw = '#/';
+  if (raw.startsWith('#')) raw = raw.slice(1);
+  if (!raw.startsWith('/')) raw = '/' + raw;
+  const qIdx = raw.indexOf('?');
+  const path = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const queryStr = qIdx >= 0 ? raw.slice(qIdx + 1) : '';
+  const segs = path.split('/').filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  const query = {};
+  try { new URLSearchParams(queryStr).forEach((v, k) => { query[k] = v; }); } catch { /* ignore */ }
+  let name = 'notfound';
+  let id = null;
+  const head = segs[0] || '';
+  const second = segs[1] || null;
+  if (!head) name = 'dashboard';
+  else if (head === 'runs') { name = second ? 'run' : 'runs'; id = second; }
+  else if (head === 'testnet') name = 'testnet';
+  else if (head === 'contracts') name = 'contracts';
+  else if (head === 'vectors') name = 'vectors';
+  else if (head === 'findings') { name = second ? 'finding' : 'findings'; id = second; }
+  else if (head === 'evidence') { name = second ? 'evidenceView' : 'evidence'; id = second; }
+  else if (head === 'graph') name = 'graph';
+  else if (head === 'skills') { name = second ? 'skill' : 'skills'; id = second; }
+  else if (head === 'reports') { name = second ? 'report' : 'reports'; id = second; }
+  else if (head === 'settings') name = 'settings';
+  return { name, id, query, raw, segs, path };
+}
+
+function closeSidebar() {
+  const sb = $('#sidebar');
+  const scrim = $('#sidebar-scrim');
+  const menu = $('#menu-btn');
+  if (sb) sb.classList.remove('is-open');
+  if (scrim) { scrim.classList.remove('is-open'); scrim.hidden = true; }
+  if (menu) menu.setAttribute('aria-expanded', 'false');
+}
+function openSidebar() {
+  const sb = $('#sidebar');
+  const scrim = $('#sidebar-scrim');
+  const menu = $('#menu-btn');
+  if (sb) sb.classList.add('is-open');
+  if (scrim) { scrim.hidden = false; scrim.classList.add('is-open'); }
+  if (menu) menu.setAttribute('aria-expanded', 'true');
+}
+
+function triggerRefresh() {
+  const btn = $('#refresh-btn');
+  if (btn) {
+    btn.classList.add('is-spinning');
+    setTimeout(() => btn.classList.remove('is-spinning'), 700);
+  }
+  renderRoute();
+}
+
+function crumbsFor(route) {
+  const id = route.id;
+  switch (route.name) {
+    case 'dashboard': return [{ label: 'Mission control' }];
+    case 'runs': return [{ label: 'Agent runs' }];
+    case 'run': return [{ label: 'Agent runs', href: '#/runs' }, { label: id || 'run' }];
+    case 'testnet': return [{ label: 'Test network' }];
+    case 'contracts': return [{ label: 'Contracts' }];
+    case 'vectors': return [{ label: 'Attack lab' }];
+    case 'findings': return [{ label: 'Findings' }];
+    case 'finding': return [{ label: 'Findings', href: '#/findings' }, { label: id || 'finding' }];
+    case 'evidence': case 'evidenceView': return [{ label: 'Evidence vault' }];
+    case 'graph': return [{ label: 'Graph explorer' }];
+    case 'skills': return [{ label: 'Skills library' }];
+    case 'skill': return [{ label: 'Skills library', href: '#/skills' }, { label: id || 'skill' }];
+    case 'reports': case 'report': return [{ label: 'Reports' }];
+    case 'settings': return [{ label: 'Settings' }];
+    default: return [{ label: 'Not found' }];
+  }
+}
+function titleFor(route) {
+  switch (route.name) {
+    case 'dashboard': return 'Mission control';
+    case 'runs': return 'Agent runs';
+    case 'run': return `Run ${shortId(route.id, 14)}`;
+    case 'testnet': return 'Test network';
+    case 'contracts': return 'Contracts';
+    case 'vectors': return 'Attack lab';
+    case 'findings': return 'Findings';
+    case 'finding': return 'Finding';
+    case 'evidence': case 'evidenceView': return 'Evidence vault';
+    case 'graph': return 'Graph explorer';
+    case 'skills': return 'Skills library';
+    case 'skill': return 'Skill';
+    case 'reports': case 'report': return 'Reports';
+    case 'settings': return 'Settings';
+    default: return 'Not found';
+  }
+}
+
+function updateChrome(route) {
+  // nav
+  const nav = ROUTE_NAV[route.name] || null;
+  $$('.nav-item').forEach((a) => {
+    const active = !!nav && a.getAttribute('data-nav') === nav;
+    a.classList.toggle('is-active', active);
+    if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  // breadcrumbs
+  const crumbs = $('#crumbs');
+  if (crumbs) {
+    const items = crumbsFor(route);
+    crumbs.innerHTML = `<a class="crumb crumb-root" href="#/" title="Mission control">ARTEX</a>` + items.map((it, i) => {
+      const last = i === items.length - 1;
+      const label = it.label === route.id ? shortId(it.label, 16) : it.label;
+      return `<span class="crumb-sep" aria-hidden="true">${icon('chevron-right')}</span>${it.href && !last ? `<a class="crumb" href="${esc(it.href)}">${esc(label)}</a>` : `<span class="crumb${last ? ' is-current' : ''}" aria-current="${last ? 'page' : 'false'}">${esc(label)}</span>`}`;
+    }).join('');
+  }
+  document.title = route.name === 'dashboard' ? 'freenet-artex // Mission control' : `${titleFor(route)} · freenet-artex`;
+}
+
+function renderNotFound(view, route) {
+  view.innerHTML = `<div class="notfound reveal">
+    <div class="notfound-code">404</div>
+    <div class="notfound-title">Off the map</div>
+    <p class="notfound-text">No console route matches <span class="mono">${esc(route.raw || '#/')}</span>. The target may have moved — pick a destination below.</p>
+    <div class="empty-actions">
+      <a class="btn btn-primary btn-sm" href="#/">${icon('grid')} Mission control</a>
+      <a class="btn btn-secondary btn-sm" href="#/vectors">${icon('crosshair')} Attack lab</a>
+      <a class="btn btn-secondary btn-sm" href="#/findings">${icon('shield')} Findings</a>
+    </div>
+  </div>`;
+}
+
+// ---- router ----------------------------------------------------------------
+
+async function renderRoute() {
+  const token = ++state.token;
+  runCleanup();
+  state.pageEventHandler = null;
+  closeOverlays();
+  const route = parseRoute();
+  state.route = route;
+  updateChrome(route);
+  const view = $('#view');
+  if (!view) return;
+  view.innerHTML = '';
+  try {
+    switch (route.name) {
+      case 'dashboard': await pageDashboard(view, token); break;
+      case 'runs': await pageRuns(view, token); break;
+      case 'run': await pageRunDetail(view, token, route.id); break;
+      case 'testnet': await pageTestnet(view, token); break;
+      case 'contracts': await pageContracts(view, token); break;
+      case 'vectors': await pageVectors(view, token); break;
+      case 'findings': await pageFindings(view, token); break;
+      case 'finding': await pageFindingDetail(view, token, route.id); break;
+      case 'evidence': await pageEvidence(view, token, null); break;
+      case 'evidenceView': await pageEvidence(view, token, route.id); break;
+      case 'graph': await pageGraph(view, token); break;
+      case 'skills': await pageSkills(view, token); break;
+      case 'skill': await pageSkillDetail(view, token, route.id); break;
+      case 'reports': await pageReports(view, token, null); break;
+      case 'report': await pageReports(view, token, route.id); break;
+      case 'settings': await pageSettings(view, token); break;
+      default: renderNotFound(view, route);
+    }
+  } catch (err) {
+    if (!isCurrent(token)) return;
+    console.error('page render failed', err);
+    view.innerHTML = `<div class="panel">${errorState(err, { title: 'This view failed to render', hint: 'The console stays defensive: retry, or navigate to another section.' })}</div>`;
+    bindRetry(view, () => renderRoute());
+  }
+  if (isCurrent(token)) {
+    window.scrollTo(0, 0);
+    const viewEl = $('#view');
+    if (viewEl && document.activeElement !== viewEl) viewEl.focus({ preventScroll: true });
+  }
+}
+
+function navigate(path) {
+  if (location.hash === path) renderRoute();
+  else location.hash = path;
+}
+
+// ---- global search ---------------------------------------------------------
+
+const QUICK_LINKS = [
+  { label: 'Mission control', sub: 'Dashboard, live feed and system status', href: '#/', icon: 'grid' },
+  { label: 'Attack lab', sub: 'Exploit vector catalog — run real WASM attacks', href: '#/vectors', icon: 'crosshair' },
+  { label: 'Agent runs', sub: 'Event-sourced planner / worker runs', href: '#/runs', icon: 'activity' },
+  { label: 'Test network', sub: 'Spawn local nodes, import contracts, read logs', href: '#/testnet', icon: 'network' },
+  { label: 'Findings', sub: 'Evidence-backed vulnerabilities', href: '#/findings', icon: 'shield' },
+  { label: 'Evidence vault', sub: 'Content-addressed request / response / state blobs', href: '#/evidence', icon: 'archive' },
+  { label: 'Graph explorer', sub: 'Asset + exploration graph', href: '#/graph', icon: 'graph' },
+  { label: 'Skills library', sub: 'Playbooks and tradecraft', href: '#/skills', icon: 'book' },
+  { label: 'Reports', sub: 'Generate and preview deliverables', href: '#/reports', icon: 'file' },
+  { label: 'Contracts', sub: 'WASM artifacts and presets', href: '#/contracts', icon: 'box' },
+  { label: 'Settings', sub: 'LLM, autonomy, testnet defaults', href: '#/settings', icon: 'sliders' },
+];
+
+const search = { open: false, index: -1, items: [], requestId: 0, mode: 'links', q: '' };
+
+function openSearch() {
+  const pop = $('#search-results');
+  const input = $('#search-input');
+  if (pop) pop.hidden = false;
+  if (input) input.setAttribute('aria-expanded', 'true');
+  search.open = true;
+}
+function closeSearch() {
+  const pop = $('#search-results');
+  const input = $('#search-input');
+  if (pop) pop.hidden = true;
+  if (input) input.setAttribute('aria-expanded', 'false');
+  search.open = false;
+  search.index = -1;
+  search.items = [];
+}
+
+function updateSearchActive() {
+  const pop = $('#search-results');
+  if (!pop) return;
+  pop.querySelectorAll('.search-item').forEach((el, i) => {
+    const on = i === search.index;
+    el.classList.toggle('is-active', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+    if (on) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function renderSearchGroups(groups) {
+  const pop = $('#search-results');
+  if (!pop) return;
+  search.items = [];
+  let html = '';
+  for (const g of groups) {
+    if (!g.items || !g.items.length) continue;
+    html += `<div class="search-group"><div class="search-group-title">${esc(g.title)}</div>`;
+    for (const it of g.items) {
+      const idx = search.items.length;
+      search.items.push(it);
+      html += `<button class="search-item" type="button" role="option" data-search-index="${idx}" aria-selected="false">
+        <span class="search-item-icon">${icon(it.icon || 'arrow-right')}</span>
+        <span class="search-item-main"><span class="search-item-title">${it.titleHtml || esc(it.title)}</span><span class="search-item-sub">${it.subHtml || esc(it.sub || '')}</span></span>
+        ${it.tag ? `<span class="search-item-tag">${esc(it.tag)}</span>` : ''}
+      </button>`;
+    }
+    html += '</div>';
+  }
+  if (!html) html = `<div class="search-empty">No matches for “${esc(search.q)}”. Try a finding code (FDA-C-001), a vector id, a run goal or a keyword.</div>`;
+  html += `<div class="search-foot"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span style="margin-left:auto">${esc(search.mode === 'links' ? 'quick jump' : 'findings · vectors · runs')}</span></div>`;
+  pop.innerHTML = html;
+  pop.hidden = false;
+  search.index = search.items.length ? 0 : -1;
+  updateSearchActive();
+  pop.querySelectorAll('.search-item').forEach((btn) => {
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-search-index'));
+      if (search.items[idx]) goSearchItem(search.items[idx]);
+    });
+  });
+}
+
+function goSearchItem(item) {
+  const input = $('#search-input');
+  closeSearch();
+  if (input) { input.value = ''; input.blur(); }
+  if (location.hash === item.href) renderRoute();
+  else location.hash = item.href;
+}
+
+function showSearchLinks() {
+  search.mode = 'links';
+  search.q = '';
+  renderSearchGroups([{
+    title: 'Jump to',
+    items: QUICK_LINKS.map((l) => ({ ...l, titleHtml: esc(l.label), subHtml: esc(l.sub) })),
+  }]);
+  openSearch();
+}
+
+async function ensureSearchData(force = false) {
+  const now = Date.now();
+  if (!force && state.searchCache.at && now - state.searchCache.at < 20000) return state.searchCache;
+  const [findings, vectors, runs] = await Promise.all([
+    api.get('/api/findings').catch(() => []),
+    api.get('/api/vectors').catch(() => []),
+    api.get('/api/runs?limit=100').catch(() => []),
+  ]);
+  state.searchCache = { at: Date.now(), findings: safeArray(findings), vectors: safeArray(vectors), runs: safeArray(runs) };
+  return state.searchCache;
+}
+
+function buildSearchGroups(q, data) {
+  const needle = q.toLowerCase();
+  const score = (fields, extra = 0) => {
+    let best = 0;
+    for (const f of fields) {
+      if (f == null || f === '') continue;
+      const s = String(f).toLowerCase();
+      if (s === needle) best = Math.max(best, 100);
+      else if (s.startsWith(needle)) best = Math.max(best, 72);
+      else if (s.includes(needle)) best = Math.max(best, 42);
+    }
+    return best ? best + extra : 0;
+  };
+  const findings = safeArray(data.findings).map((f) => ({
+    f,
+    s: score([f.code, f.title, f.id, f.target]) + (f.title && String(f.title).toLowerCase().includes(needle) ? 14 : 0) + (f.code && String(f.code).toLowerCase().includes(needle) ? 20 : 0),
+  })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || SEVERITIES.indexOf(a.f.severity) - SEVERITIES.indexOf(b.f.severity)).slice(0, 5);
+  const vectors = safeArray(data.vectors).map((v) => ({
+    v,
+    s: score([v.id, v.code, v.name, v.summary, ...(v.tags || []), ...(v.targets || [])]) + (v.code && String(v.code).toLowerCase().includes(needle) ? 20 : 0),
+  })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 5);
+  const runs = safeArray(data.runs).map((r) => ({
+    r,
+    s: score([r.id, r.goal, r.status, ...(r.vector_ids || [])]) + (r.goal && String(r.goal).toLowerCase().startsWith(needle) ? 10 : 0),
+  })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || String(b.r.created_at || '').localeCompare(String(a.r.created_at || ''))).slice(0, 5);
+
+  return [
+    {
+      title: 'Findings',
+      items: findings.map(({ f }) => ({
+        icon: 'shield',
+        href: `#/findings/${enc(f.id)}`,
+        titleHtml: highlight(f.title || f.id, q),
+        subHtml: `<span class="mono">${esc(f.code || '')}</span> · ${esc(classLabel(f.class))} · ${esc(f.target || '')}`,
+        tag: (SEV_META[f.severity] || SEV_META.info).label,
+      })),
+    },
+    {
+      title: 'Exploit vectors',
+      items: vectors.map(({ v }) => ({
+        icon: 'crosshair',
+        href: `#/vectors?q=${enc(v.id)}`,
+        titleHtml: highlight(`${v.code || ''} — ${v.name || v.id}`, q),
+        subHtml: `${esc(classLabel(v.class))} · targets ${esc((v.targets || []).join(', ') || 'any')}`,
+        tag: v.proven ? 'proven' : v.implemented ? 'implemented' : 'planned',
+      })),
+    },
+    {
+      title: 'Agent runs',
+      items: runs.map(({ r }) => ({
+        icon: 'activity',
+        href: `#/runs/${enc(r.id)}`,
+        titleHtml: highlight(r.goal || r.id, q),
+        subHtml: `<span class="mono">${esc(shortId(r.id, 16))}</span> · ${esc(plannerLabel(r.planner))} · ${esc((r.vector_ids || []).length)} vector(s)`,
+        tag: r.status,
+      })),
+    },
+  ];
+}
+
+const onSearchInput = debounce(async () => {
+  const input = $('#search-input');
+  if (!input) return;
+  const q = input.value.trim();
+  search.q = q;
+  if (!q) { showSearchLinks(); return; }
+  search.mode = 'results';
+  openSearch();
+  const reqId = ++search.requestId;
+  const fresh = state.searchCache.at && Date.now() - state.searchCache.at < 20000;
+  if (!fresh) {
+    const pop = $('#search-results');
+    if (pop) { pop.hidden = false; pop.innerHTML = `<div class="search-loading">${spinner()}<span>Searching findings, vectors and runs…</span></div>`; }
+  }
+  let data;
+  try { data = await ensureSearchData(); } catch { data = { findings: [], vectors: [], runs: [] }; }
+  if (reqId !== search.requestId) return;
+  const inputNow = $('#search-input');
+  if (!inputNow || inputNow.value.trim() !== q) return;
+  renderSearchGroups(buildSearchGroups(q, data));
+  openSearch();
+}, 130);
+
+function onSearchFocus() {
+  const input = $('#search-input');
+  if (!input) return;
+  if (!search.open) {
+    if (input.value.trim()) onSearchInput();
+    else showSearchLinks();
+  }
+}
+
+function onSearchKeydown(e) {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (!search.open) { onSearchFocus(); return; }
+    if (!search.items.length) return;
+    search.index = (search.index + 1) % search.items.length;
+    updateSearchActive();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!search.items.length) return;
+    search.index = (search.index - 1 + search.items.length) % search.items.length;
+    updateSearchActive();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const item = search.items[search.index];
+    if (item) goSearchItem(item);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeSearch();
+    $('#search-input')?.blur();
+  } else if (e.key === 'Tab') {
+    closeSearch();
+  }
+}
+
+function isTypingTarget(el) {
+  if (!el) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable === true;
+}
+
+function onGlobalKeydown(e) {
+  if (e.key === 'Escape') {
+    if (activeModal) { e.preventDefault(); closeModal(); return; }
+    if (activeDrawer) { e.preventDefault(); closeDrawer(); return; }
+    if (search.open) { closeSearch(); $('#search-input')?.blur(); return; }
+    if ($('#sidebar')?.classList.contains('is-open')) { closeSidebar(); return; }
+    return;
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target)) {
+    e.preventDefault();
+    const input = $('#search-input');
+    if (input) { input.focus(); input.select(); onSearchFocus(); }
+    return;
+  }
+  if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target)) {
+    // Only when no modal/drawer is open, to avoid clobbering in-progress work.
+    if (!activeModal && !activeDrawer && !search.open) { e.preventDefault(); triggerRefresh(); }
+  }
+}
+
+// ---- live event feed -------------------------------------------------------
+
+function normalizeFeedEvent(ev) {
+  const out = { ...(ev || {}) };
+  if (!out.kind) out.kind = 'log';
+  if (out.data == null) out.data = {};
+  if (!out.created_at) out.created_at = new Date().toISOString();
+  return out;
+}
+function eventKey(ev) {
+  if (ev && ev.kind === 'agent_event' && ev.data && ev.data.id != null) return `a:${ev.data.id}`;
+  return `s:${ev && ev.seq != null ? ev.seq : ''}:${ev && ev.kind ? ev.kind : ''}`;
+}
+function mergeFeed(events) {
+  const map = new Map();
+  for (const e of state.feed) map.set(eventKey(e), e);
+  for (const raw of safeArray(events)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = normalizeFeedEvent(raw);
+    map.set(eventKey(e), e);
+  }
+  const merged = Array.from(map.values());
+  merged.sort((a, b) => {
+    const ta = parseDate(a.created_at)?.getTime() || 0;
+    const tb = parseDate(b.created_at)?.getTime() || 0;
+    if (tb !== ta) return tb - ta;
+    return (Number(b.seq) || 0) - (Number(a.seq) || 0);
+  });
+  state.feed = merged.slice(0, 80);
+  state.feedKeys = new Set(state.feed.map(eventKey));
+}
+function pushFeed(ev) {
+  const item = normalizeFeedEvent(ev);
+  const key = eventKey(item);
+  if (state.feedKeys.has(key)) return false;
+  state.feedKeys.add(key);
+  state.feed.unshift(item);
+  if (state.feed.length > 80) {
+    const removed = state.feed.splice(80);
+    for (const r of removed) state.feedKeys.delete(eventKey(r));
+  }
+  return true;
+}
+
+function eventPresentation(ev) {
+  const kind = ev.kind || 'log';
+  const d = asObject(ev.data);
+  if (kind === 'agent_event') {
+    const k = String(d.kind || 'event');
+    const MAP = {
+      finding: { icon: 'shield', tone: 'k-finding', title: 'Finding' },
+      tool_call: { icon: 'terminal', tone: 'k-tool', title: 'Tool call' },
+      tool_result: { icon: 'check', tone: 'k-tool', title: 'Tool result' },
+      plan: { icon: 'list', tone: 'k-intent', title: 'Plan' },
+      fact: { icon: 'spark', tone: 'k-fact', title: 'Fact' },
+      spawned: { icon: 'cpu', tone: 'k-run', title: 'Agent spawned' },
+      completed: { icon: 'check', tone: 'k-done', title: 'Completed' },
+      failed: { icon: 'alert', tone: 'k-fail', title: 'Failed' },
+      cancelled: { icon: 'stop', tone: 'k-fail', title: 'Cancelled' },
+      pause_requested: { icon: 'pause', tone: 'k-fact', title: 'Pause requested' },
+      resumed: { icon: 'play', tone: 'k-done', title: 'Resumed' },
+      llm_delta: { icon: 'spark', tone: 'k-run', title: 'LLM stream' },
+      llm_done: { icon: 'spark', tone: 'k-run', title: 'LLM done' },
+      note: { icon: 'info', tone: 'k-intent', title: 'Note' },
+      inbox: { icon: 'inbox', tone: 'k-intent', title: 'Inbox' },
+    };
+    const meta = MAP[k] || { icon: 'activity', tone: 'k-tool', title: k };
+    const text = d.message || d.text || (typeof d === 'string' ? d : k);
+    return { icon: meta.icon, tone: meta.tone, title: meta.title, text: String(text || 'event'), href: ev.run_id ? `#/runs/${enc(ev.run_id)}` : null };
+  }
+  if (kind === 'finding') {
+    const sev = (SEV_META[d.severity] || {}).label;
+    return { icon: 'shield', tone: 'k-finding', title: sev ? `Finding · ${sev}` : 'Finding', text: d.title || d.id || 'recorded', href: d.id ? `#/findings/${enc(d.id)}` : '#/findings' };
+  }
+  if (kind === 'run') {
+    const rid = d.id || ev.run_id;
+    return { icon: 'activity', tone: 'k-run', title: 'Run', text: `${d.goal || rid || ''} — ${d.status || 'updated'}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+  }
+  if (kind === 'testnet') {
+    const t = asObject(d.testnet || d);
+    const action = String(d.action || t.status || 'updated');
+    let text;
+    if (action === 'running') text = `${t.name || t.id || 'testnet'} — running${d.alive_nodes != null ? ` · ${d.alive_nodes} node(s) alive` : ''}`;
+    else if (action === 'failed') text = `${t.name || t.id || 'testnet'} — failed${t.error ? ': ' + String(t.error).slice(0, 90) : ''}`;
+    else if (action === 'instance_imported') text = `${t.name || t.id || 'testnet'} — instance imported${d.instance && d.instance.name ? ': ' + d.instance.name : ''}`;
+    else text = `${t.name || t.id || 'testnet'} — ${action}`;
+    return { icon: 'network', tone: 'k-testnet', title: 'Testnet', text, href: '#/testnet' };
+  }
+  if (kind === 'instance') {
+    const i = asObject(d.instance || d);
+    return { icon: 'layers', tone: 'k-evidence', title: 'Instance', text: `${i.name || i.id || 'instance'} — ${d.action || 'imported'}`, href: '#/testnet' };
+  }
+  if (kind === 'contract') {
+    const a = asObject(d.artifact || d);
+    return { icon: 'box', tone: 'k-intent', title: 'Contract', text: `${a.name || a.id || 'artifact'} — ${d.action || 'registered'}`, href: '#/contracts' };
+  }
+  if (kind === 'report') {
+    const r = asObject(d);
+    return { icon: 'file', tone: 'k-done', title: 'Report', text: `${r.title || r.filename || r.id || 'report'}${r.format ? ' · ' + r.format : ''}`, href: r.id ? `#/reports/${enc(r.id)}` : '#/reports' };
+  }
+  if (kind === 'evidence') {
+    return { icon: 'archive', tone: 'k-evidence', title: 'Evidence', text: d.label || d.kind || d.id || 'captured', href: d.id ? `#/evidence/${enc(d.id)}` : '#/evidence' };
+  }
+  if (kind === 'intent') {
+    const rid = d.run_id || ev.run_id;
+    return { icon: 'list', tone: 'k-intent', title: 'Intent', text: d.title || d.message || d.status || 'updated', href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+  }
+  if (kind === 'graph') {
+    return { icon: 'graph', tone: 'k-intent', title: 'Graph', text: d.message || 'projection updated', href: ev.run_id ? `#/graph?run_id=${enc(ev.run_id)}` : '#/graph' };
+  }
+  return { icon: 'terminal', tone: 'k-tool', title: kind, text: d.message || d.line || d.msg || 'event', href: ev.run_id ? `#/runs/${enc(ev.run_id)}` : null };
+}
+
+function feedItemHTML(ev) {
+  const p = eventPresentation(ev);
+  const key = eventKey(ev);
+  const body = `<span class="feed-icon ${p.tone}">${icon(p.icon)}</span><span class="feed-body"><span class="feed-top"><span class="feed-title">${esc(p.title)}</span><span class="feed-time">${esc(timeAgo(ev.created_at))}</span></span><span class="feed-text">${esc(p.text)}</span></span>`;
+  if (p.href && p.href.startsWith('#/')) return `<a class="feed-item" href="${esc(p.href)}" data-feed-key="${esc(key)}">${body}</a>`;
+  return `<div class="feed-item" data-feed-key="${esc(key)}">${body}</div>`;
+}
+function feedListHTML() {
+  if (!state.feed.length) {
+    return `<div class="feed-empty">No events yet. Start a run or launch an attack vector — agent events, findings and evidence will stream here live.</div>`;
+  }
+  return state.feed.slice(0, 40).map((ev) => feedItemHTML(ev)).join('');
+}
+
+// dashboard live refresh hook (registered by pageDashboard)
+let dashRefreshFn = null;
+const scheduleDashRefresh = debounce(() => {
+  if (state.route.name === 'dashboard' && typeof dashRefreshFn === 'function') dashRefreshFn();
+}, 900);
+
+function prependFeedItem(ev) {
+  const list = $('#dash-feed');
+  if (!list) return;
+  const key = eventKey(ev);
+  for (const child of Array.from(list.children)) {
+    if (child.getAttribute('data-feed-key') === key) return;
+  }
+  const empty = list.querySelector('.feed-empty');
+  if (empty) empty.remove();
+  const tpl = document.createElement('template');
+  tpl.innerHTML = feedItemHTML(ev).trim();
+  const node = tpl.content.firstElementChild;
+  if (!node) return;
+  list.prepend(node);
+  while (list.children.length > 40) list.lastElementChild.remove();
+}
+
+// ---- SSE -------------------------------------------------------------------
+
+let eventSource = null;
+let sseReconnectTimer = null;
+
+function updateSseUi() {
+  const chip = $('#sse-chip');
+  const dot = $('#sse-dot');
+  const label = $('#sse-label');
+  if (!chip) return;
+  chip.classList.toggle('is-live', state.sse.connected);
+  chip.classList.toggle('is-offline', !state.sse.connected);
+  if (label) label.textContent = state.sse.connected ? 'live' : state.sse.status === 'connecting' ? 'connecting' : state.sse.status === 'reconnecting' ? 'reconnecting' : 'offline';
+  if (dot) dot.className = 'dot ' + (state.sse.connected ? 'is-live' : state.sse.status === 'connecting' || state.sse.status === 'reconnecting' ? 'is-warn' : 'is-bad');
+  chip.title = state.sse.connected
+    ? `Live event stream connected${state.sse.lastAt ? ' · last event ' + timeAgo(new Date(state.sse.lastAt).toISOString()) : ''}`
+    : 'Live event stream disconnected — reconnecting';
+}
+
+function connectSSE() {
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+  if (eventSource) { try { eventSource.close(); } catch { /* noop */ } eventSource = null; }
+  if (typeof EventSource === 'undefined') {
+    state.sse.connected = false;
+    state.sse.status = 'offline';
+    updateSseUi();
+    return;
+  }
+  if (state.sse.status !== 'reconnecting') state.sse.status = 'connecting';
+  updateSseUi();
+  let es;
+  try { es = new EventSource('/api/events'); } catch { scheduleSseReconnect(); return; }
+  eventSource = es;
+  es.onopen = () => {
+    state.sse.connected = true;
+    state.sse.status = 'live';
+    state.sse.lastAt = Date.now();
+    updateSseUi();
+  };
+  es.onerror = () => {
+    const wasConnected = state.sse.connected;
+    state.sse.connected = false;
+    state.sse.status = 'reconnecting';
+    updateSseUi();
+    if (es.readyState === 2) scheduleSseReconnect();
+    else if (wasConnected) { /* browser auto-reconnects */ }
+  };
+  for (const kind of SSE_EVENTS) {
+    es.addEventListener(kind, (e) => {
+      let ev;
+      try { ev = JSON.parse(e.data); } catch { return; }
+      if (ev && typeof ev === 'object') {
+        if (!ev.kind) ev.kind = kind;
+        handleServerEvent(ev);
+      }
+    });
+  }
+  es.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (ev && typeof ev === 'object') handleServerEvent(ev);
+    } catch { /* ignore keep-alive/comment frames */ }
+  };
+}
+
+function scheduleSseReconnect() {
+  if (sseReconnectTimer) return;
+  state.sse.status = 'reconnecting';
+  updateSseUi();
+  sseReconnectTimer = setTimeout(() => { sseReconnectTimer = null; connectSSE(); }, 3000);
+}
+
+function maybeToastForEvent(ev) {
+  if (!ev) return;
+  if (ev.kind === 'finding') {
+    const f = asObject(ev.data);
+    if (!f.id || !f.title) return;
+    const key = `finding:${f.id}:${f.status || ''}:${f.updated_at || ''}`;
+    if (state.sse.notified.has(key)) return;
+    state.sse.notified.add(key);
+    if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+    if (state.route.name === 'finding' && state.route.id === f.id) return;
+    toast({
+      type: 'finding',
+      title: `${(SEV_META[f.severity] || SEV_META.info).label} · ${f.code || 'finding'}`,
+      message: truncate(f.title, 120),
+      href: `#/findings/${f.id}`,
+      timeout: 7000,
+    });
+    return;
+  }
+  if (ev.kind === 'run') {
+    const r = asObject(ev.data);
+    const rid = r.id || ev.run_id;
+    if (!rid || !['completed', 'failed', 'cancelled'].includes(r.status)) return;
+    const key = `run:${rid}:${r.status}`;
+    if (state.sse.notified.has(key)) return;
+    state.sse.notified.add(key);
+    if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+    if (state.route.name === 'run' && state.route.id === rid) return;
+    const ok = r.status === 'completed';
+    toast({
+      type: ok ? 'run' : 'error',
+      title: ok ? 'Run completed' : `Run ${r.status}`,
+      message: truncate(r.goal || rid, 120),
+      href: `#/runs/${rid}`,
+      timeout: 8000,
+    });
+    return;
+  }
+  if (ev.kind === 'testnet') {
+    const d = asObject(ev.data);
+    const t = asObject(d.testnet || d);
+    const tid = t.id || ev.run_id;
+    const status = t.status || d.action;
+    if (!tid || !status) return;
+    const key = `tn:${tid}:${status}`;
+    if (state.sse.notified.has(key)) return;
+    state.sse.notified.add(key);
+    if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+    if (status === 'running' && d.action !== 'instance_imported') {
+      const count = safeArray(t.nodes).length || (d.alive_nodes != null ? Number(d.alive_nodes) : 0) || (Number(t.gateways) || 0) + (Number(t.peers) || 0);
+      toast({ type: 'success', title: 'Testnet online', message: `${t.name || tid} — ${count} node${count === 1 ? '' : 's'} ready`, href: '#/testnet', timeout: 5000 });
+    } else if (status === 'failed') {
+      toast({ type: 'error', title: 'Testnet failed', message: t.error || t.name || tid, href: '#/testnet', timeout: 9000 });
+    }
+  }
+}
+
+function handleServerEvent(raw) {
+  if (!raw || typeof raw !== 'object') return;
+  const ev = normalizeFeedEvent(raw);
+  if (ev.seq != null) state.sse.seq = Math.max(state.sse.seq || 0, Number(ev.seq) || 0);
+  state.sse.lastAt = Date.now();
+  state.sse.connected = true;
+  state.sse.status = 'live';
+  updateSseUi();
+  pushFeed(ev);
+  if (state.route.name === 'dashboard') {
+    prependFeedItem(ev);
+    scheduleDashRefresh();
+  }
+  maybeToastForEvent(ev);
+  if (['run', 'finding', 'evidence', 'testnet', 'instance', 'contract', 'report'].includes(ev.kind)) scheduleShellRefresh();
+  if (typeof state.pageEventHandler === 'function') {
+    try { state.pageEventHandler(ev); } catch (err) { console.error('page event handler failed', err); }
+  }
+}
+
+// ---- shell status ----------------------------------------------------------
+
+function setNavBadge(name, value, { hot = false, cap = 0 } = {}) {
+  const el = document.querySelector(`[data-badge="${name}"]`);
+  if (!el) return;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.textContent = cap && n > cap ? `${cap}+` : String(n);
+  el.classList.toggle('is-hot', !!hot);
+}
+
+function updateShellUi() {
+  const { health, testnets, counts } = state.shell;
+  const online = !!(health && health.ok) || state.sse.connected;
+  const dot = $('#side-status-dot');
+  if (dot) dot.className = 'dot ' + (online ? 'is-live' : 'is-bad');
+  const title = $('#side-status-title');
+  if (title) title.textContent = online ? 'System operational' : 'Server unreachable';
+  const sub = $('#side-status-sub');
+  if (sub) sub.textContent = health ? `API v${health.version || APP_VERSION_FALLBACK} · ${health.llm_configured ? 'LLM ready' : 'deterministic mode'}` : 'freenet-artex API';
+  const ver = $('#side-version');
+  if (ver) ver.textContent = (health && health.version) || APP_VERSION_FALLBACK;
+
+  const runningTn = safeArray(testnets).filter((t) => t.status === 'running').length;
+  const runningCount = runningTn || (health && Number(health.active_testnets)) || 0;
+  const chip = $('#testnet-chip');
+  const chipDot = $('#testnet-chip-dot');
+  const chipLabel = $('#testnet-chip-label');
+  if (chip) chip.title = runningCount ? `${runningCount} testnet${runningCount === 1 ? '' : 's'} running — open test network console` : 'No running testnet — open test network console';
+  if (chipDot) chipDot.className = 'dot ' + (runningCount > 0 ? 'is-live' : 'is-idle');
+  if (chipLabel) chipLabel.textContent = runningCount > 0 ? `${runningCount} testnet${runningCount === 1 ? '' : 's'} live` : 'No testnet';
+
+  if (counts) {
+    setNavBadge('findings', counts.findings, { hot: Number(counts.critical_findings) > 0 });
+    setNavBadge('runs', counts.active_runs);
+    setNavBadge('testnets', runningCount);
+    setNavBadge('evidence', counts.evidence, { cap: 999 });
+    setNavBadge('vectors', counts.vectors);
+  } else {
+    setNavBadge('testnets', runningCount);
+  }
+}
+
+async function refreshShell() {
+  try {
+    const d = await api.get('/api/dashboard');
+    if (d && typeof d === 'object') {
+      state.shell.health = d.health || state.shell.health;
+      state.shell.testnets = safeArray(d.testnets);
+      state.shell.counts = d.counts || state.shell.counts;
+      state.shell.loadedAt = Date.now();
+    }
+  } catch {
+    try {
+      const h = await api.get('/api/health');
+      if (h) state.shell.health = h;
+    } catch { /* offline — keep previous shell state */ }
+  }
+  updateShellUi();
+}
+const scheduleShellRefresh = debounce(() => { refreshShell(); }, 1800);
+
+function bindChrome() {
+  const menu = $('#menu-btn');
+  if (menu) menu.addEventListener('click', () => {
+    if ($('#sidebar')?.classList.contains('is-open')) closeSidebar(); else openSidebar();
+  });
+  $('#sidebar-close')?.addEventListener('click', closeSidebar);
+  $('#sidebar-scrim')?.addEventListener('click', closeSidebar);
+  $$('.nav-item').forEach((a) => a.addEventListener('click', () => closeSidebar()));
+  $('#refresh-btn')?.addEventListener('click', triggerRefresh);
+  $('#new-run-btn')?.addEventListener('click', () => openCreateRunModal());
+
+  const input = $('#search-input');
+  if (input) {
+    input.addEventListener('focus', onSearchFocus);
+    input.addEventListener('input', () => onSearchInput());
+    input.addEventListener('keydown', onSearchKeydown);
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (search.open && !e.target.closest('#global-search')) closeSearch();
+  });
+  document.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('hashchange', () => renderRoute());
+  window.addEventListener('online', () => {
+    if (!state.sse.connected) connectSSE();
+    refreshShell();
+  });
+  window.addEventListener('offline', () => {
+    state.sse.connected = false;
+    state.sse.status = 'offline';
+    updateSseUi();
+  });
+  setInterval(() => {
+    updateSseUi();
+    if (!state.sse.connected && !sseReconnectTimer) connectSSE();
+  }, 20000);
+}
+
+
+// ---------------------------------------------------------------------------
+// 6a. Dashboard
+// ---------------------------------------------------------------------------
+
+const DEFAULT_COUNTS = {
+  testnets: 0, running_testnets: 0, contracts: 0, instances: 0, vectors: 0, implemented_vectors: 0,
+  proven_vectors: 0, runs: 0, active_runs: 0, findings: 0, confirmed_findings: 0, critical_findings: 0,
+  evidence: 0, skills: 0, reports: 0,
+};
+
+function dashboardSkeleton() {
+  return `<div class="skeleton-page">
+    <div class="page-head"><div class="page-head-main"><div class="sk sk-line w-30"></div><div class="sk sk-title" style="width:44%"></div><div class="sk sk-line w-60"></div></div></div>
+    <div class="sk sk-hero"></div>
+    <div class="sk-grid">${Array.from({ length: 6 }, () => '<div class="sk sk-card"></div>').join('')}</div>
+    <div class="dash-grid"><div class="sk sk-panel"></div><div class="sk sk-panel"></div></div>
+    <div class="dash-row"><div class="sk sk-panel"></div><div class="sk sk-panel"></div></div>
+  </div>`;
+}
+
+function normalizeDashboard(d) {
+  const src = asObject(d);
+  return {
+    health: src.health && typeof src.health === 'object' ? src.health : null,
+    counts: { ...DEFAULT_COUNTS, ...asObject(src.counts) },
+    severity: safeArray(src.severity).map((s) => ({ severity: s.severity || 'info', count: Number(s.count) || 0 })),
+    classes: safeArray(src.classes),
+    recent_runs: safeArray(src.recent_runs),
+    recent_findings: safeArray(src.recent_findings),
+    testnets: safeArray(src.testnets),
+    vector_coverage: safeArray(src.vector_coverage),
+    recent_events: safeArray(src.recent_events),
+  };
+}
+
+function deepSevRank(sev) { return SEVERITIES.indexOf(sev) < 0 ? 99 : SEVERITIES.indexOf(sev); }
+
+async function composeDashboardFallback(primaryErr) {
+  const [health, testnets, vectors, findings, runs, evidence, skills, contracts, instances, reports] = await Promise.all([
+    api.get('/api/health').catch(() => null),
+    api.get('/api/testnets').catch(() => null),
+    api.get('/api/vectors').catch(() => null),
+    api.get('/api/findings').catch(() => null),
+    api.get('/api/runs?limit=50').catch(() => null),
+    api.get('/api/evidence').catch(() => null),
+    api.get('/api/skills').catch(() => null),
+    api.get('/api/contracts').catch(() => null),
+    api.get('/api/instances').catch(() => null),
+    api.get('/api/reports').catch(() => null),
+  ]);
+  if (!health && !testnets && !vectors && !findings && !runs) throw primaryErr;
+  const vs = safeArray(vectors);
+  const fs = safeArray(findings);
+  const rs = safeArray(runs);
+  const tns = safeArray(testnets);
+  const insts = safeArray(instances);
+  const classes = [];
+  for (const key of Object.keys(CLASS_META)) {
+    const cv = vs.filter((v) => v.class === key);
+    const cf = fs.filter((f) => f.class === key);
+    if (!cv.length && !cf.length) continue;
+    classes.push({ class: key, label: CLASS_META[key].label, vectors: cv.length, proven: cv.filter((v) => v.proven).length, findings: cf.length });
+  }
+  const vector_coverage = classes.map((c) => ({ class: c.class, label: c.label, total: c.vectors, proven: c.proven, implemented: vs.filter((v) => v.class === c.class && v.implemented).length }));
+  const severity = SEVERITIES.map((s) => ({ severity: s, count: fs.filter((f) => f.severity === s).length })).filter((x) => x.count > 0 || x.severity !== 'info');
+  const activeRuns = rs.filter((r) => ['queued', 'planning', 'running', 'paused'].includes(r.status)).length;
+  const counts = {
+    ...DEFAULT_COUNTS,
+    testnets: tns.length,
+    running_testnets: tns.filter((t) => t.status === 'running').length,
+    contracts: safeArray(contracts).length,
+    instances: insts.length,
+    vectors: vs.length,
+    implemented_vectors: vs.filter((v) => v.implemented).length,
+    proven_vectors: vs.filter((v) => v.proven).length,
+    runs: rs.length,
+    active_runs: activeRuns,
+    findings: fs.length,
+    confirmed_findings: fs.filter((f) => f.status === 'confirmed').length,
+    critical_findings: fs.filter((f) => f.severity === 'critical').length,
+    evidence: safeArray(evidence).length,
+    skills: safeArray(skills).length,
+    reports: safeArray(reports).length,
+  };
+  const sortedFindings = fs.slice().sort((a, b) => deepSevRank(a.severity) - deepSevRank(b.severity) || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  return {
+    health,
+    counts,
+    severity,
+    classes,
+    recent_runs: rs.slice(0, 8),
+    recent_findings: sortedFindings.slice(0, 8),
+    testnets: tns,
+    vector_coverage,
+    recent_events: [],
+  };
+}
+
+async function fetchDashboard() {
+  try {
+    const d = await api.get('/api/dashboard');
+    if (d && typeof d === 'object' && (d.counts || d.health)) return normalizeDashboard(d);
+    throw new ApiError('Unexpected dashboard payload', 500, '/api/dashboard');
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    return composeDashboardFallback(err);
+  }
+}
+
+function donutSVG(items, total, { size = 150, stroke = 16 } = {}) {
+  const r = (size - stroke) / 2;
+  const c = 2 * Math.PI * r;
+  const cx = size / 2;
+  const nonzero = items.filter((i) => i.count > 0);
+  let segs = `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="rgba(120,160,230,.1)" stroke-width="${stroke}"/>`;
+  if (total > 0 && nonzero.length) {
+    let offset = 0;
+    for (const it of nonzero) {
+      const frac = it.count / total;
+      const gap = nonzero.length > 1 ? 2.5 : 0;
+      const len = Math.max(0, frac * c - gap);
+      segs += `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="${it.color}" stroke-width="${stroke}" stroke-dasharray="${len.toFixed(2)} ${(c - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="butt"/>`;
+      offset += frac * c;
+    }
+  }
+  return `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="Findings by severity">${segs}</svg>`;
+}
+
+function heroHTML(data) {
+  const c = data.counts;
+  const running = c.running_testnets || 0;
+  return `<section class="hero reveal">
+    <div class="hero-copy">
+      <div class="hero-eyebrow">
+        <span class="live-pill"><span class="dot ${running ? 'is-live' : 'is-idle'}"></span>${running} testnet${running === 1 ? '' : 's'} live</span>
+        <span>Freenet offensive console</span><span class="dim">·</span><span>evidence-first</span>
+      </div>
+      <h1 class="hero-title">Prove what breaks.<br><span class="grad">Keep the evidence.</span></h1>
+      <p class="hero-sub">Spin up a multi-node Freenet testnet, run real WASM exploit vectors, and let event-sourced agents turn a goal into evidence-backed findings, a live graph and a report — all from one console.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary btn-lg" href="#/vectors">${icon('crosshair')} Open Attack Lab</a>
+        <button class="btn btn-secondary btn-lg" type="button" data-hero-action="new-run">${icon('plus')} New agent run</button>
+        <a class="btn btn-ghost btn-lg" href="#/testnet">${icon('network')} Testnet console</a>
+      </div>
+      <div class="hero-cmds">
+        <button class="cmd" type="button" data-copy="freenet-artex serve --testnet" title="Copy command"><span class="cmd-prompt">$</span> freenet-artex serve --testnet ${icon('copy')}</button>
+        <button class="cmd" type="button" data-copy="freenet-artex demo" title="Copy command"><span class="cmd-prompt">$</span> freenet-artex demo ${icon('copy')}</button>
+        <a class="cmd" href="/mcp" target="_blank" rel="noopener" title="MCP JSON-RPC endpoint"><span class="cmd-prompt">MCP</span> /mcp ${icon('external')}</a>
+      </div>
+    </div>
+    <div class="hero-visual" aria-hidden="true">
+      <div class="radar">
+        <span class="radar-ring"></span><span class="radar-ring r2"></span><span class="radar-ring r3"></span>
+        <span class="radar-sweep"></span>
+        <span class="radar-blip b1"></span><span class="radar-blip b2"></span><span class="radar-blip b3"></span>
+        <span class="radar-core"></span>
+      </div>
+      <div class="hero-readout">
+        <span>implemented vectors</span><b>${fmtNum(c.implemented_vectors)}</b>
+        <span>proven exploits</span><b>${fmtNum(c.proven_vectors)}</b>
+        <span>critical findings</span><b class="${c.critical_findings ? 'red' : ''}">${fmtNum(c.critical_findings)}</b>
+        <span>evidence blobs</span><b>${fmtNum(c.evidence)}</b>
+      </div>
+    </div>
+  </section>`;
+}
+
+function statsHTML(data) {
+  const c = data.counts;
+  const pct = (a, b) => (b > 0 ? Math.max(3, Math.min(100, Math.round((a / b) * 100))) : 0);
+  const cards = [
+    { href: '#/vectors', icon: 'crosshair', label: 'Attack vectors', value: c.vectors, sub: `<b>${fmtNum(c.implemented_vectors)}</b> implemented · <b>${fmtNum(c.proven_vectors)}</b> proven`, accent: 'cyan', bar: pct(c.proven_vectors, c.vectors || 1) },
+    { href: '#/findings', icon: 'shield', label: 'Findings', value: c.findings, sub: `<b>${fmtNum(c.critical_findings)}</b> critical · <b>${fmtNum(c.confirmed_findings)}</b> confirmed`, accent: 'red', bar: pct(c.confirmed_findings, c.findings || 1), barClass: 'meter-red' },
+    { href: '#/runs', icon: 'activity', label: 'Agent runs', value: c.runs, sub: c.runs ? `<b>${fmtNum(c.active_runs)}</b> active now · event-sourced` : 'none yet — launch your first run', accent: 'violet', bar: pct(c.active_runs, c.runs || 1) },
+    { href: '#/evidence', icon: 'archive', label: 'Evidence', value: c.evidence, sub: 'blake3 content-addressed blobs', accent: 'blue' },
+    { href: '#/contracts', icon: 'box', label: 'Contracts', value: c.contracts, sub: `<b>${fmtNum(c.instances)}</b> instance${c.instances === 1 ? '' : 's'} materialized`, accent: 'amber' },
+    { href: '#/skills', icon: 'book', label: 'Skills', value: c.skills, sub: `<b>${fmtNum(c.reports)}</b> report${c.reports === 1 ? '' : 's'} generated`, accent: 'green' },
+  ];
+  return `<div class="stat-grid">${cards.map((s) => `<a class="stat stat--${s.accent}" href="${esc(s.href)}">
+      <div class="stat-top"><span class="stat-icon">${icon(s.icon)}</span><span class="stat-label">${esc(s.label)}</span><span class="stat-arrow">${icon('arrow-up-right')}</span></div>
+      <div class="stat-value">${fmtNum(s.value)}</div>
+      <div class="stat-sub">${s.sub}</div>
+      ${s.bar != null ? `<div class="stat-bar"><div class="meter ${s.barClass || ''}"><span style="width:${s.bar}%"></span></div></div>` : ''}
+    </a>`).join('')}</div>`;
+}
+
+function severityPanelHTML(data) {
+  const total = data.counts.findings || 0;
+  const sevList = SEVERITIES.map((s) => ({ severity: s, count: (data.severity.find((x) => x.severity === s) || {}).count || 0, color: SEV_META[s].color })).filter((x) => x.count > 0 || x.severity !== 'info');
+  const hasAny = sevList.some((s) => s.count > 0);
+  const max = Math.max(1, ...sevList.map((s) => s.count));
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Exposure profile</div><div class="panel-title">Findings by severity</div><div class="panel-sub">Confirmed and open findings across every run and testnet.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>
+    ${hasAny ? `<div class="sev-donut">
+      <div class="donut-wrap">${donutSVG(sevList, total)}<div class="donut-center"><div class="donut-total">${fmtNum(total)}</div><div class="donut-label">findings</div></div></div>
+      <div class="sev-legend">${sevList.map((s) => `<div class="sev-row"><span class="sev-swatch" style="background:${s.color}"></span><span class="sev-name">${esc(SEV_META[s.severity].label)}</span><span class="sev-bar-track"><span style="width:${Math.round((s.count / max) * 100)}%;background:${s.color}"></span></span><span class="sev-num">${fmtNum(s.count)}</span></div>`).join('')}</div>
+    </div>` : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Proven exploits become findings with root cause, exploit steps and evidence. Launch a vector or an agent run to populate the exposure profile.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true })}`;
+}
+
+function coveragePanelHTML(data) {
+  let cov = safeArray(data.vector_coverage);
+  if (!cov.length && safeArray(data.classes).length) {
+    cov = data.classes.map((c) => ({ class: c.class, label: c.label || classLabel(c.class), total: c.vectors || 0, proven: c.proven || 0, implemented: c.vectors || 0 }));
+  }
+  if (!cov.length) {
+    return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage matrix</div><div class="panel-title">Vector classes</div></div></div>${emptyState({ iconName: 'crosshair', title: 'No vectors catalogued', text: 'The exploit vector catalog is empty. Check that the server seeded its built-in vectors.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true })}`;
+  }
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Coverage matrix</div><div class="panel-title">Vector classes</div><div class="panel-sub">Exploit coverage per vulnerability class — proven vectors are highlighted; click a class to filter the Attack Lab.</div></div><div class="panel-actions"><a class="view-all" href="#/vectors">Vector catalog ${icon('arrow-right')}</a></div></div>
+    <div class="coverage-grid">${cov.map((c) => {
+      const meta = CLASS_META[c.class] || { code: '?', tone: 'gray', label: c.label || c.class };
+      const total = Number(c.total || c.vectors || 0);
+      const proven = Number(c.proven || 0);
+      const implemented = Number(c.implemented != null ? c.implemented : total);
+      const pct = total > 0 ? Math.round((proven / total) * 100) : 0;
+      return `<a class="cov-card" href="#/vectors?class=${enc(c.class)}" title="Filter ${esc(meta.label)} vectors">
+        <div class="cov-head"><span class="cov-code cc-${meta.tone}">${esc(meta.code || '?')}</span><span class="cov-label">${esc(c.label || meta.label)}</span></div>
+        <div class="cov-meta"><span><b>${fmtNum(proven)}</b> / ${fmtNum(total)} proven</span><span class="cov-impl">${fmtNum(implemented)} impl</span></div>
+        <div class="meter ${proven > 0 ? '' : 'meter-slim'}"><span style="width:${pct}%"></span></div>
+      </a>`;
+    }).join('')}</div>`;
+}
+
+function howItWorksHTML() {
+  const steps = [
+    { n: '01', icon: 'cpu', title: 'Plan', text: 'A goal is mapped to intents by the deterministic planner or an OpenAI-compatible LLM. No key? Deterministic still works.', link: 'Agent runs', href: '#/runs' },
+    { n: '02', icon: 'branch', title: 'Dispatch', text: 'Worker agents execute intents in parallel. Every step is appended to an event log you can pause, resume, fork and replay.', link: 'Create a run', href: '#/runs' },
+    { n: '03', icon: 'crosshair', title: 'Attack', text: 'Real contract WASM is imported onto live testnet nodes and put under exploit vectors with explicit oracles.', link: 'Attack Lab', href: '#/vectors' },
+    { n: '04', icon: 'archive', title: 'Evidence', text: 'Requests, responses, before/after state and notes are captured as blake3 content-addressed blobs.', link: 'Evidence vault', href: '#/evidence' },
+    { n: '05', icon: 'shield', title: 'Findings', text: 'Proven results become findings with root cause, steps and remediation. Graph, reports and skills keep the story straight.', link: 'View findings', href: '#/findings' },
+  ];
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('book')} How it works</div><div class="panel-title">From goal to evidence-backed finding</div><div class="panel-sub">freenet-artex is an event-sourced pipeline: nothing is claimed without a proof trail.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/skills">${icon('book')} Playbooks</a></div></div>
+    <div class="how-grid">${steps.map((s) => `<div class="how-step">
+      <div class="how-top"><span class="how-icon">${icon(s.icon)}</span><span class="how-num">${s.n}</span></div>
+      <div class="how-title">${esc(s.title)}</div>
+      <div class="how-text">${esc(s.text)}</div>
+      <a class="how-link" href="${esc(s.href)}">${esc(s.link)} ${icon('arrow-right')}</a>
+    </div>`).join('')}</div>
+    <div class="how-foot"><span><b>Every run is event-sourced; every finding is evidence-backed.</b> Drive the same pipeline from the CLI, the REST API or <span class="mono">/mcp</span>.</span><span class="how-foot-links"><a href="#/skills">${icon('book')} Skills library</a><a href="#/graph">${icon('graph')} Graph explorer</a><a href="/mcp" target="_blank" rel="noopener">${icon('code')} MCP tools</a></span></div>`;
+}
+
+function recentRunsPanelHTML(data) {
+  const runs = safeArray(data.recent_runs).slice(0, 8);
+  const body = runs.length
+    ? `<div class="table-wrap"><table class="data">
+        <thead><tr><th>Run</th><th>Status</th><th>Planner</th><th>Vectors</th><th>Steps</th><th>Started</th></tr></thead>
+        <tbody>${runs.map((r) => {
+          const vids = safeArray(r.vector_ids);
+          const steps = Number(r.steps_used) || 0;
+          const maxSteps = Number(r.max_steps) || 0;
+          const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
+          return `<tr>
+            <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${esc(r.id)}</span></div></td>
+            <td class="run-status-cell">${runStatusPill(r.status)}</td>
+            <td><span class="mono" style="font-size:10px;color:var(--muted)">${esc(plannerLabel(r.planner))}</span></td>
+            <td><div class="run-vectors">${vids.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(v.split('.').pop() || v)}</span>`).join('')}${vids.length > 2 ? `<span class="tag">+${vids.length - 2}</span>` : ''}${!vids.length ? '<span class="dim">goal-driven</span>' : ''}</div></td>
+            <td><div class="run-steps-cell"><span class="mono">${steps}${maxSteps ? ` / ${maxSteps}` : ''}</span>${maxSteps ? `<div class="meter"><span style="width:${pct}%"></span></div>` : ''}</div></td>
+            <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(r.started_at || r.created_at || '')}">${esc(timeAgo(r.started_at || r.created_at))}</span></td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`
+    : emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'A run maps a goal to intents, dispatches parallel workers and records every step. The planner can be deterministic or LLM-backed.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-dash-action="new-run"' }, { label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }], inline: true });
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('activity')} Agent operations</div><div class="panel-title">Recent runs</div><div class="panel-sub">Event-sourced executions — open one for intent timeline, live transcript and evidence.</div></div><div class="panel-actions"><button class="btn btn-sm btn-secondary" type="button" data-dash-action="new-run">${icon('plus')} New run</button><a class="view-all" href="#/runs">All runs ${icon('arrow-right')}</a></div></div>${body}`;
+}
+
+function systemStatusPanelHTML(data) {
+  const h = data.health;
+  const body = h
+    ? `<div class="system-list">
+        <div class="sys-row"><span class="sys-label">${icon('server')} API server</span><span class="sys-value is-ok"><span class="dot is-live"></span> online · v${esc(h.version || '—')}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('clock')} Uptime</span><span class="sys-value">${esc(formatUptime(h.uptime_secs))}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('spark')} LLM planner</span><span class="sys-value ${h.llm_configured ? 'is-ok' : 'is-warn'}">${h.llm_configured ? `ready · ${esc(h.llm_model || 'configured')}` : 'not configured — deterministic'}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('lock')} Autonomy policy</span><span class="sys-value">${esc(autonomyLabel(h.autonomy))}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('network')} Active testnets</span><span class="sys-value">${fmtNum(h.active_testnets || 0)} running</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('terminal')} Freenet binary</span><span class="sys-value mono" title="${esc(h.freenet_binary || '')}">${esc(truncate(h.freenet_binary || '—', 34))}</span></div>
+        <div class="sys-row"><span class="sys-label">${icon('database')} Data dir</span><span class="sys-value mono" title="${esc(h.data_dir || '')}">${esc(truncate(h.data_dir || '—', 34))}</span></div>
+      </div>`
+    : emptyState({ iconName: 'server', title: 'Health unavailable', text: 'The /api/health endpoint did not respond. The server may still be starting.', inline: true });
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} Control plane</div><div class="panel-title">System status</div></div><div class="panel-actions"><a class="btn btn-sm btn-ghost" href="#/settings">${icon('sliders')} Settings</a></div></div>${body}`;
+}
+
+function topFindingsPanelHTML(data) {
+  const findings = safeArray(data.recent_findings).slice(0, 5);
+  const body = findings.length
+    ? `<div class="tf-list">${findings.map((f) => {
+      const sev = SEVERITIES.includes(f.severity) ? f.severity : 'info';
+      return `<a class="tf-item" href="#/findings/${enc(f.id)}">
+        <span class="tf-sev sev-${sev}" aria-hidden="true"></span>
+        <span class="tf-body">
+          <span class="tf-top">${sevBadge(f.severity)} ${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''} ${findingStatusPill(f.status)}</span>
+          <span class="tf-title">${esc(f.title || f.id)}</span>
+          <span class="tf-meta"><span>${esc(classLabel(f.class))}</span><span class="mono">${esc(truncate(f.target || 'unknown target', 38))}</span><span>${icon('archive')} ${safeArray(f.evidence_ids).length} evidence</span><span>${esc(timeAgo(f.updated_at || f.created_at))}</span></span>
+        </span>
+        <span class="tf-arrow">${icon('chevron-right')}</span>
+      </a>`;
+    }).join('')}</div>`
+    : emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector from the Attack Lab or kick off an agent run — proven exploits land here as evidence-backed findings.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'Start a run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-dash-action="new-run"' }], inline: true });
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Latest intelligence</div><div class="panel-title">Top findings</div><div class="panel-sub">Ranked by severity, then recency. Each one links to its evidence.</div></div><div class="panel-actions"><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div>${body}`;
+}
+
+function feedPanelHTML() {
+  return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('radio')} Live telemetry</div><div class="panel-title">Event feed</div><div class="panel-sub">Streaming from <span class="mono">/api/events</span> — agent events, findings, run state and testnet lifecycle.</div></div><div class="panel-actions"><span class="feed-live-tag"><span class="dot ${state.sse.connected ? 'is-live' : 'is-idle'}"></span> SSE</span></div></div><div class="feed" id="dash-feed" aria-live="polite">${feedListHTML()}</div>`;
+}
+
+function renderDashboard(view, data) {
+  view.innerHTML = `<div class="dash-page">
+    <div id="dash-hero">${heroHTML(data)}</div>
+    <div id="dash-stats">${statsHTML(data)}</div>
+    <div class="dash-grid">
+      <section class="panel reveal" id="dash-sev">${severityPanelHTML(data)}</section>
+      <section class="panel reveal" id="dash-cov">${coveragePanelHTML(data)}</section>
+    </div>
+    <section class="panel reveal" id="dash-how" style="margin-bottom:16px">${howItWorksHTML()}</section>
+    <div class="dash-row">
+      <section class="panel reveal" id="dash-runs">${recentRunsPanelHTML(data)}</section>
+      <section class="panel reveal" id="dash-sys">${systemStatusPanelHTML(data)}</section>
+    </div>
+    <div class="dash-row-2">
+      <section class="panel reveal" id="dash-findings">${topFindingsPanelHTML(data)}</section>
+      <section class="panel reveal" id="dash-feed-panel">${feedPanelHTML()}</section>
+    </div>
+  </div>`;
+}
+
+function updateDashboardSections(view, data) {
+  const set = (sel, html) => { const el = view.querySelector(sel); if (el) el.innerHTML = html; };
+  set('#dash-hero', heroHTML(data));
+  set('#dash-stats', statsHTML(data));
+  set('#dash-sev', severityPanelHTML(data));
+  set('#dash-cov', coveragePanelHTML(data));
+  set('#dash-runs', recentRunsPanelHTML(data));
+  set('#dash-sys', systemStatusPanelHTML(data));
+  set('#dash-findings', topFindingsPanelHTML(data));
+}
+
+async function pageDashboard(view, token) {
+  view.innerHTML = dashboardSkeleton();
+  let data;
+  try {
+    data = await fetchDashboard();
+  } catch (err) {
+    if (!isCurrent(token)) return;
+    view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load mission control', hint: 'The server may still be starting. Check that freenet-artex serve is running, then retry.' })}</div>`;
+    bindRetry(view, () => renderRoute());
+    return;
+  }
+  if (!isCurrent(token)) return;
+  mergeFeed(data.recent_events);
+  renderDashboard(view, data);
+  let current = data;
+
+  const refresh = async () => {
+    if (!isCurrent(token)) return;
+    try {
+      const d = await fetchDashboard();
+      if (!isCurrent(token)) return;
+      current = d;
+      // Do not reorder the live feed DOM; only merge unknown recent events into state.
+      mergeFeed(d.recent_events);
+      updateDashboardSections(view, d);
+    } catch { /* keep the last good dashboard */ }
+  };
+  dashRefreshFn = refresh;
+
+  const onClick = (e) => {
+    if (e.target.closest('[data-hero-action="new-run"], [data-dash-action="new-run"]')) {
+      e.preventDefault();
+      openCreateRunModal();
+    }
+  };
+  view.addEventListener('click', onClick);
+  const iv = setInterval(() => { if (!document.hidden) refresh(); }, 20000);
+  const onVis = () => { if (!document.hidden) refresh(); };
+  document.addEventListener('visibilitychange', onVis);
+  onLeave(() => {
+    clearInterval(iv);
+    document.removeEventListener('visibilitychange', onVis);
+    view.removeEventListener('click', onClick);
+    if (dashRefreshFn === refresh) dashRefreshFn = null;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Test network console
+// ---------------------------------------------------------------------------
+
+async function pageTestnet(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  view.innerHTML = `${pageHead({
+    kicker: 'LAB ENVIRONMENT',
+    title: 'Test network',
+    sub: 'Spawn an isolated local Freenet network, import real contract WASM, read live state and tail node logs. Attack vectors run against these nodes and every import is verified over WebSocket.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="tn-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/contracts">${icon('box')} Contract library</a>`,
+  })}
+  <section class="panel start-panel reveal" aria-labelledby="tn-start-title">
+    <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('plus')} New network</div><div class="panel-title" id="tn-start-title">Spawn a testnet</div><div class="panel-sub">One gateway plus N peers on loopback, each with an isolated data dir and WebSocket endpoint. Starting is asynchronous — cards update while nodes boot.</div></div></div>
+    <form class="start-form" id="tn-start-form" novalidate>
+      <div class="field"><label class="field-label" for="tn-name">Network name <span class="field-optional">optional</span></label><input class="input" id="tn-name" name="name" type="text" placeholder="calliope-lab" maxlength="60" autocomplete="off"></div>
+      <div class="field"><label class="field-label" for="tn-gateways">Gateways</label><input class="input" id="tn-gateways" name="gateways" type="number" min="1" max="5" step="1" value="1"></div>
+      <div class="field"><label class="field-label" for="tn-peers">Peers</label><input class="input" id="tn-peers" name="peers" type="number" min="0" max="12" step="1" value="2"></div>
+      <div class="field"><label class="field-label" for="tn-binary">Freenet binary <span class="field-optional">optional</span></label><input class="input mono" id="tn-binary" name="binary" type="text" placeholder="stdio → PATH lookup" autocomplete="off" spellcheck="false"></div>
+      <div class="field btn-field"><button class="btn btn-primary" type="submit" id="tn-start-btn">${icon('play')} Spawn network</button></div>
+    </form>
+    <div class="form-error" id="tn-start-error" hidden></div>
+    <div class="tn-tips"><span>${icon('cpu')} 1 gateway + N peers on loopback</span><span>${icon('lock')} Isolated data dirs per node</span><span>${icon('radio')} WebSocket endpoints on localhost</span><span>${icon('archive')} Logs tailed from the drawer</span></div>
+  </section>
+  <div id="tn-list" class="stack"><div class="sk sk-card" style="height:170px"></div><div class="sk sk-card" style="height:170px"></div></div>
+  <section class="panel instances-panel reveal" id="tn-instances-panel"><div class="sk sk-line w-30"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></section>`;
+
+  const listEl = q('#tn-list');
+  const instancesPanel = q('#tn-instances-panel');
+  const form = q('#tn-start-form');
+  const errEl = q('#tn-start-error');
+  let data = { testnets: [], instances: [], contracts: [], loaded: false };
+  let loadSeq = 0;
+  let timer = null;
+  let importOpened = false;
+
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    const fast = data.testnets.some((t) => t.status === 'starting');
+    timer = setTimeout(async () => {
+      if (!isCurrent(token)) return;
+      if (!document.hidden) await load();
+      schedule();
+    }, fast ? 1300 : 8000);
+  }
+
+  function showStartError(message) {
+    errEl.hidden = false;
+    errEl.innerHTML = `<span class="form-error">${icon('alert')} ${esc(message)}</span>`;
+  }
+
+  function renderList() {
+    if (!data.testnets.length) {
+      listEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'network', title: 'No test networks yet', text: 'Spawn a local Freenet network above — one gateway plus N peers on loopback. Then import a contract artifact, read its state and start running attack vectors against it.', inline: false })}</div>`;
+      return;
+    }
+    const sorted = data.testnets.slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    listEl.innerHTML = sorted.map(testnetCardHTML).join('');
+  }
+
+  function nodeCardHTML(t, n) {
+    const alive = !!n.alive;
+    const roleCls = String(n.role || '').toLowerCase().includes('gateway') ? 'role-gateway' : '';
+    const hosted = safeArray(n.hosted);
+    return `<div class="node-card">
+      <div class="node-head"><span class="node-index">#${esc(n.index)}</span><span class="node-role ${roleCls}">${esc(n.role || 'node')}</span><span class="node-alive ${alive ? 'is-alive' : ''}"><span class="dot ${alive ? 'is-live' : (t.status === 'starting' ? 'is-warn' : 'is-idle')}"></span>${alive ? 'alive' : (t.status === 'starting' ? 'booting' : 'down')}</span></div>
+      <div class="node-ws"><span class="node-ws-text" title="${esc(n.ws_url || '')}">${esc(n.ws_url || 'no ws url')}</span>${n.ws_url ? copyBtn(n.ws_url, 'Copy ws url') : ''}</div>
+      <div class="node-meta"><span>port ${esc(n.network_port ?? '—')}</span><span title="${esc(n.data_dir || '')}">${esc(shortId(n.data_dir || 'data', 16))}</span><button class="btn btn-xs btn-ghost" type="button" data-tn-logs="${esc(t.id)}" data-tn-node="${esc(n.index)}" title="Tail this node's log">${icon('terminal')} logs</button></div>
+      <div class="hosted-list">${hosted.length ? hosted.map((h) => `<span class="hosted-chip" title="${esc(h)}">${esc(shortId(h, 14))}</span>`).join('') : '<span class="hosted-none">no hosted instances observed</span>'}</div>
+    </div>`;
+  }
+
+  function testnetCardHTML(t) {
+    const nodes = safeArray(t.nodes);
+    const alive = nodes.filter((n) => n.alive).length;
+    const isStarting = t.status === 'starting';
+    const isActive = t.status === 'running' || t.status === 'starting';
+    const instancesForTn = data.instances.filter((i) => i.testnet_id === t.id);
+    return `<article class="panel tn-card reveal" data-testnet-id="${esc(t.id)}">
+      <div class="tn-head">
+        <div class="tn-title"><div class="tn-icon">${icon('network')}</div><div><div class="tn-name">${esc(t.name || 'testnet')} ${testnetStatusPill(t.status)}</div><div class="tn-meta"><span>${esc(t.id)}</span><span class="sep">·</span><span>${esc(t.gateways)} gateway${t.gateways === 1 ? '' : 's'} / ${esc(t.peers)} peer${t.peers === 1 ? '' : 's'}</span><span class="sep">·</span><span>created ${esc(timeAgo(t.created_at))}</span></div></div></div>
+        <div class="tn-actions">
+          <button class="btn btn-sm btn-secondary" type="button" data-tn-action="import" data-tn-id="${esc(t.id)}">${icon('upload')} Import contract</button>
+          <button class="btn btn-sm btn-secondary" type="button" data-tn-action="smoke" data-tn-id="${esc(t.id)}">${icon('wifi')} Smoke test</button>
+          <button class="btn btn-sm btn-secondary" type="button" data-tn-action="logs" data-tn-id="${esc(t.id)}">${icon('terminal')} Logs</button>
+          <button class="btn btn-sm ${isActive ? 'btn-danger-ghost' : 'btn-secondary'}" type="button" data-tn-action="stop" data-tn-id="${esc(t.id)}">${icon(isActive ? 'stop' : 'trash')} ${isActive ? 'Stop' : 'Remove'}</button>
+        </div>
+      </div>
+      ${t.error ? `<div class="alert alert-error tn-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Startup failed</span>${esc(t.error)}</div></div>` : ''}
+      ${isStarting ? `<div class="tn-progress"><div class="meter is-indeterminate"><span></span></div><div class="tn-progress-text">${spinner()} PROVISIONING NODES — polling until running or failed</div></div>` : ''}
+      <div class="tn-stats">
+        <div class="tn-stat"><div class="tn-stat-label">Nodes</div><div class="tn-stat-value">${nodes.length || (Number(t.gateways) || 0) + (Number(t.peers) || 0)} <span class="muted">· ${alive} alive</span></div></div>
+        <div class="tn-stat"><div class="tn-stat-label">WebSocket endpoints</div><div class="tn-stat-value mono" title="${esc(nodes.map((n) => n.ws_url).join('\n'))}">${nodes.length ? `${nodes.length} ws://` : 'pending'}</div></div>
+        <div class="tn-stat"><div class="tn-stat-label">Binary</div><div class="tn-stat-value mono" title="${esc(t.binary || '')}">${esc(truncate(t.binary || '—', 26))}</div></div>
+        <div class="tn-stat"><div class="tn-stat-label">Instances</div><div class="tn-stat-value">${instancesForTn.length} imported</div></div>
+        <div class="tn-stat"><div class="tn-stat-label">Started</div><div class="tn-stat-value mono">${t.started_at ? esc(timeAgo(t.started_at)) : '—'}</div></div>
+        <div class="tn-stat"><div class="tn-stat-label">Run root</div><div class="tn-stat-value mono">${t.run_root ? `<span title="${esc(t.run_root)}">${esc(shortId(t.run_root, 22))}</span>${copyBtn(t.run_root, 'Copy run root')}` : '<span class="dim">—</span>'}</div></div>
+      </div>
+      <div class="node-grid">${nodes.length
+        ? nodes.slice().sort((a, b) => Number(a.index) - Number(b.index)).map((n) => nodeCardHTML(t, n)).join('')
+        : (isStarting ? '<div class="sk node-skeleton"></div><div class="sk node-skeleton"></div><div class="sk node-skeleton"></div>' : `<div class="hint">${esc(t.status === 'running' ? 'No nodes reported by the server.' : 'Nodes are created when the network starts.')}</div>`)}</div>
+    </article>`;
+  }
+
+  function renderInstances() {
+    if (!instancesPanel) return;
+    const list = data.instances;
+    instancesPanel.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Materialized contracts</div><div class="panel-title">Imported instances <span class="muted" style="font-weight:500;font-size:12px">· ${list.length}</span></div><div class="panel-sub">Each instance is a contract key (code hash + params) imported onto a testnet's nodes. Read live state from a node or remove local records.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/contracts">${icon('box')} Artifacts</a></div></div>
+      ${list.length
+        ? instancesTableHTML(list, data.testnets, { showTestnet: true })
+        : emptyState({ iconName: 'layers', title: 'No instances imported', text: 'Pick a contract artifact and import it onto a running testnet. The Attack Lab can also auto-create its own lab instances.', actions: [{ label: 'Import contract', icon: 'upload', attrs: 'data-inst-import' }, { label: 'Browse contracts', href: '#/contracts', variant: 'btn-secondary', icon: 'box' }], inline: true })}`;
+    bindInstanceActions(instancesPanel, { instances: data.instances, testnets: data.testnets, onChanged: () => { load(); } });
+    const impBtn = instancesPanel.querySelector('[data-inst-import]');
+    if (impBtn) impBtn.addEventListener('click', () => {
+      const tn = data.testnets.find((t) => t.status === 'running');
+      if (tn) openImportModal(tn.id);
+      else toast({ type: 'warning', title: 'No running testnet', message: 'Spawn a testnet first, then import a contract onto its nodes.' });
+    });
+  }
+
+  async function load() {
+    const seq = ++loadSeq;
+    try {
+      const results = await Promise.all([
+        api.get('/api/testnets').catch((e) => { if (!data.loaded) throw e; return data.testnets; }),
+        api.get('/api/instances').catch(() => data.instances),
+        api.get('/api/contracts').catch(() => data.contracts),
+      ]);
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      data = { testnets: safeArray(results[0]), instances: safeArray(results[1]), contracts: safeArray(results[2]), loaded: true };
+      renderList();
+      renderInstances();
+      if (!importOpened && state.route.query.import) {
+        importOpened = true;
+        openImportModal(null, state.route.query.import);
+      }
+      schedule();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      if (!data.loaded) {
+        listEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load test networks', hint: 'The API server may still be starting.' })}</div>`;
+        bindRetry(listEl, () => load());
+      }
+      schedule();
+    }
+  }
+
+  // ---- import modal (closure over data/load) ----
+  function openImportModal(testnetId = null, artifactId = null) {
+    const running = data.testnets.filter((t) => t.status === 'running');
+    const defaultTn = (testnetId && data.testnets.find((t) => t.id === testnetId)) || running[0] || null;
+    const artifacts = data.contracts;
+    const defaultArt = (artifactId && artifacts.find((a) => a.id === artifactId)) || artifacts[0] || null;
+    const tnOptions = data.testnets.length
+      ? data.testnets.map((t) => `<option value="${esc(t.id)}"${defaultTn && t.id === defaultTn.id ? ' selected' : ''}${t.status !== 'running' ? ' disabled' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}${t.status === 'running' ? ` · ${safeArray(t.nodes).length} node${safeArray(t.nodes).length === 1 ? '' : 's'}` : ' (not running)'}</option>`).join('')
+      : '<option value="">No testnets available</option>';
+    openModal({
+      kicker: 'IMPORT CONTRACT',
+      title: 'Materialize on testnet',
+      subtitle: 'PUTs the contract WASM + params + initial state to every node, then GETs it back to verify hosting.',
+      size: 'lg',
+      body: `<form id="import-form" class="stack-sm" novalidate>
+        ${running.length ? '' : `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">No running testnet</span>Start a testnet first, then import a contract onto its nodes. <a href="#/testnet" data-close-modal>Back to testnet</a>.</div></div>`}
+        ${artifacts.length ? '' : `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">No contract artifacts</span><a href="#/contracts" data-close-modal>Register a contract</a> first, then import it here.</div></div>`}
+        <div class="form-grid">
+          <div class="field span-2"><label class="field-label" for="imp-testnet">Target testnet <span class="req">*</span></label><select class="select" id="imp-testnet" name="testnet">${tnOptions}</select></div>
+          <div class="field span-2"><label class="field-label" for="imp-artifact">Contract artifact <span class="req">*</span></label><select class="select" id="imp-artifact" name="artifact">${artifacts.length ? artifacts.map((a) => `<option value="${esc(a.id)}"${defaultArt && a.id === defaultArt.id ? ' selected' : ''}>${esc(a.name)} — ${esc(a.kind)} (${esc(a.source || 'artifact')})</option>`).join('') : '<option value="">No artifacts</option>'}</select><div class="hint" id="imp-artifact-info"></div></div>
+          <div class="field span-2"><label class="field-label" for="imp-name">Instance name <span class="field-optional">optional</span></label><input class="input" id="imp-name" name="name" type="text" placeholder="e.g. calliope-board-lab" maxlength="80" autocomplete="off"></div>
+          <div class="field"><label class="field-label" for="imp-params">Params hex override <span class="field-optional">optional</span></label><textarea class="textarea" id="imp-params" name="params" rows="2" placeholder="Leave blank for artifact defaults" spellcheck="false"></textarea></div>
+          <div class="field"><label class="field-label" for="imp-state">Initial state hex override <span class="field-optional">optional</span></label><textarea class="textarea" id="imp-state" name="state" rows="2" placeholder="Leave blank for artifact default" spellcheck="false"></textarea></div>
+          <div class="span-2"><label class="checkbox"><input type="checkbox" id="imp-all-nodes" checked> Import on all nodes and verify hosting (recommended)</label></div>
+          <div class="span-2" id="imp-error" hidden></div>
+        </div>
+        <div class="hint">Lab vectors normally create their own instances with controlled params. Use this form to materialize a specific artifact for manual probing or runs.</div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Real WASM import can take a moment.</span><button class="btn btn-secondary" type="button" data-imp-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="import-form" id="imp-submit">${icon('upload')} Import contract</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#import-form');
+        const errBox = m.el.querySelector('#imp-error');
+        const info = m.el.querySelector('#imp-artifact-info');
+        const artSel = m.el.querySelector('#imp-artifact');
+        const updateInfo = () => {
+          const a = artifacts.find((x) => x.id === artSel.value);
+          info.innerHTML = a ? `instance <span class="mono">${esc(shortId(a.instance_id_b58 || '—', 22))}</span> · code <span class="mono">${esc(shortId(a.code_hash_hex || '—', 16))}</span> · wasm ${esc(fmtBytes(a.wasm_len || 0))} · params ${fmtNum(a.params_len || 0)} B` : 'Select an artifact to see its contract key.';
+        };
+        artSel.addEventListener('change', updateInfo);
+        updateInfo();
+        m.el.querySelectorAll('[data-close-modal]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); const href = a.getAttribute('href'); m.close(); navigate(href); }));
+        m.el.querySelector('[data-imp-cancel]').addEventListener('click', () => m.close());
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Import failed</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const tnId = m.el.querySelector('#imp-testnet').value;
+          const artId = artSel.value;
+          if (!tnId) { showErr('Select a running testnet. Start one first.'); return; }
+          if (!artId) { showErr('Select a contract artifact.'); return; }
+          const body = { artifact_id: artId, all_nodes: m.el.querySelector('#imp-all-nodes').checked };
+          const name = m.el.querySelector('#imp-name').value.trim();
+          if (name) body.name = name;
+          const params = m.el.querySelector('#imp-params').value.trim();
+          if (params) body.params_hex = params.replace(/\s+/g, '');
+          const st = m.el.querySelector('#imp-state').value.trim();
+          if (st) body.state_hex = st.replace(/\s+/g, '');
+          const submitBtn = m.el.querySelector('#imp-submit');
+          m.setClosable(false);
+          await withBusy(submitBtn, 'Importing on all nodes…', async () => {
+            try {
+              const inst = await api.post(`/api/testnets/${enc(tnId)}/import`, body);
+              toast({ type: 'success', title: 'Contract imported', message: `${inst.name || artId} · ${safeArray(inst.imported_nodes).length} node(s) hosting`, timeout: 5000 });
+              m.close();
+              await load();
+              refreshShell();
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Import failed');
+            }
+          });
+        });
+      },
+    });
+  }
+
+  // ---- smoke test ----
+  async function runSmokeTest(tn) {
+    const modal = openModal({
+      kicker: 'NETWORK DIAGNOSTICS',
+      title: 'Smoke test',
+      subtitle: `${tn.name || tn.id} · connecting to every node over WebSocket`,
+      size: 'md',
+      body: `<div class="evv-loading">${spinner()}<span>Probing ${safeArray(tn.nodes).length} node(s)…</span></div>`,
+      footer: `<button class="btn btn-secondary btn-sm" type="button" data-smoke-close>Close</button>`,
+      onMount: (m) => { m.el.querySelector('[data-smoke-close]')?.addEventListener('click', () => m.close()); },
+    });
+    try {
+      const res = await api.postNoBody(`/api/testnets/${enc(tn.id)}/smoke`);
+      if (!modal || !modal.isOpen()) return;
+      const nodes = safeArray(res && res.nodes);
+      const ok = !!(res && res.ok);
+      const rows = nodes.map((n) => `<div class="smoke-node"><span class="node-index">#${esc(n.index)}</span><span class="node-ws-text" title="${esc(n.ws_url || '')}">${esc(n.ws_url || '—')}</span>${n.connected ? pill('connected', 'green', { dot: true }) : pill('unreachable', 'red', { dot: true })}<span class="smoke-hosted">${safeArray(n.hosted).length ? `${safeArray(n.hosted).length} hosted` : '0 hosted'}</span></div>`).join('');
+      modal.body.innerHTML = `<div class="alert ${ok ? 'alert-success' : 'alert-warn'}" style="margin-bottom:12px">${icon(ok ? 'check' : 'alert')}<div class="alert-body"><span class="alert-title">${ok ? 'All nodes responded' : 'Smoke test finished with issues'}</span>${esc((res && res.detail) || (ok ? 'Every node answered over WebSocket.' : 'One or more nodes did not answer.'))}</div></div>
+        <div class="smoke-nodes">${rows || '<div class="hint">No node results returned.</div>'}</div>`;
+      await load();
+    } catch (err) {
+      if (!modal || !modal.isOpen()) return;
+      modal.body.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Smoke test failed</span>${esc(err.message)}</div></div>`;
+    }
+  }
+
+  // ---- stop / remove testnet ----
+  async function stopTestnet(tn, btn) {
+    const active = tn.status === 'running' || tn.status === 'starting';
+    const ok = await confirmDialog({
+      kicker: active ? 'STOP TESTNET' : 'REMOVE TESTNET',
+      title: active ? `Stop "${tn.name || tn.id}"?` : `Remove "${tn.name || tn.id}"?`,
+      message: active
+        ? 'All local Freenet nodes in this testnet are terminated and the network record is removed. Findings, evidence and run history are kept.'
+        : 'Remove the stopped testnet record. Nothing is running.',
+      confirmLabel: active ? 'Stop network' : 'Remove record',
+      danger: true,
+      note: active ? 'Imported instances on this testnet become unreachable for live state reads.' : '',
+    });
+    if (!ok) return;
+    await withBusy(btn, active ? 'Stopping…' : 'Removing…', async () => {
+      try {
+        await api.del(`/api/testnets/${enc(tn.id)}`);
+        toast({ type: 'success', title: active ? 'Testnet stopped' : 'Testnet removed', message: tn.name || tn.id });
+        await load();
+        refreshShell();
+      } catch (err) {
+        toast({ type: 'error', title: 'Could not stop testnet', message: err.message });
+      }
+    });
+  }
+
+  // ---- logs drawer ----
+  function openLogsDrawer(tn, nodeIndex = 0) {
+    const nodes = safeArray(tn.nodes);
+    let activeNode = nodes.some((n) => Number(n.index) === Number(nodeIndex)) ? Number(nodeIndex) : (nodes[0] ? Number(nodes[0].index) : 0);
+    let lines = 200;
+    let auto = true;
+    let timer = null;
+    let loading = false;
+    let closed = false;
+    const drawer = openDrawer({
+      kicker: 'NODE LOGS',
+      title: `Logs · ${tn.name || tn.id}`,
+      body: `<div class="log-toolbar">
+          <div class="node-tabs" id="log-node-tabs"></div>
+          <span class="spacer"></span>
+          <select class="select filter-select" id="log-lines" aria-label="Number of log lines">${[100, 200, 500, 1000].map((n) => `<option value="${n}"${n === lines ? ' selected' : ''}>${n} lines</option>`).join('')}</select>
+          <label class="checkbox"><input type="checkbox" id="log-auto" ${auto ? 'checked' : ''}> Auto-refresh</label>
+          <button class="btn btn-xs btn-secondary" type="button" id="log-refresh">${icon('refresh')} Tail</button>
+        </div>
+        <div class="log-path" id="log-path">—</div>
+        <pre class="log-view" id="log-view" tabindex="0"><span class="log-empty">Loading logs…</span></pre>`,
+      onClose: () => { closed = true; if (timer) { clearInterval(timer); timer = null; } },
+    });
+    if (!drawer) return;
+    const tabsEl = drawer.el.querySelector('#log-node-tabs');
+    const pre = drawer.el.querySelector('#log-view');
+    const pathEl = drawer.el.querySelector('#log-path');
+    const renderTabs = () => {
+      const list = nodes.length ? nodes.slice().sort((a, b) => Number(a.index) - Number(b.index)) : [{ index: 0, role: 'node', alive: false }];
+      tabsEl.innerHTML = list.map((n) => `<button class="node-tab${Number(n.index) === activeNode ? ' is-active' : ''}" type="button" data-log-node="${esc(n.index)}"><span class="dot ${n.alive ? 'is-live' : 'is-idle'}"></span>#${esc(n.index)} ${esc(n.role || 'node')}</button>`).join('');
+    };
+    const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+    const startTimer = () => { stopTimer(); if (!auto) return; timer = setInterval(() => { if (!document.hidden && !closed && drawer.isOpen()) tail(); }, 2000); };
+    async function tail(scroll = true) {
+      if (loading || closed || !drawer.isOpen()) return;
+      loading = true;
+      try {
+        const res = await api.get(`/api/testnets/${enc(tn.id)}/logs?node=${enc(activeNode)}&lines=${enc(lines)}`);
+        if (closed || !drawer.isOpen()) return;
+        const arr = safeArray(res && res.lines);
+        const text = arr.length ? arr.join('\n') : (res && res.tail ? String(res.tail) : '');
+        pathEl.textContent = res && res.path ? res.path : 'log file path unavailable';
+        pre.innerHTML = text ? esc(text) : `<span class="log-empty">${res && res.exists === false ? 'Log file has not been created yet — the node may still be booting.' : 'No log lines captured yet — the node may still be booting, or freenet is logging to stdout.'}</span>`;
+        if (scroll) pre.scrollTop = pre.scrollHeight;
+      } catch (err) {
+        if (closed || !drawer.isOpen()) return;
+        pathEl.textContent = '—';
+        pre.innerHTML = `<span class="log-empty">Log read failed: ${esc(err.message)}</span>`;
+      } finally {
+        loading = false;
+      }
+    }
+    tabsEl.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-log-node]');
+      if (!b) return;
+      activeNode = Number(b.getAttribute('data-log-node')) || 0;
+      renderTabs();
+      tail();
+    });
+    drawer.el.querySelector('#log-lines').addEventListener('change', (e) => { lines = Number(e.target.value) || 200; tail(); });
+    drawer.el.querySelector('#log-auto').addEventListener('change', (e) => { auto = e.target.checked; if (auto) startTimer(); else stopTimer(); });
+    drawer.el.querySelector('#log-refresh').addEventListener('click', () => tail());
+    renderTabs();
+    tail();
+    startTimer();
+  }
+
+  // ---- bindings ----
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    errEl.hidden = true;
+    const name = q('#tn-name').value.trim();
+    const gateways = Number(q('#tn-gateways').value);
+    const peers = Number(q('#tn-peers').value);
+    const binary = q('#tn-binary').value.trim();
+    if (!Number.isFinite(gateways) || gateways < 1 || gateways > 5 || !Number.isInteger(gateways)) { showStartError('Gateways must be a whole number between 1 and 5.'); return; }
+    if (!Number.isFinite(peers) || peers < 0 || peers > 12 || !Number.isInteger(peers)) { showStartError('Peers must be a whole number between 0 and 12.'); return; }
+    const body = { gateways, peers };
+    if (name) body.name = name;
+    if (binary) body.binary = binary;
+    const btn = q('#tn-start-btn');
+    await withBusy(btn, 'Spawning…', async () => {
+      try {
+        const tn = await api.post('/api/testnets', body);
+        toast({ type: 'success', title: 'Testnet starting', message: `${tn.name || tn.id} — provisioning ${(tn.gateways || gateways) + (tn.peers || peers)} node(s)` });
+        q('#tn-name').value = '';
+        await load();
+        refreshShell();
+      } catch (err) {
+        showStartError(err.message || 'Could not start testnet.');
+        toast({ type: 'error', title: 'Could not start testnet', message: err.message });
+      }
+    });
+  });
+
+  listEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-tn-action], [data-tn-logs]');
+    if (!btn) return;
+    const tid = btn.getAttribute('data-tn-id') || btn.getAttribute('data-tn-logs');
+    const tn = data.testnets.find((t) => t.id === tid);
+    if (!tn) return;
+    if (btn.hasAttribute('data-tn-logs')) { openLogsDrawer(tn, Number(btn.getAttribute('data-tn-node')) || 0); return; }
+    const action = btn.getAttribute('data-tn-action');
+    if (action === 'import') openImportModal(tn.id);
+    else if (action === 'smoke') runSmokeTest(tn);
+    else if (action === 'logs') openLogsDrawer(tn, 0);
+    else if (action === 'stop') stopTestnet(tn, btn);
+  });
+
+  q('#tn-refresh-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    await withBusy(btn, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+
+  const reloadSoon = debounce(() => { if (isCurrent(token)) load(); }, 500);
+  state.pageEventHandler = (ev) => {
+    if (ev.kind === 'testnet' || ev.kind === 'log' || ev.kind === 'instance' || ev.kind === 'contract') reloadSoon();
+  };
+  onLeave(() => {
+    if (timer) clearTimeout(timer);
+    reloadSoon.cancel();
+  });
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 6c. Contracts library
+// ---------------------------------------------------------------------------
+
+async function pageContracts(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  view.innerHTML = `${pageHead({
+    kicker: 'CONTRACT LIBRARY',
+    title: 'Contracts & artifacts',
+    sub: 'Real Calliope and Radica WASM presets plus anything you register. Every artifact exposes its contract key (code hash + params) so it can be materialized on a testnet and attacked by matching vectors.',
+    actions: `<button class="btn btn-sm btn-primary" type="button" id="ct-register-btn">${icon('plus')} Register contract</button><button class="btn btn-sm btn-secondary" type="button" id="ct-refresh-btn">${icon('refresh')} Refresh</button>`,
+  })}
+  <div id="ct-list"><div class="sk-grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">${Array.from({ length: 4 }, () => '<div class="sk sk-card" style="height:330px;border-radius:16px"></div>').join('')}</div></div>
+  <section class="panel instances-panel reveal" id="ct-instances"><div class="sk sk-line w-30"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></section>`;
+
+  let data = { artifacts: [], instances: [], testnets: [] };
+  let loadSeq = 0;
+
+  function artifactCardHTML(a) {
+    const src = String(a.source || 'registered').toLowerCase();
+    const isPreset = src.includes('preset') || src.includes('builtin') || src.includes('built-in');
+    const stateLen = a.default_state_len || (a.default_state_hex ? Math.floor(a.default_state_hex.length / 2) : 0);
+    const stateVal = a.default_state_hex
+      ? `<span class="mono" title="${esc(a.default_state_hex)}">${esc(shortId(a.default_state_hex, 26))}</span>`
+      : (a.default_state_path ? `<span class="mono" title="${esc(a.default_state_path)}">${esc(truncate(a.default_state_path, 28))}</span>` : '<span class="dim">empty</span>');
+    return `<article class="panel artifact-card reveal">
+      <div class="artifact-top"><span class="artifact-kind">${icon('box')} ${esc(a.kind || 'contract')}</span><span class="source-tag ${isPreset ? 'is-preset' : ''}">${esc(a.source || 'registered')}</span></div>
+      <h2 class="artifact-name">${esc(a.name || a.id)}</h2>
+      <p class="artifact-desc">${esc(a.description || 'No description recorded for this artifact.')}</p>
+      <div class="artifact-kv kv">
+        <div class="kv-row"><span class="kv-key">Artifact ID</span><span class="kv-val mono">${esc(a.id)} ${copyBtn(a.id, 'Copy artifact id')}</span></div>
+        <div class="kv-row"><span class="kv-key">Instance ID</span><span class="kv-val">${hashCopy(a.instance_id_b58 || '', shortId(a.instance_id_b58 || '', 20))}</span></div>
+        <div class="kv-row"><span class="kv-key">Code hash</span><span class="kv-val">${hashCopy(a.code_hash_hex || '', shortId(a.code_hash_hex || '', 20))}</span></div>
+        <div class="kv-row"><span class="kv-key">Params / WASM</span><span class="kv-val mono">${fmtNum(a.params_len || 0)} B / ${esc(fmtBytes(a.wasm_len || 0))}</span></div>
+        <div class="kv-row"><span class="kv-key">Default state</span><span class="kv-val">${stateVal}${stateLen ? ` <span class="tag">${fmtNum(stateLen)} B</span>` : ''}</span></div>
+        <div class="kv-row"><span class="kv-key">Registered</span><span class="kv-val">${esc(fmtDateTime(a.created_at))}</span></div>
+      </div>
+      <div class="artifact-actions">
+        <a class="btn btn-sm btn-primary" href="#/testnet?import=${enc(a.id)}" title="Open the testnet console with this artifact preselected for import">${icon('upload')} Import to testnet</a>
+        <button class="btn btn-sm btn-secondary" type="button" data-artifact-info="${esc(a.id)}">${icon('code')} WASM & state</button>
+        <a class="btn btn-sm btn-ghost icon-only" href="/api/contracts/${enc(a.id)}/wasm" target="_blank" rel="noopener" title="Download raw WASM" aria-label="Download raw WASM">${icon('download')}</a>
+      </div>
+    </article>`;
+  }
+
+  function renderArtifacts() {
+    const listEl = q('#ct-list');
+    if (!listEl) return;
+    if (!data.artifacts.length) {
+      listEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'box', title: 'No contract artifacts', text: 'Register a real WASM artifact from a built-in preset, a filesystem path or base64 to start importing and attacking contracts.', actions: [{ label: 'Register contract', icon: 'plus', attrs: 'data-ct-register' }] })}</div>`;
+      const b = listEl.querySelector('[data-ct-register]');
+      if (b) b.addEventListener('click', openRegisterModal);
+      return;
+    }
+    listEl.innerHTML = `<div class="artifact-grid">${data.artifacts.map(artifactCardHTML).join('')}</div>`;
+    listEl.querySelectorAll('[data-artifact-info]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a = data.artifacts.find((x) => x.id === btn.getAttribute('data-artifact-info'));
+        if (a) openArtifactInfoModal(a);
+      });
+    });
+  }
+
+  function renderInstances() {
+    const panel = q('#ct-instances');
+    if (!panel) return;
+    panel.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('layers')} Materialized contracts</div><div class="panel-title">Instances <span class="muted" style="font-weight:500;font-size:12px">· ${data.instances.length}</span></div><div class="panel-sub">Contract keys imported onto a testnet. Manage them here or on the Test network page.</div></div><div class="panel-actions"><a class="btn btn-sm btn-secondary" href="#/testnet">${icon('network')} Test network</a></div></div>
+      ${data.instances.length
+        ? instancesTableHTML(data.instances, data.testnets, { showTestnet: true })
+        : emptyState({ iconName: 'layers', title: 'Nothing materialized yet', text: 'Import one of the artifacts above onto a running testnet — or let the Attack Lab auto-create its own lab instance.', actions: [{ label: 'Open test network', href: '#/testnet', variant: 'btn-secondary', icon: 'network' }], inline: true })}`;
+    bindInstanceActions(panel, { instances: data.instances, testnets: data.testnets, onChanged: () => { load(); } });
+  }
+
+  async function load() {
+    const seq = ++loadSeq;
+    try {
+      const [artifacts, instances, testnets] = await Promise.all([
+        api.get('/api/contracts'),
+        api.get('/api/instances').catch(() => []),
+        api.get('/api/testnets').catch(() => []),
+      ]);
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      data = { artifacts: safeArray(artifacts), instances: safeArray(instances), testnets: safeArray(testnets) };
+      renderArtifacts();
+      renderInstances();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      q('#ct-list').innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load contract artifacts', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(q('#ct-list'), () => load());
+      q('#ct-instances').innerHTML = '';
+    }
+  }
+
+  function openArtifactInfoModal(a) {
+    const stateLen = a.default_state_len || (a.default_state_hex ? Math.floor(a.default_state_hex.length / 2) : 0);
+    const kvRows = [
+      ['Artifact ID', a.id, true],
+      ['Name', a.name || '—', false],
+      ['Kind', a.kind || '—', true],
+      ['Source', a.source || '—', false],
+      ['WASM path', a.wasm_path || '—', true],
+      ['WASM SHA-256', a.wasm_sha256 || '—', true],
+      ['WASM length', `${fmtNum(a.wasm_len || 0)} bytes`, false],
+      ['Code hash (hex)', a.code_hash_hex || '—', true],
+      ['Code hash (base58)', a.code_hash_b58 || '—', true],
+      ['Params length', `${fmtNum(a.params_len || 0)} bytes`, false],
+      ['Instance ID (base58)', a.instance_id_b58 || '—', true],
+      ['Instance ID (hex)', a.instance_id_hex || '—', true],
+      ['Default state length', `${fmtNum(stateLen)} bytes`, false],
+      ['Default state path', a.default_state_path || '—', true],
+      ['Registered', fmtDateTime(a.created_at, true), false],
+    ];
+    const kvHtml = kvRows.map(([k, v, mono]) => `<div class="kv-row"><span class="kv-key">${esc(k)}</span><span class="kv-val ${mono ? 'mono' : ''}">${esc(v)}${mono && v && v !== '—' ? ' ' + copyBtn(String(v), 'Copy ' + k) : ''}</span></div>`).join('');
+    openModal({
+      kicker: 'CONTRACT ARTIFACT',
+      title: a.name || a.id,
+      subtitle: `${a.kind || 'contract'} · ${a.source || 'registered'} · ${fmtBytes(a.wasm_len || 0)} WASM`,
+      size: 'lg',
+      body: `<div class="kv" style="margin-bottom:13px">${kvHtml}</div>
+        ${a.params_hex ? `<div class="detail-block-title">${icon('hash')} Params hex</div><pre class="code" style="margin-bottom:12px">${esc(a.params_hex.length > 2000 ? a.params_hex.slice(0, 2000) + '\n… truncated' : a.params_hex)}</pre>` : ''}
+        ${a.default_state_hex ? `<div class="detail-block-title">${icon('database')} Default state hex ${stateLen ? `(${fmtNum(stateLen)} bytes)` : ''}</div><pre class="code" style="margin-bottom:12px">${esc(a.default_state_hex.length > 2000 ? a.default_state_hex.slice(0, 2000) + '\n… truncated' : a.default_state_hex)}</pre>` : ''}
+        ${a.description ? `<div class="detail-block-title">${icon('file')} Description</div><p class="prose-block" style="margin-bottom:12px">${esc(a.description)}</p>` : ''}
+        <details class="detail-json"><summary>${icon('chevron-right')} Raw artifact JSON</summary><pre class="code">${esc(safeJson(a))}</pre></details>`,
+      footer: `<a class="btn btn-sm btn-secondary" href="/api/contracts/${enc(a.id)}/wasm" target="_blank" rel="noopener">${icon('download')} Raw WASM</a><a class="btn btn-sm btn-primary" href="#/testnet?import=${enc(a.id)}">${icon('upload')} Import to testnet</a><button class="btn btn-sm btn-ghost" type="button" data-art-close>Close</button>`,
+      onMount: (m) => { m.el.querySelector('[data-art-close]')?.addEventListener('click', () => m.close()); },
+    });
+  }
+
+  // ---- register modal (closure over load) ----
+  function openRegisterModal() {
+    const presets = data.artifacts;
+    openModal({
+      kicker: 'CONTRACT LIBRARY',
+      title: 'Register contract artifact',
+      subtitle: 'Add a real WASM artifact from a built-in preset, a filesystem path or raw base64. It becomes importable on any testnet and attackable by matching vectors.',
+      size: 'lg',
+      body: `<form id="reg-form" class="stack-sm" novalidate>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="reg-name">Name <span class="req">*</span></label><input class="input" id="reg-name" name="name" type="text" placeholder="e.g. Calliope Board — Lab Clone" maxlength="80" autocomplete="off"></div>
+          <div class="field"><label class="field-label" for="reg-kind">Kind <span class="req">*</span></label><input class="input mono" id="reg-kind" name="kind" type="text" list="reg-kinds" placeholder="calliope_board" autocomplete="off" spellcheck="false"><datalist id="reg-kinds"><option value="calliope_board"></option><option value="calliope_thread"></option><option value="calliope_web"></option><option value="freepic_blob"></option><option value="radica_feed"></option><option value="radica_log"></option><option value="radica_media"></option><option value="lab"></option><option value="custom"></option></datalist></div>
+          <div class="field span-2"><label class="field-label" for="reg-desc">Description <span class="field-optional">optional</span></label><textarea class="textarea" id="reg-desc" name="description" rows="2" placeholder="What is this contract and what should vectors target?" spellcheck="false"></textarea></div>
+        </div>
+        <div class="form-grid">
+          <div class="span-2">
+            <div class="field-label" style="margin-bottom:6px">WASM source</div>
+            <div class="segmented" role="radiogroup" aria-label="WASM source type">
+              <label class="seg-opt"><input type="radio" name="reg-mode" value="preset" checked><span>${icon('box')} Built-in preset</span></label>
+              <label class="seg-opt"><input type="radio" name="reg-mode" value="wasm_path"><span>${icon('folder')} WASM path</span></label>
+              <label class="seg-opt"><input type="radio" name="reg-mode" value="wasm_base64"><span>${icon('code')} Base64</span></label>
+            </div>
+          </div>
+          <div class="field span-2" data-reg-pane="preset"><label class="field-label" for="reg-preset">Preset artifact <span class="req">*</span></label><select class="select" id="reg-preset">${presets.length ? presets.map((a) => `<option value="${esc(a.id)}">${esc(a.name)} — ${esc(a.kind)}</option>`).join('') : '<option value="">No artifacts available</option>'}</select><p class="hint">Re-materializes the preset's WASM under the name, kind and params you give here. Default params/state are copied unless overridden below.</p></div>
+          <div class="field span-2" data-reg-pane="wasm_path" hidden><label class="field-label" for="reg-wasm-path">WASM file path <span class="req">*</span></label><input class="input mono" id="reg-wasm-path" type="text" placeholder="/absolute/path/to/contract.wasm" autocomplete="off" spellcheck="false"><p class="hint">Absolute path on the server host. The server copies the module into its artifact store.</p></div>
+          <div class="field span-2" data-reg-pane="wasm_base64" hidden><label class="field-label" for="reg-wasm-b64">WASM base64 <span class="req">*</span></label><textarea class="textarea" id="reg-wasm-b64" rows="4" placeholder="AGFzbQEAAAA…" spellcheck="false"></textarea><p class="hint">Base64-encoded WASM module bytes. Keep payloads reasonable — the UI is not a file uploader.</p></div>
+          <div class="field"><label class="field-label" for="reg-params">Params hex <span class="field-optional">optional</span></label><textarea class="textarea" id="reg-params" rows="2" placeholder="Defaults to preset params (or empty)" spellcheck="false"></textarea></div>
+          <div class="field"><label class="field-label" for="reg-state">Initial state hex <span class="field-optional">optional</span></label><textarea class="textarea" id="reg-state" rows="2" placeholder="Defaults to preset state (or empty)" spellcheck="false"></textarea></div>
+          <div class="field span-2"><label class="field-label" for="reg-state-path">Default state path <span class="field-optional">optional</span></label><input class="input mono" id="reg-state-path" type="text" placeholder="/absolute/path/to/initial.state" autocomplete="off" spellcheck="false"></div>
+          <div class="span-2" id="reg-error" hidden></div>
+        </div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Registration computes the code hash, instance id and WASM metadata server-side.</span><button class="btn btn-secondary" type="button" data-reg-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="reg-form" id="reg-submit">${icon('plus')} Register artifact</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#reg-form');
+        const errBox = m.el.querySelector('#reg-error');
+        const panes = m.el.querySelectorAll('[data-reg-pane]');
+        const syncPanes = () => {
+          const mode = m.el.querySelector('input[name="reg-mode"]:checked')?.value || 'preset';
+          panes.forEach((p) => { p.hidden = p.getAttribute('data-reg-pane') !== mode; });
+        };
+        m.el.querySelectorAll('input[name="reg-mode"]').forEach((r) => r.addEventListener('change', syncPanes));
+        syncPanes();
+        m.el.querySelector('[data-reg-cancel]')?.addEventListener('click', () => m.close());
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Registration failed</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const name = m.el.querySelector('#reg-name').value.trim();
+          const kind = m.el.querySelector('#reg-kind').value.trim();
+          const description = m.el.querySelector('#reg-desc').value.trim();
+          const mode = m.el.querySelector('input[name="reg-mode"]:checked')?.value || 'preset';
+          if (!name) { showErr('Name is required.'); return; }
+          if (!kind) { showErr('Kind is required (for example calliope_board).'); return; }
+          const body = { name, kind, description };
+          if (mode === 'preset') {
+            const preset = m.el.querySelector('#reg-preset').value;
+            if (!preset) { showErr('Select a preset artifact, or switch to a WASM path / base64 source.'); return; }
+            body.preset = preset;
+          } else if (mode === 'wasm_path') {
+            const p = m.el.querySelector('#reg-wasm-path').value.trim();
+            if (!p) { showErr('WASM file path is required for this source mode.'); return; }
+            body.wasm_path = p;
+          } else {
+            const b = m.el.querySelector('#reg-wasm-b64').value.trim();
+            if (!b) { showErr('WASM base64 is required for this source mode.'); return; }
+            body.wasm_base64 = b.replace(/\s+/g, '');
+          }
+          const params = m.el.querySelector('#reg-params').value.trim();
+          if (params) body.params_hex = params.replace(/\s+/g, '');
+          const state = m.el.querySelector('#reg-state').value.trim();
+          if (state) body.state_hex = state.replace(/\s+/g, '');
+          const statePath = m.el.querySelector('#reg-state-path').value.trim();
+          if (statePath) body.default_state_path = statePath;
+          const btn = m.el.querySelector('#reg-submit');
+          m.setClosable(false);
+          await withBusy(btn, 'Registering…', async () => {
+            try {
+              const art = await api.post('/api/contracts', body);
+              toast({ type: 'success', title: 'Contract artifact registered', message: `${art.name || name} · ${art.kind || kind}`, timeout: 5000 });
+              m.close();
+              await load();
+              refreshShell();
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Registration failed');
+            }
+          });
+        });
+      },
+    });
+  }
+
+  q('#ct-register-btn')?.addEventListener('click', openRegisterModal);
+  q('#ct-refresh-btn')?.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 6d. Attack lab (vectors)
+// ---------------------------------------------------------------------------
+
+const VECTOR_MODES = [
+  { value: 'all', label: 'All vectors' },
+  { value: 'implemented', label: 'Implemented only' },
+  { value: 'proven', label: 'Proven only' },
+  { value: 'unproven', label: 'Not yet proven' },
+];
+
+async function pageVectors(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const initMode = VECTOR_MODES.some((m) => m.value === state.route.query.filter) ? state.route.query.filter : 'all';
+  const filters = { q: state.route.query.q || '', cls: state.route.query.class || 'all', mode: initMode };
+  let all = [];
+  let classChips = [];
+
+  view.innerHTML = `${pageHead({
+    kicker: 'ATTACK LAB',
+    title: 'Exploit vector catalog',
+    sub: 'Each vector is a concrete, oracle-checked attack against real Freenet contracts — not a fuzzer. Run one synchronously or sweep every compatible vector through the agent pipeline.',
+    actions: `<button class="btn btn-sm btn-primary" type="button" id="vec-run-all">${icon('play')} <span id="vec-run-all-label">Run all compatible</span></button><button class="btn btn-sm btn-secondary" type="button" id="vec-refresh-btn">${icon('refresh')} Refresh</button>`,
+  })}
+  <div class="vec-toolbar reveal" id="vec-toolbar">
+    <div class="vec-toolbar-row">
+      <div class="chips-scroll" id="vec-class-chips" role="group" aria-label="Filter by vector class"></div>
+    </div>
+    <div class="vec-toolbar-row">
+      <div class="filter-search">${icon('search')}<input class="input" id="vec-search" type="search" placeholder="Search code, name, target, tag…" aria-label="Search vectors" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+      <select class="select filter-select" id="vec-mode" aria-label="Filter by status">${VECTOR_MODES.map((m) => `<option value="${m.value}"${m.value === filters.mode ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select>
+      <span class="result-count" id="vec-count" aria-live="polite">loading…</span>
+    </div>
+  </div>
+  <div id="vec-result-slot"></div>
+  <div id="vec-list" class="vec-list"><div class="sk sk-card" style="height:170px;border-radius:18px"></div><div class="sk sk-card" style="height:170px;border-radius:18px"></div><div class="sk sk-card" style="height:170px;border-radius:18px"></div></div>`;
+
+  const listEl = q('#vec-list');
+  const chipsEl = q('#vec-class-chips');
+  const searchInput = q('#vec-search');
+  const modeSel = q('#vec-mode');
+  const countEl = q('#vec-count');
+
+  function filteredVectors() {
+    const needle = filters.q.trim().toLowerCase();
+    const parts = needle.split(/\s+/).filter(Boolean);
+    return all.filter((v) => {
+      if (filters.cls !== 'all' && v.class !== filters.cls) return false;
+      if (filters.mode === 'implemented' && !v.implemented) return false;
+      if (filters.mode === 'proven' && !v.proven) return false;
+      if (filters.mode === 'unproven' && v.proven) return false;
+      if (!parts.length) return true;
+      const hay = [v.id, v.code, v.name, v.summary, v.description, v.skill, ...(v.tags || []), ...(v.targets || [])].join(' ').toLowerCase();
+      return parts.every((p) => hay.includes(p));
+    });
+  }
+
+  function renderClassChips() {
+    const counts = new Map();
+    for (const v of all) counts.set(v.class, (counts.get(v.class) || 0) + 1);
+    const keys = Object.keys(CLASS_META).filter((k) => counts.has(k));
+    for (const k of counts.keys()) if (!keys.includes(k)) keys.push(k);
+    classChips = [{ key: 'all', label: 'All classes', count: all.length, meta: null }].concat(keys.map((k) => ({ key: k, label: (CLASS_META[k] || { label: classLabel(k) }).label, count: counts.get(k), meta: CLASS_META[k] || null })));
+    chipsEl.innerHTML = classChips.map((c) => `<button class="chip${filters.cls === c.key ? ' is-active' : ''}" type="button" data-vec-class="${esc(c.key)}" aria-pressed="${filters.cls === c.key}">${c.meta ? `<span class="cov-code cc-${c.meta.tone}" style="width:16px;height:16px;font-size:8px;border-radius:4px">${esc(c.meta.code)}</span>` : ''}<span>${esc(c.label)}</span><span class="chip-count">${c.count}</span></button>`).join('');
+  }
+
+  function vectorCardHTML(v) {
+    const sev = SEVERITIES.includes(v.severity) ? v.severity : 'info';
+    const skills = v.skill ? `#/skills/${enc(v.skill)}` : '';
+    return `<article class="vec-card sev-${sev}${v.proven ? ' is-proven' : ''}" data-vector-id="${esc(v.id)}">
+      <div class="vec-side" aria-hidden="true"></div>
+      <div class="vec-main">
+        <div class="vec-head">
+          <div class="vec-head-main">
+            <div class="vec-chips">${sevBadge(v.severity)} ${classChip(v.class)} <span class="code-chip">${esc(v.code || v.id)}</span> ${v.implemented ? pill('implemented', 'green', { dot: true }) : pill('planned', 'gray', { dot: true })} ${v.proven ? pill('proven', 'cyan', { iconName: 'check' }) : ''} ${v.destructive ? pill('state-write', 'amber', { iconName: 'zap' }) : ''}</div>
+            <h2 class="vec-title">${esc(v.name || v.id)}</h2>
+            <p class="vec-summary">${esc(v.summary || 'No summary recorded.')}</p>
+            <div class="vec-targets"><span>targets</span>${safeArray(v.targets).map((t) => `<span class="target-chip">${esc(t)}</span>`).join('') || '<span class="target-chip">any</span>'}<span class="mono" style="margin-left:4px;color:var(--dim);font-size:8.5px">${esc(v.id)}</span></div>
+          </div>
+          <div class="vec-actions">
+            ${skills ? `<a class="btn btn-sm btn-secondary" href="${skills}" title="Open the playbook for this vector">${icon('book')} Playbook</a>` : ''}
+            <button class="btn btn-sm btn-primary" type="button" data-vec-run="${esc(v.id)}" ${v.implemented ? '' : 'disabled title="Catalogued but not implemented yet"'}>${icon('play')} Run</button>
+          </div>
+        </div>
+        <div class="vec-foot">
+          <div class="vec-stats">
+            <span>${icon('shield')} ${fmtNum(v.findings || 0)} finding${v.findings === 1 ? '' : 's'}</span>
+            <span>${icon('activity')} ${fmtNum(v.runs || 0)} run${v.runs === 1 ? '' : 's'}</span>
+            <span>${icon('clock')} ${v.last_run ? `last ${esc(timeAgo(v.last_run))}` : 'never run'}</span>
+          </div>
+          <span class="spacer"></span>
+          ${v.destructive ? `<span class="vec-stats" title="This vector writes contract state; the autonomy policy may gate it.">${icon('lock')} state-mutating</span>` : ''}
+        </div>
+        <details class="vec-details">
+          <summary><span class="chev">${icon('chevron-right')}</span> Preconditions, exploit steps &amp; references</summary>
+          <div class="vec-details-body">
+            ${v.description ? `<p class="vec-desc">${esc(v.description)}</p>` : ''}
+            <div class="detail-cols">
+              <div><div class="detail-block-title">${icon('flag')} Preconditions</div>${safeArray(v.preconditions).length ? `<ul class="bullet-list">${v.preconditions.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : '<div class="hint">No preconditions recorded.</div>'}</div>
+              <div><div class="detail-block-title">${icon('terminal')} Exploit steps</div>${safeArray(v.steps).length ? `<ol class="step-list">${v.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : '<div class="hint">No steps recorded.</div>'}</div>
+            </div>
+            ${(safeArray(v.tags).length || safeArray(v.references).length) ? `<div class="cluster" style="align-items:flex-start;gap:14px">
+              <div style="flex:1;min-width:160px"><div class="detail-block-title">${icon('hash')} Tags</div><div class="cluster">${safeArray(v.tags).map((t) => `<span class="tag">${esc(t)}</span>`).join('') || '<span class="dim">—</span>'}</div></div>
+              <div style="flex:2;min-width:220px"><div class="detail-block-title">${icon('link')} References</div><div class="vec-refs">${safeArray(v.references).map((r) => { const safe = /^https?:\/\//i.test(String(r)) ? String(r) : null; return safe ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(safe)}</a>` : `<span>${esc(r)}</span>`; }).join('') || '<span class="dim">—</span>'}</div></div>
+            </div>` : ''}
+          </div>
+        </details>
+      </div>
+    </article>`;
+  }
+
+  function updateRunAllLabel() {
+    const pool = all.filter((v) => v.implemented && (filters.cls === 'all' || v.class === filters.cls));
+    const label = q('#vec-run-all-label');
+    if (label) label.textContent = pool.length ? `Run all compatible (${pool.length})` : 'Run all compatible';
+  }
+
+  function renderList() {
+    const items = filteredVectors();
+    countEl.textContent = `${items.length} of ${all.length} vector${all.length === 1 ? '' : 's'}`;
+    updateRunAllLabel();
+    if (!all.length) {
+      listEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'crosshair', title: 'Vector catalog is empty', text: 'The server returned no vectors. Check that the built-in catalog seeded correctly, then refresh.', inline: true })}</div>`;
+      return;
+    }
+    if (!items.length) {
+      listEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No vectors match these filters', text: 'Try a broader search, a different class, or clear the filters to see the full catalog.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-vec-clear' }], inline: true })}</div>`;
+      return;
+    }
+    listEl.innerHTML = items.map(vectorCardHTML).join('');
+  }
+
+  function renderResultBanner() {
+    const slot = q('#vec-result-slot');
+    if (!slot) return;
+    const lr = state.lastVectorResult;
+    if (!lr) { slot.innerHTML = ''; return; }
+    const { vector, res } = lr;
+    const finding = res && res.finding;
+    const result = res && res.result;
+    const proven = !!(finding || (result && result.proven));
+    const runId = res && res.run && res.run.id;
+    const obs = [];
+    const fd = asObject(finding && finding.details);
+    const fr = asObject(fd.result);
+    for (const o of [...safeArray(result && result.observations), ...safeArray(fr.observations), ...safeArray(fd.observations)]) if (!obs.includes(o)) obs.push(o);
+    slot.innerHTML = `<div class="result-banner ${proven ? 'is-proven' : 'is-safe'} reveal">
+      <div class="result-banner-icon">${icon(proven ? 'alert' : 'check')}</div>
+      <div class="result-banner-body">
+        <div class="result-banner-title">${proven ? 'Exploit proven' : 'Not proven — control held'} <span class="code-chip">${esc(vector.code || vector.id)}</span> ${finding ? findingStatusPill(finding.status) : ''} <span class="muted" style="font-weight:400;font-size:11.5px">${esc(vector.name || '')}</span></div>
+        <div class="result-banner-text">${esc((result && result.summary) || (finding && finding.summary) || (res && res.run && res.run.summary) || 'Vector run finished. Open the finding or run for full detail.')}</div>
+        ${obs.length ? `<ul class="result-obs">${obs.slice(0, 5).map((o) => `<li>${esc(o)}</li>`).join('')}</ul>` : ''}
+        <div class="result-banner-actions">
+          ${finding ? `<a class="btn btn-xs btn-primary" href="#/findings/${enc(finding.id)}">${icon('shield')} Open finding</a>` : ''}
+          ${runId ? `<a class="btn btn-xs btn-secondary" href="#/runs/${enc(runId)}">${icon('activity')} View run</a>` : ''}
+          ${vector.skill ? `<a class="btn btn-xs btn-ghost" href="#/skills/${enc(vector.skill)}">${icon('book')} Playbook</a>` : ''}
+          <button class="btn btn-xs btn-ghost" type="button" data-vec-banner-dismiss>Dismiss</button>
+        </div>
+      </div>
+    </div>`;
+    slot.querySelector('[data-vec-banner-dismiss]')?.addEventListener('click', () => { state.lastVectorResult = null; renderResultBanner(); });
+  }
+
+  async function loadVectors() {
+    try {
+      const vectors = await api.get('/api/vectors');
+      if (!isCurrent(token)) return;
+      all = safeArray(vectors);
+      if (filters.cls !== 'all' && !all.some((v) => v.class === filters.cls)) filters.cls = 'all';
+      renderClassChips();
+      renderList();
+      renderResultBanner();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      all = [];
+      listEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load the vector catalog', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(listEl, () => loadVectors());
+      countEl.textContent = '—';
+    }
+  }
+
+  // bindings
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-vec-class]');
+    if (!btn) return;
+    filters.cls = btn.getAttribute('data-vec-class') || 'all';
+    renderClassChips();
+    renderList();
+  });
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderList(); }, 120));
+  modeSel.addEventListener('change', () => { filters.mode = modeSel.value; renderList(); });
+  listEl.addEventListener('click', (e) => {
+    const runBtn = e.target.closest('[data-vec-run]');
+    if (runBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const v = all.find((x) => x.id === runBtn.getAttribute('data-vec-run'));
+      if (v) openVectorRunModal(v, { onDone: (res) => { state.lastVectorResult = { vector: v, res, at: Date.now() }; renderResultBanner(); loadVectors(); } });
+      return;
+    }
+    const clear = e.target.closest('[data-vec-clear]');
+    if (clear) {
+      filters.q = ''; filters.cls = 'all'; filters.mode = 'all';
+      searchInput.value = ''; modeSel.value = 'all';
+      renderClassChips(); renderList();
+    }
+  });
+  q('#vec-run-all').addEventListener('click', () => {
+    const pool = all.filter((v) => v.implemented && (filters.cls === 'all' || v.class === filters.cls));
+    if (!pool.length) {
+      toast({ type: 'warning', title: 'No compatible vectors', message: filters.cls === 'all' ? 'The catalog has no implemented vectors yet.' : `No implemented vectors in ${classLabel(filters.cls)}.` });
+      return;
+    }
+    openCreateRunModal({
+      vectorIds: pool.map((v) => v.id),
+      goal: `Prove all compatible vectors${filters.cls !== 'all' ? ` (${classLabel(filters.cls)})` : ''}`,
+      bulk: true,
+    });
+  });
+  q('#vec-refresh-btn').addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await loadVectors(); refreshShell(); });
+  });
+
+  state.pageEventHandler = (ev) => {
+    if (ev.kind === 'finding' || ev.kind === 'run' || ev.kind === 'agent_event') {
+      loadVectorsSoon();
+    }
+  };
+  const loadVectorsSoon = debounce(() => { if (isCurrent(token)) loadVectors(); }, 1200);
+  onLeave(() => loadVectorsSoon.cancel());
+
+  await loadVectors();
+}
+
+
+// ---------------------------------------------------------------------------
+// 6e. Vector run modal (Attack Lab → POST /api/vectors/:id/run)
+// ---------------------------------------------------------------------------
+
+function openVectorRunModal(vector, opts = {}) {
+  Promise.all([
+    api.get('/api/testnets').catch(() => []),
+    api.get('/api/instances').catch(() => []),
+  ]).then(([tns, insts]) => {
+    const testnets = safeArray(tns);
+    const instances = safeArray(insts);
+    const running = testnets.filter((t) => t.status === 'running');
+    const defaultTn = running[0] || null;
+    const modal = openModal({
+      kicker: 'ATTACK LAB // VECTOR RUN',
+      title: vector.name || vector.id,
+      subtitle: `${vector.code || vector.id} · ${classLabel(vector.class)} · ${(SEV_META[vector.severity] || SEV_META.info).label}${vector.destructive ? ' · state-mutating' : ''}`,
+      size: 'lg',
+      body: `<form id="vector-run-form" class="stack-sm" novalidate>
+        <div class="alert alert-info">${icon('info')}<div class="alert-body"><span class="alert-title">${esc(vector.summary || vector.name || vector.id)}</span>${esc(vector.description ? truncate(vector.description, 260) : 'Runs on live testnet nodes, records evidence and returns the finding when finished.')}</div></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="vr-testnet">Target testnet</label><select class="select" id="vr-testnet">
+            <option value="">Auto — first running testnet</option>
+            ${testnets.map((t) => `<option value="${esc(t.id)}"${defaultTn && t.id === defaultTn.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}${t.status === 'running' ? ` · ${safeArray(t.nodes).length} node(s)` : ' (not running)'}</option>`).join('')}
+          </select>${defaultTn ? '' : `<p class="hint" style="color:var(--amber)">No running testnet detected. <a href="#/testnet" data-vr-goto-testnet>Start one first</a> if the vector needs live nodes.</p>`}</div>
+          <div class="field"><label class="field-label" for="vr-instance">Target instance</label><select class="select" id="vr-instance">
+            <option value="">Auto — create a fresh preset instance</option>
+            ${instances.map((i) => `<option value="${esc(i.id)}">${esc(i.name || i.id)} · ${esc(i.kind || 'contract')}</option>`).join('')}
+          </select><p class="hint">Leave on Auto to let the vector create and import its own lab instance with controlled params.</p></div>
+          <div class="field"><label class="field-label" for="vr-node">Node index <span class="field-optional">optional</span></label><input class="input mono" id="vr-node" type="number" min="0" max="32" step="1" placeholder="auto" autocomplete="off"><p class="hint">Pin the vector to a specific node, or let it pick one.</p></div>
+          <div class="field"><label class="field-label" for="vr-params">Vector params (JSON) <span class="field-optional">optional</span></label><textarea class="textarea" id="vr-params" rows="3" placeholder="{}" spellcheck="false">{}</textarea><p class="hint">Vector-specific options object. Empty <span class="mono">{}</span> uses defaults.</p></div>
+        </div>
+        <div id="vr-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Executes against live nodes and returns when the vector finishes.</span><button class="btn btn-secondary" type="button" data-vr-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="vector-run-form" id="vr-submit">${icon('play')} Execute vector</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#vector-run-form');
+        const errBox = m.el.querySelector('#vr-error');
+        const cancelBtn = m.el.querySelector('[data-vr-cancel]');
+        cancelBtn.addEventListener('click', () => m.close());
+        m.el.querySelector('[data-vr-goto-testnet]')?.addEventListener('click', (e) => { e.preventDefault(); m.close(); navigate('#/testnet'); });
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Vector run failed</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const tnId = m.el.querySelector('#vr-testnet').value;
+          const instId = m.el.querySelector('#vr-instance').value;
+          const nodeRaw = m.el.querySelector('#vr-node').value.trim();
+          const paramsRaw = m.el.querySelector('#vr-params').value.trim();
+          let params = {};
+          if (paramsRaw) {
+            try { params = JSON.parse(paramsRaw); } catch (err) { showErr('Params must be valid JSON. ' + (err.message || '')); m.el.querySelector('#vr-params').focus(); return; }
+            if (params === null || typeof params !== 'object' || Array.isArray(params)) { showErr('Params must be a JSON object, e.g. {"node": 0}.'); return; }
+          }
+          if (nodeRaw !== '' && (!Number.isInteger(Number(nodeRaw)) || Number(nodeRaw) < 0)) { showErr('Node index must be a non-negative integer.'); return; }
+          const body = { params };
+          if (tnId) body.testnet_id = tnId;
+          if (instId) body.instance_id = instId;
+          if (nodeRaw !== '') body.node_index = Number(nodeRaw);
+          const submitBtn = m.el.querySelector('#vr-submit');
+          m.setClosable(false);
+          if (cancelBtn) cancelBtn.disabled = true;
+          await withBusy(submitBtn, 'Executing vector…', async () => {
+            try {
+              const res = await api.post(`/api/vectors/${enc(vector.id)}/run`, body);
+              if (typeof opts.onDone === 'function') { try { opts.onDone(res); } catch (err) { console.error(err); } }
+              refreshShell();
+              if (!m.isOpen()) return;
+              renderVectorRunResult(m, vector, res, opts);
+            } catch (err) {
+              m.setClosable(true);
+              if (cancelBtn) cancelBtn.disabled = false;
+              showErr(err.message || 'Vector execution failed.');
+            }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => {
+    toast({ type: 'error', title: 'Could not prepare vector run', message: err.message || 'Unknown error' });
+  });
+}
+
+function renderVectorRunResult(m, vector, res, opts) {
+  const finding = (res && res.finding) || null;
+  const result = (res && res.result) || null;
+  const proven = !!(finding || (result && result.proven));
+  const runId = res && res.run && res.run.id;
+  const observations = [];
+  const fd = asObject(finding && finding.details);
+  const fr = asObject(fd.result);
+  for (const o of [...safeArray(result && result.observations), ...safeArray(fr.observations), ...safeArray(fd.observations)]) if (!observations.includes(o)) observations.push(o);
+  const facts = [];
+  for (const f of [...safeArray(result && result.facts), ...safeArray(fr.facts), ...safeArray(fd.facts)]) if (!facts.includes(f)) facts.push(f);
+  const rootCause = (finding && finding.root_cause) || (result && result.root_cause) || '';
+  const summary = (result && result.summary) || (finding && finding.summary) || (res && res.run && res.run.summary) || '';
+  const title = (finding && finding.title) || (result && result.title) || vector.name || vector.id;
+  const evidenceCount = finding ? safeArray(finding.evidence_ids).length : (result ? safeArray(result.evidence).length : 0);
+  m.setClosable(true);
+  if (m.foot) m.foot.innerHTML = `<span class="foot-note">${icon('info')} Finding, evidence and events are persisted — inspect them any time.</span><button class="btn btn-secondary" type="button" data-vr-again>${icon('refresh')} Run again</button><button class="btn btn-primary" type="button" data-vr-close>Done</button>`;
+  m.body.innerHTML = `<div class="run-result">
+    <div class="run-result-banner ${proven ? 'is-proven' : 'is-safe'}">
+      <div class="run-result-icon">${icon(proven ? 'alert' : 'check')}</div>
+      <div style="flex:1;min-width:0">
+        <div class="run-result-title">${proven ? 'Exploit proven' : 'Not proven — control held'} ${finding ? findingStatusPill(finding.status) : ''} ${finding && finding.code ? `<span class="code-chip">${esc(finding.code)}</span>` : ''} ${result && result.confidence ? pill('confidence: ' + result.confidence, 'gray') : ''}</div>
+        <div class="run-result-sub">${esc(title)}</div>
+        ${summary ? `<div class="run-result-sub" style="color:var(--muted);font-size:12px;margin-top:5px">${esc(summary)}</div>` : ''}
+        <div class="run-result-actions">
+          ${finding ? `<a class="btn btn-sm btn-primary" href="#/findings/${enc(finding.id)}">${icon('shield')} Open finding</a>` : ''}
+          ${runId ? `<a class="btn btn-sm btn-secondary" href="#/runs/${enc(runId)}">${icon('activity')} Open run</a>` : ''}
+          ${vector.skill ? `<a class="btn btn-sm btn-ghost" href="#/skills/${enc(vector.skill)}">${icon('book')} Playbook</a>` : ''}
+        </div>
+      </div>
+    </div>
+    ${observations.length ? `<div class="run-result-section"><div class="run-result-section-title">Observations</div><ul class="obs-list">${observations.map((o) => `<li>${esc(o)}</li>`).join('')}</ul></div>` : ''}
+    ${rootCause ? `<div class="run-result-section"><div class="run-result-section-title">Root cause</div><p>${esc(rootCause)}</p></div>` : ''}
+    ${facts.length ? `<div class="run-result-section"><div class="run-result-section-title">Facts recorded</div><ul class="obs-list is-facts">${facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
+    ${evidenceCount ? `<div class="run-result-section"><div class="run-result-section-title">Evidence captured</div><p>${fmtNum(evidenceCount)} content-addressed blob${evidenceCount === 1 ? '' : 's'} recorded for this vector. <a href="#/evidence">Open the evidence vault</a>.</p></div>` : ''}
+    ${!proven && !observations.length ? `<div class="run-result-section"><div class="run-result-section-title">No exploit condition observed</div><p>The oracle did not confirm the target condition on this run. Check that the testnet is running, the target contract kind matches, and any required params are set. ${runId ? `<a href="#/runs/${enc(runId)}">Open the run</a> for events.` : ''}</p></div>` : ''}
+    <div class="hint">Returned synchronously by <span class="mono">POST /api/vectors/${esc(vector.id)}/run</span>. A single-intent run was created and executed.</div>
+  </div>`;
+  m.el.querySelectorAll('[data-vr-close]').forEach((b) => b.addEventListener('click', () => m.close()));
+  m.el.querySelectorAll('[data-vr-again]').forEach((b) => b.addEventListener('click', () => { openVectorRunModal(vector, opts); }));
+}
+
+// ---------------------------------------------------------------------------
+// 6f. Runs list + create-run modal + fork modal
+// ---------------------------------------------------------------------------
+
+const RUN_FILTERS = [
+  { key: 'all', label: 'All' },
+  { key: 'active', label: 'Active' },
+  { key: 'running', label: 'Running' },
+  { key: 'completed', label: 'Completed' },
+  { key: 'failed', label: 'Failed' },
+  { key: 'paused', label: 'Paused' },
+  { key: 'cancelled', label: 'Cancelled' },
+];
+function runMatchesFilter(run, key) {
+  if (key === 'all') return true;
+  if (key === 'active') return ['queued', 'planning', 'running'].includes(run.status);
+  return run.status === key;
+}
+
+async function pageRuns(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const filters = { status: 'all', q: '' };
+  let allRuns = [];
+  let vectorCodes = new Map();
+  let loaded = false;
+
+  view.innerHTML = `${pageHead({
+    kicker: 'AGENT OPERATIONS',
+    title: 'Agent runs',
+    sub: 'Every run is an event-sourced execution: a planner maps the goal to intents, workers execute them in parallel, and findings + evidence are projected from the event log. Pause, resume, cancel or fork at any time.',
+    actions: `<button class="btn btn-sm btn-primary" type="button" id="runs-new-btn">${icon('plus')} New run</button><button class="btn btn-sm btn-secondary" type="button" id="runs-refresh-btn">${icon('refresh')} Refresh</button>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="chips-scroll" id="runs-status-chips" role="group" aria-label="Filter runs by status"></div>
+    <span class="spacer" style="flex:1"></span>
+    <div class="filter-search">${icon('search')}<input class="input" id="runs-search" type="search" placeholder="Search goal or run id…" aria-label="Search runs" autocomplete="off" spellcheck="false"></div>
+  </div>
+  <div class="panel panel--flush reveal" id="runs-panel"><div class="sk sk-row" style="margin:16px"></div><div class="sk sk-row" style="margin:16px"></div><div class="sk sk-row" style="margin:16px"></div></div>`;
+
+  const panel = q('#runs-panel');
+  const chipsEl = q('#runs-status-chips');
+  const searchInput = q('#runs-search');
+
+  function renderChips() {
+    chipsEl.innerHTML = RUN_FILTERS.map((f) => {
+      const count = allRuns.filter((r) => runMatchesFilter(r, f.key)).length;
+      return `<button class="chip${filters.status === f.key ? ' is-active' : ''}" type="button" data-run-filter="${f.key}" aria-pressed="${filters.status === f.key}">${esc(f.label)}<span class="chip-count">${count}</span></button>`;
+    }).join('');
+  }
+
+  function renderRuns() {
+    const needle = filters.q.trim().toLowerCase();
+    const items = allRuns.filter((r) => runMatchesFilter(r, filters.status)).filter((r) => {
+      if (!needle) return true;
+      return [r.id, r.goal, r.status, r.planner, r.model, r.target_testnet_id, ...(r.vector_ids || [])].join(' ').toLowerCase().includes(needle);
+    });
+    if (!allRuns.length) {
+      panel.innerHTML = emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'Create a run to turn a goal into intents, execute exploit vectors with parallel workers, and project findings and evidence from the event log.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-runs-new' }, { label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }] });
+      return;
+    }
+    if (!items.length) {
+      panel.innerHTML = emptyState({ iconName: 'filter', title: 'No runs match these filters', text: 'Try another status or clear the search to see every run.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-runs-clear' }], inline: true });
+      return;
+    }
+    panel.innerHTML = `<div class="table-wrap"><table class="data">
+      <thead><tr><th>Run</th><th>Status</th><th>Planner</th><th>Target</th><th>Vectors</th><th>Steps</th><th>Started</th><th></th></tr></thead>
+      <tbody>${items.map((r) => {
+        const vids = safeArray(r.vector_ids);
+        const steps = Number(r.steps_used) || 0;
+        const maxSteps = Number(r.max_steps) || 0;
+        const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
+        return `<tr>
+          <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${esc(r.id)}${r.parent_run_id ? ` · fork of ${esc(shortId(r.parent_run_id, 10))}` : ''}</span></div></td>
+          <td class="run-status-cell">${runStatusPill(r.status)}</td>
+          <td><div class="cell-main" style="font-size:12px">${esc(plannerLabel(r.planner))}</div><div class="cell-sub mono">${esc(r.model || (r.planner === 'llm' ? 'llm' : r.planner === 'auto' ? 'deterministic fallback' : 'rule-based'))}</div></td>
+          <td><span class="mono" style="font-size:10px;color:var(--muted)" title="${esc(r.target_testnet_id || '')}">${r.target_testnet_id ? esc(shortId(r.target_testnet_id, 12)) : 'auto'}</span>${r.target_instance_id ? `<div class="cell-sub mono">${esc(shortId(r.target_instance_id, 12))}</div>` : ''}</td>
+          <td><div class="run-vectors">${vids.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(vectorCodes.get(v) || v.split('.').pop() || v)}</span>`).join('')}${vids.length > 2 ? `<span class="tag">+${vids.length - 2}</span>` : ''}${!vids.length ? '<span class="dim">goal-driven</span>' : ''}</div></td>
+          <td><div class="run-steps-cell"><span class="mono">${steps}${maxSteps ? ` / ${maxSteps}` : ''}</span>${maxSteps ? `<div class="meter"><span style="width:${pct}%"></span></div>` : ''}</div></td>
+          <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(r.started_at || r.created_at || '')}">${esc(timeAgo(r.started_at || r.created_at))}</span></td>
+          <td><div class="row-actions"><a class="icon-btn" href="#/runs/${enc(r.id)}" aria-label="Open run" title="Open run">${icon('chevron-right')}</a></div></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+  }
+
+  async function load() {
+    try {
+      const [runs, vectorsRaw] = await Promise.all([
+        api.get('/api/runs?limit=100'),
+        api.get('/api/vectors').catch(() => []),
+      ]);
+      if (!isCurrent(token)) return;
+      vectorCodes = new Map(safeArray(vectorsRaw).map((v) => [v.id, v.code || v.id]));
+      allRuns = safeArray(runs);
+      loaded = true;
+      renderChips();
+      renderRuns();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      allRuns = [];
+      panel.innerHTML = `<div class="panel" style="margin:14px">${errorState(err, { title: 'Could not load runs', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(panel, () => load());
+      chipsEl.innerHTML = '';
+    }
+  }
+
+  q('#runs-new-btn').addEventListener('click', () => openCreateRunModal());
+  q('#runs-refresh-btn').addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-run-filter]');
+    if (!btn) return;
+    filters.status = btn.getAttribute('data-run-filter') || 'all';
+    renderChips();
+    renderRuns();
+  });
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderRuns(); }, 130));
+  panel.addEventListener('click', (e) => {
+    if (e.target.closest('[data-runs-new]')) { e.preventDefault(); openCreateRunModal(); }
+    else if (e.target.closest('[data-runs-clear]')) {
+      filters.status = 'all'; filters.q = ''; searchInput.value = '';
+      renderChips(); renderRuns();
+    }
+  });
+
+  const reloadSoon = debounce(() => { if (isCurrent(token)) load(); }, 900);
+  state.pageEventHandler = (ev) => {
+    if (ev.kind === 'run' || ev.kind === 'agent_event' || ev.kind === 'finding') {
+      if (ev.kind === 'agent_event') {
+        const k = ev.data && ev.data.kind;
+        if (!['completed', 'failed', 'cancelled', 'finding', 'spawned'].includes(k)) return;
+      }
+      reloadSoon();
+    }
+  };
+  onLeave(() => reloadSoon.cancel());
+
+  await load();
+}
+
+function vectorPickHTML(v, checked) {
+  return `<label class="vector-pick${v.implemented ? '' : ' is-disabled'}" data-pick-search="${esc([v.code, v.name, v.id, ...(v.tags || [])].join(' ').toLowerCase())}">
+    <input type="checkbox" name="run-vector" value="${esc(v.id)}"${checked ? ' checked' : ''}${v.implemented ? '' : ' disabled'}>
+    <span class="vector-pick-main">
+      <span class="vector-pick-title">${sevBadge(v.severity)} <span class="code-chip">${esc(v.code || '')}</span> ${esc(v.name || v.id)}</span>
+      <span class="vector-pick-sub"><span>${esc(classLabel(v.class))}</span><span class="sep">·</span><span>${esc(v.id)}</span>${v.proven ? '<span class="sep">·</span><span class="green">proven</span>' : ''}${v.implemented ? '' : '<span class="sep">·</span><span>not implemented</span>'}</span>
+    </span>
+  </label>`;
+}
+
+function openCreateRunModal(opts = {}) {
+  Promise.all([
+    api.get('/api/testnets').catch(() => []),
+    api.get('/api/instances').catch(() => []),
+    api.get('/api/vectors').catch(() => []),
+    api.get('/api/health').catch(() => null),
+  ]).then(([tns, insts, vecs, health]) => {
+    const testnets = safeArray(tns);
+    const instances = safeArray(insts);
+    const vectors = safeArray(vecs).slice().sort((a, b) => Number(!!b.implemented) - Number(!!a.implemented) || String(a.code || '').localeCompare(String(b.code || '')));
+    const running = testnets.filter((t) => t.status === 'running');
+    const defaultTn = opts.testnetId || (running[0] && running[0].id) || '';
+    const implemented = vectors.filter((v) => v.implemented);
+    const initialIds = new Set(opts.vectorIds && opts.vectorIds.length ? opts.vectorIds : (opts.bulk ? implemented.map((v) => v.id) : []));
+    const defaultGoal = opts.goal || '';
+    const llmReady = !!(health && health.llm_configured);
+    const modal = openModal({
+      kicker: opts.bulk ? 'ATTACK LAB // COMPATIBLE SWEEP' : 'AGENT OPERATIONS',
+      title: opts.bulk ? 'Run compatible vectors' : 'New agent run',
+      subtitle: 'Goal → planner → intents → parallel workers → evidence → findings. Every step lands in an event log you can pause, resume, fork and replay.',
+      size: 'xl',
+      body: `<form id="run-form" class="run-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="run-goal">Goal <span class="req">*</span></label>
+          <textarea class="textarea" id="run-goal" rows="2" placeholder="e.g. Prove the Calliope board equal-bump ordering flaw and capture evidence across replicas" required>${esc(defaultGoal)}</textarea>
+          <p class="hint">Deterministic planning matches the goal text and selected vectors to catalog entries; LLM planning can propose custom intents. Selected vectors are always planned.</p>
+        </div>
+        <div class="form-grid" style="margin-top:13px">
+          <div class="field"><label class="field-label" for="run-testnet">Target testnet</label><select class="select" id="run-testnet">
+            <option value="">Auto — first running testnet</option>
+            ${testnets.map((t) => `<option value="${esc(t.id)}"${defaultTn === t.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}${t.status === 'running' ? ` · ${safeArray(t.nodes).length} node(s)` : ' (not running)'}</option>`).join('')}
+          </select><p class="hint" id="run-testnet-hint">${running.length ? 'Vectors on live nodes need a running testnet; auto picks the first one.' : 'No running testnet detected. Workers may fail when they need live nodes — start one from the Test network page.'}</p></div>
+          <div class="field"><label class="field-label" for="run-instance">Target instance <span class="field-optional">optional</span></label><select class="select" id="run-instance"></select><p class="hint">Optional. Leave on auto to let vectors create their own preset instances.</p></div>
+        </div>
+        <div class="run-form-divider"></div>
+        <div class="run-form-section-title">${icon('crosshair')} Vector selection <span class="result-count" id="run-vec-count" style="margin-left:6px"></span></div>
+        <div class="vector-pick-toolbar">
+          <button class="btn btn-xs btn-secondary" type="button" data-run-pick-all>${icon('check')} Select all compatible</button>
+          <button class="btn btn-xs btn-ghost" type="button" data-run-pick-clear>${icon('x')} Clear</button>
+          <div class="filter-search" style="max-width:210px;flex:0 1 210px"><span class="ic" style="position:absolute;left:9px;top:50%;transform:translateY(-50%);width:13px;height:13px;color:var(--muted)">${icon('search')}</span><input class="input" id="run-vec-filter" type="search" placeholder="Filter vectors…" aria-label="Filter vector list" autocomplete="off" style="height:30px;font-size:11.5px"></div>
+        </div>
+        <div class="vector-pick-list" id="run-vec-list">${vectors.length ? vectors.map((v) => vectorPickHTML(v, initialIds.has(v.id) && v.implemented)).join('') : '<div class="hint" style="padding:10px">No vectors available — the run will rely on goal-driven planning.</div>'}</div>
+        <div class="run-form-divider"></div>
+        <div class="run-form-section-title">${icon('cpu')} Planner, workers &amp; autonomy</div>
+        <div class="field" style="margin-bottom:11px">
+          <div class="segmented" role="radiogroup" aria-label="Planner mode">
+            <label class="seg-opt"><input type="radio" name="run-planner" value="auto" checked><span>${icon('spark')} Auto</span></label>
+            <label class="seg-opt"><input type="radio" name="run-planner" value="deterministic"><span>${icon('list')} Deterministic</span></label>
+            <label class="seg-opt"><input type="radio" name="run-planner" value="llm"><span>${icon('cpu')} LLM</span></label>
+          </div>
+          <p class="hint" style="margin-top:5px">${llmReady ? 'LLM is configured — auto uses it when a goal needs custom intents, and always falls back to deterministic planning.' : 'No LLM API key configured — auto and deterministic use the built-in planner. Add a key in Settings for LLM planning.'}</p>
+        </div>
+        <div class="form-grid cols-3">
+          <div class="field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="1" max="16" step="1" value="3"><p class="hint">Parallel intents (1–16).</p></div>
+          <div class="field"><label class="field-label" for="run-max-steps">Max steps</label><input class="input" id="run-max-steps" type="number" min="1" max="512" step="1" value="64"><p class="hint">Budget cap before the run stops.</p></div>
+          <div class="field"><label class="field-label" for="run-autonomy">Autonomy</label><select class="select" id="run-autonomy"><option value="full">Full — act autonomously</option><option value="destructive_only">Destructive only — gate state writes</option><option value="ask">Ask first — confirm before acting</option></select><p class="hint">Policy hint passed to the run.</p></div>
+        </div>
+        <div id="run-error" hidden style="margin-top:11px"></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} The run starts asynchronously and streams events over SSE.</span><button class="btn btn-secondary" type="button" data-run-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="run-form" id="run-submit">${icon('play')} Launch run</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#run-form');
+        const errBox = m.el.querySelector('#run-error');
+        const goalEl = m.el.querySelector('#run-goal');
+        const tnSel = m.el.querySelector('#run-testnet');
+        const instSel = m.el.querySelector('#run-instance');
+        const listEl = m.el.querySelector('#run-vec-list');
+        const countEl = m.el.querySelector('#run-vec-count');
+        const filterEl = m.el.querySelector('#run-vec-filter');
+        const cancelBtn = m.el.querySelector('[data-run-cancel]');
+
+        const refreshInstances = () => {
+          const tnId = tnSel.value;
+          const cur = instSel.value;
+          const list = instances.filter((i) => !tnId || i.testnet_id === tnId);
+          instSel.innerHTML = `<option value="">Auto — planner picks / vectors create instances</option>` + list.map((i) => `<option value="${esc(i.id)}">${esc(i.name || i.id)} · ${esc(i.kind || 'contract')}${i.testnet_id ? ` · ${esc(shortId(i.testnet_id, 10))}` : ''}</option>`).join('');
+          if (list.some((i) => i.id === cur)) instSel.value = cur;
+          else if (opts.instanceId && list.some((i) => i.id === opts.instanceId)) instSel.value = opts.instanceId;
+        };
+        refreshInstances();
+        tnSel.addEventListener('change', refreshInstances);
+
+        const updateCount = () => {
+          const checks = Array.from(listEl.querySelectorAll('input[name="run-vector"]:not([disabled])'));
+          const on = checks.filter((c) => c.checked).length;
+          countEl.textContent = `${on} / ${checks.length} implemented selected`;
+        };
+        listEl.addEventListener('change', updateCount);
+        updateCount();
+        m.el.querySelector('[data-run-pick-all]')?.addEventListener('click', () => {
+          listEl.querySelectorAll('.vector-pick').forEach((lbl) => { if (lbl.style.display !== 'none') { const inp = lbl.querySelector('input[name="run-vector"]'); if (inp && !inp.disabled) inp.checked = true; } });
+          updateCount();
+        });
+        m.el.querySelector('[data-run-pick-clear]')?.addEventListener('click', () => {
+          listEl.querySelectorAll('input[name="run-vector"]').forEach((i) => { i.checked = false; });
+          updateCount();
+        });
+        filterEl.addEventListener('input', () => {
+          const n = filterEl.value.trim().toLowerCase();
+          listEl.querySelectorAll('.vector-pick').forEach((lbl) => { lbl.style.display = !n || (lbl.getAttribute('data-pick-search') || '').includes(n) ? '' : 'none'; });
+        });
+        cancelBtn.addEventListener('click', () => m.close());
+
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not launch run</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const goal = goalEl.value.trim();
+          if (!goal) { showErr('A goal is required — describe what the run should prove or target.'); goalEl.focus(); return; }
+          const vector_ids = Array.from(listEl.querySelectorAll('input[name="run-vector"]:checked')).map((i) => i.value);
+          const planner = (m.el.querySelector('input[name="run-planner"]:checked') || {}).value || 'auto';
+          const workers = Number(m.el.querySelector('#run-workers').value);
+          const maxSteps = Number(m.el.querySelector('#run-max-steps').value);
+          const autonomy = m.el.querySelector('#run-autonomy').value;
+          if (!Number.isInteger(workers) || workers < 1 || workers > 16) { showErr('Worker agents must be a whole number between 1 and 16.'); return; }
+          if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 512) { showErr('Max steps must be a whole number between 1 and 512.'); return; }
+          const body = { goal, vector_ids, planner, autonomy, worker_count: workers, max_steps: maxSteps };
+          if (tnSel.value) body.target_testnet_id = tnSel.value;
+          if (instSel.value) body.target_instance_id = instSel.value;
+          const submitBtn = m.el.querySelector('#run-submit');
+          m.setClosable(false);
+          cancelBtn.disabled = true;
+          await withBusy(submitBtn, 'Launching…', async () => {
+            try {
+              const run = await api.post('/api/runs', body);
+              toast({ type: 'run', title: 'Run launched', message: truncate(goal, 100), timeout: 4500 });
+              m.close();
+              refreshShell();
+              navigate(`#/runs/${enc(run.id)}`);
+            } catch (err) {
+              m.setClosable(true);
+              cancelBtn.disabled = false;
+              showErr(err.message || 'Could not create the run.');
+            }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => {
+    toast({ type: 'error', title: 'Could not prepare run form', message: err.message || 'Unknown error' });
+  });
+}
+
+function openForkModal(run) {
+  Promise.all([
+    api.get('/api/testnets').catch(() => []),
+    api.get('/api/instances').catch(() => []),
+    api.get('/api/vectors').catch(() => []),
+  ]).then(([tns, insts, vecs]) => {
+    const testnets = safeArray(tns);
+    const instances = safeArray(insts);
+    const vectors = safeArray(vecs).slice().sort((a, b) => Number(!!b.implemented) - Number(!!a.implemented) || String(a.code || '').localeCompare(String(b.code || '')));
+    const pre = new Set(safeArray(run.vector_ids));
+    const modal = openModal({
+      kicker: 'RUN FORK',
+      title: 'Fork this run',
+      subtitle: `New run derived from ${shortId(run.id, 18)}. Adjust the goal, vector set or target; the fork gets its own event log while evidence blobs stay content-addressed and shared.`,
+      size: 'lg',
+      body: `<form id="fork-form" class="stack-sm" novalidate>
+        <div class="field"><label class="field-label" for="fork-goal">Goal <span class="req">*</span></label><textarea class="textarea" id="fork-goal" rows="2" required>${esc(run.goal || '')}</textarea></div>
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="fork-testnet">Target testnet</label><select class="select" id="fork-testnet"><option value="">Keep auto — first running testnet</option>${testnets.map((t) => `<option value="${esc(t.id)}"${run.target_testnet_id === t.id ? ' selected' : ''}>${esc(t.name || t.id)} — ${esc(t.status)}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label" for="fork-instance">Target instance <span class="field-optional">optional</span></label><select class="select" id="fork-instance"><option value="">Auto</option>${instances.map((i) => `<option value="${esc(i.id)}"${run.target_instance_id === i.id ? ' selected' : ''}>${esc(i.name || i.id)} · ${esc(i.kind || 'contract')}</option>`).join('')}</select></div>
+        </div>
+        <div>
+          <div class="run-form-section-title">${icon('crosshair')} Vectors <span class="result-count" id="fork-vec-count" style="margin-left:6px"></span></div>
+          <div class="vector-pick-list" style="max-height:200px">${vectors.map((v) => vectorPickHTML(v, pre.has(v.id) && v.implemented)).join('') || '<div class="hint" style="padding:10px">No vectors available.</div>'}</div>
+        </div>
+        <div id="fork-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('branch')} Original run and its evidence are untouched.</span><button class="btn btn-secondary" type="button" data-fork-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="fork-form" id="fork-submit">${icon('branch')} Create fork</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#fork-form');
+        const errBox = m.el.querySelector('#fork-error');
+        const listEl = m.el.querySelector('.vector-pick-list');
+        const countEl = m.el.querySelector('#fork-vec-count');
+        const updateCount = () => { const checks = Array.from(listEl.querySelectorAll('input[name="run-vector"]:not([disabled])')); countEl.textContent = `${checks.filter((c) => c.checked).length} / ${checks.length} implemented selected`; };
+        listEl.addEventListener('change', updateCount);
+        updateCount();
+        m.el.querySelector('[data-fork-cancel]')?.addEventListener('click', () => m.close());
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Fork failed</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const goal = m.el.querySelector('#fork-goal').value.trim();
+          if (!goal) { showErr('A goal is required.'); return; }
+          const vector_ids = Array.from(listEl.querySelectorAll('input[name="run-vector"]:checked')).map((i) => i.value);
+          const body = { goal, vector_ids };
+          const tn = m.el.querySelector('#fork-testnet').value;
+          const inst = m.el.querySelector('#fork-instance').value;
+          if (tn) body.target_testnet_id = tn;
+          if (inst) body.target_instance_id = inst;
+          const btn = m.el.querySelector('#fork-submit');
+          m.setClosable(false);
+          await withBusy(btn, 'Forking…', async () => {
+            try {
+              const newRun = await api.post(`/api/runs/${enc(run.id)}/fork`, body);
+              toast({ type: 'run', title: 'Fork created', message: truncate(goal, 100), timeout: 4500 });
+              m.close();
+              refreshShell();
+              navigate(`#/runs/${enc(newRun.id)}`);
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Could not fork the run.');
+            }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => toast({ type: 'error', title: 'Could not prepare fork form', message: err.message || 'Unknown error' }));
+}
+
+// ---------------------------------------------------------------------------
+// 6g. Run detail (timeline, live transcript, facts, findings, evidence, graph)
+// ---------------------------------------------------------------------------
+
+function isTerminalStatus(status) { return ['completed', 'failed', 'cancelled'].includes(status); }
+
+function agentEventKey(e) {
+  if (!e) return '';
+  if (e.id != null) return 'e:' + e.id;
+  return `s:${e.seq ?? ''}:${e.agent_id ?? ''}:${e.kind ?? ''}:${e.created_at ?? ''}`;
+}
+function normalizeAgentEvent(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const ev = { ...raw };
+  if (ev.id == null && ev.message == null && ev.kind == null) return null;
+  if (!ev.kind) ev.kind = 'event';
+  if (ev.data == null) ev.data = {};
+  if (!ev.created_at) ev.created_at = new Date().toISOString();
+  return ev;
+}
+function agentEventKindMeta(kind) {
+  const k = String(kind || 'event');
+  const MAP = {
+    finding: ['k-finding', 'FINDING'], tool_call: ['k-tool', 'TOOL'], tool_result: ['k-tool', 'RESULT'], plan: ['k-plan', 'PLAN'],
+    fact: ['k-fact', 'FACT'], spawned: ['k-run', 'SPAWN'], completed: ['k-done', 'DONE'], failed: ['k-fail', 'FAIL'],
+    cancelled: ['k-fail', 'CANCEL'], pause_requested: ['k-pause', 'PAUSE'], resumed: ['k-done', 'RESUME'],
+    llm_delta: ['k-plan', 'LLM'], llm_done: ['k-plan', 'LLM'], note: ['k-tool', 'NOTE'], inbox: ['k-plan', 'INBOX'], error: ['k-fail', 'ERROR'],
+  };
+  const m = MAP[k] || ['k-tool', k.toUpperCase().slice(0, 8)];
+  return { tone: m[0], label: m[1] };
+}
+function transcriptItemHTML(ev) {
+  const km = agentEventKindMeta(ev.kind);
+  const name = ev.agent_id || 'system';
+  const data = ev.data;
+  const hasData = data != null && !(typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length === 0);
+  return `<div class="ev" data-ev-id="${esc(ev.id ?? '')}">
+    <span class="ev-time" title="${esc(fmtDateTime(ev.created_at, true))}">${esc(fmtClock(ev.created_at))}</span>
+    <span class="ev-kind ${km.tone}" title="${esc(ev.kind || 'event')}">${esc(km.label)}</span>
+    <span class="ev-body">
+      <span class="ev-top"><span class="ev-agent" data-agent-id="${esc(name)}">${esc(name)}</span></span>
+      <span class="ev-msg">${esc(ev.message || '')}</span>
+      ${hasData ? `<details class="ev-data"><summary>${icon('chevron-right')} data</summary><pre class="ev-pre">${esc(truncate(safeJson(data), 4000))}</pre></details>` : ''}
+    </span>
+  </div>`;
+}
+
+function runDetailSkeleton() {
+  return `<div class="run-page">
+    <div class="sk sk-line w-30" style="margin-bottom:14px"></div>
+    <div class="sk sk-panel" style="height:190px;margin-bottom:14px;border-radius:18px"></div>
+    <div class="sk-grid" style="grid-template-columns:repeat(6,minmax(0,1fr))">${Array.from({ length: 6 }, () => '<div class="sk sk-card-sm"></div>').join('')}</div>
+    <div class="run-grid"><div class="run-col-main"><div class="sk sk-tall"></div><div class="sk sk-panel" style="height:220px"></div></div><div class="run-col-side"><div class="sk sk-tall" style="height:520px"></div><div class="sk sk-panel" style="height:180px"></div></div></div>
+  </div>`;
+}
+
+async function pageRunDetail(view, token, runId) {
+  if (!runId) { view.innerHTML = `<div class="panel">${errorState(new Error('No run id in the URL'), { title: 'Missing run id', retry: false })}<div style="text-align:center"><a class="btn btn-secondary btn-sm" href="#/runs">${icon('arrow-left')} All runs</a></div></div>`; return; }
+  view.innerHTML = runDetailSkeleton();
+  const q = (sel) => view.querySelector(sel);
+  const local = {
+    detail: null, evidence: [], graph: null,
+    activeAgent: 'all', seen: new Set(), lastEventId: 0,
+    autoScroll: true, loading: false, refreshQueued: false, loadingPoll: false,
+    terminal: false, syncTick: 0,
+  };
+  let refreshTimer = null;
+  let syncTimer = null;
+  let cleanupFns = [];
+
+  function findAgent(id) { return safeArray(local.detail && local.detail.agents).find((a) => a.id === id) || null; }
+  function agentName(id) { const a = findAgent(id); return a ? (a.name || a.id) : (id || 'system'); }
+
+  async function fetchAll() {
+    const [detail, evidence, graph] = await Promise.all([
+      api.get(`/api/runs/${enc(runId)}`),
+      api.get('/api/evidence').catch(() => []),
+      api.get(`/api/graph?run_id=${enc(runId)}`).catch(() => null),
+    ]);
+    if (!detail || !detail.run) throw new ApiError('Run not found', 404, `/api/runs/${runId}`);
+    const findingIds = new Set(safeArray(detail.findings).map((f) => f.id));
+    const ev = safeArray(evidence).filter((e) => e.run_id === runId || (e.finding_id && findingIds.has(e.finding_id)));
+    return {
+      detail: {
+        run: detail.run,
+        intents: safeArray(detail.intents),
+        agents: safeArray(detail.agents),
+        facts: safeArray(detail.facts),
+        findings: safeArray(detail.findings),
+        events: safeArray(detail.events),
+      },
+      evidence: ev,
+      graph: graph && typeof graph === 'object' ? { nodes: safeArray(graph.nodes), edges: safeArray(graph.edges) } : null,
+    };
+  }
+
+  // ---- renderers ----
+  function renderRunHead() {
+    const el = q('#run-head');
+    if (!el || !local.detail) return;
+    const run = local.detail.run;
+    const intents = safeArray(local.detail.intents);
+    const done = intents.filter((i) => i.status === 'done').length;
+    const total = intents.length;
+    const steps = Number(run.steps_used) || 0;
+    const maxSteps = Number(run.max_steps) || 0;
+    let pct = local.terminal
+      ? (run.status === 'completed' ? 100 : (total ? Math.round((done / total) * 100) : (maxSteps ? Math.round((steps / maxSteps) * 100) : 0)))
+      : Math.max(total ? Math.round((done / total) * 100) : 0, maxSteps ? Math.round((steps / maxSteps) * 100) : 0);
+    pct = Math.max(3, Math.min(100, pct));
+    const statusText = run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
+    const btns = [];
+    if (['queued', 'planning', 'running'].includes(run.status)) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
+    if (run.status === 'paused') btns.push(`<button class="btn btn-sm btn-green-ghost" type="button" data-run-action="resume">${icon('play')} Resume</button>`);
+    if (!local.terminal) btns.push(`<button class="btn btn-sm btn-danger-ghost" type="button" data-run-action="cancel">${icon('stop')} Cancel</button>`);
+    btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="fork">${icon('branch')} Fork</button>`);
+    btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="report">${icon('file')} Report</button>`);
+    const vCount = safeArray(run.vector_ids).length;
+    el.innerHTML = `<div class="run-head-top">
+      <div class="run-head-main">
+        <div class="run-eyebrow"><span class="kicker" style="margin:0">Agent run</span> ${runStatusPill(run.status)} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
+        <h1 class="run-goal">${esc(run.goal || 'Untitled run')}</h1>
+        <div class="run-tags">${pill('planner: ' + plannerLabel(run.planner), 'violet', { iconName: 'cpu' })} ${run.model ? pill(run.model, 'gray', { iconName: 'spark' }) : ''} ${pill('autonomy: ' + autonomyLabel(run.autonomy), 'amber', { iconName: 'lock' })} ${pill('workers: ' + (Number(run.worker_count) || 1), 'cyan', { iconName: 'activity' })} ${vCount ? pill(`${vCount} selected vector${vCount === 1 ? '' : 's'}`, 'gray', { iconName: 'crosshair' }) : ''}</div>
+      </div>
+      <div class="run-actions">${btns.join('')}</div>
+    </div>
+    <div class="run-progress-row">
+      <div class="meter-wrap"><div class="meter"><span style="width:${pct}%"></span></div><div class="run-progress-meta"><span><b>${done}</b> / ${total || '—'} intents done</span><span><b>${steps}</b> / ${maxSteps || '—'} steps</span><span>${run.tokens_used ? `${fmtNum(run.tokens_used)} tokens${run.token_budget ? ' / ' + fmtNum(run.token_budget) : ''}` : 'no token use'}</span><span>${esc(statusText)}</span></div></div>
+      <div class="run-target">${run.target_testnet_id ? `<a class="target-chip" href="#/testnet" title="Target testnet ${esc(run.target_testnet_id)}">${icon('network')} ${esc(shortId(run.target_testnet_id, 14))}</a>` : `<span class="target-chip">${icon('network')} auto testnet</span>`}${run.target_instance_id ? `<span class="target-chip" title="Target instance ${esc(run.target_instance_id)}">${icon('box')} ${esc(shortId(run.target_instance_id, 14))}</span>` : ''}<span class="target-chip" title="${esc(fmtDateTime(run.created_at, true))}">${icon('clock')} started ${esc(timeAgo(run.started_at || run.created_at))}</span></div>
+    </div>
+    ${run.error ? `<div class="alert alert-error run-note">${icon('alert')}<div class="alert-body"><span class="alert-title">Run error</span>${esc(run.error)}</div></div>` : ''}
+    ${run.summary ? `<div class="run-summary"><b>Run summary</b>${esc(run.summary)}</div>` : ''}`;
+  }
+
+  function renderRunStats() {
+    const el = q('#run-stats');
+    if (!el || !local.detail) return;
+    const intents = safeArray(local.detail.intents);
+    const done = intents.filter((i) => i.status === 'done').length;
+    const stats = [
+      ['Intents', `${done}<small>/ ${intents.length}</small>`],
+      ['Agents', fmtNum(safeArray(local.detail.agents).length)],
+      ['Findings', fmtNum(safeArray(local.detail.findings).length)],
+      ['Evidence', fmtNum(local.evidence.length)],
+      ['Facts', fmtNum(safeArray(local.detail.facts).length)],
+      ['Events', fmtNum(safeArray(local.detail.events).length)],
+    ];
+    el.innerHTML = stats.map(([label, val]) => `<div class="run-stat"><div class="run-stat-val">${val}</div><div class="run-stat-label">${esc(label)}</div></div>`).join('');
+  }
+
+  function renderRunIntents() {
+    const el = q('#run-intents');
+    if (!el || !local.detail) return;
+    const intents = safeArray(local.detail.intents).slice().sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0) || String(a.created_at || '').localeCompare(String(b.created_at || '')));
+    if (!intents.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('list')}</div><div class="empty-title">${local.terminal ? 'No intents were recorded' : 'Planner is mapping the goal to intents…'}</div><p class="empty-text">${local.terminal ? 'This run finished without projected intents. Check the transcript and run error for details.' : 'The planner (deterministic or LLM) is decomposing the goal. Intents appear here as soon as they are emitted.'}</p></div>`;
+      return;
+    }
+    const findings = safeArray(local.detail.findings);
+    el.innerHTML = `<div class="tl">${intents.map((it) => {
+      const status = it.status || 'pending';
+      const dot = status === 'running' ? spinner() : status === 'done' ? icon('check') : status === 'failed' ? icon('x') : status === 'skipped' ? icon('stop') : icon('clock');
+      const agent = it.agent_id ? agentName(it.agent_id) : null;
+      const finding = it.finding_id ? findings.find((f) => f.id === it.finding_id) : null;
+      return `<div class="tl-item tl-${esc(status)}" data-intent-id="${esc(it.id)}">
+        <div class="tl-rail"><div class="tl-dot">${dot}</div></div>
+        <div class="tl-body">
+          <div class="tl-head"><span class="tl-title">${esc(it.title || it.id)}</span> ${intentStatusPill(status)}${it.vector_id ? ` <span class="code-chip" title="${esc(it.vector_id)}">${esc(shortId(it.vector_id, 24))}</span>` : ''}</div>
+          ${it.description ? `<div class="tl-desc">${esc(it.description)}</div>` : ''}
+          ${it.result_summary ? `<div class="tl-result">${esc(it.result_summary)}</div>` : ''}
+          ${it.error ? `<div class="tl-result is-error">${icon('alert')} ${esc(it.error)}</div>` : ''}
+          <div class="tl-meta"><span>${esc(it.id)}</span>${agent ? `<span class="tl-agent">${icon('cpu')} ${esc(agent)}</span>` : ''}<span>${esc(timeAgo(it.started_at || it.created_at))}${it.finished_at ? ` → ${esc(timeAgo(it.finished_at))}` : ''}</span></div>
+          ${(finding || it.finding_id || it.vector_id) ? `<div class="tl-links">${finding ? `<a href="#/findings/${enc(finding.id)}">${icon('shield')} ${esc(finding.code || 'finding')} — ${esc(SEV_META[finding.severity]?.label || '')}</a>` : (it.finding_id ? `<a href="#/findings/${enc(it.finding_id)}">${icon('shield')} open finding</a>` : '')}${it.vector_id ? `<a href="#/vectors?q=${enc(it.vector_id)}">${icon('crosshair')} vector</a>` : ''}</div>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderRunFindings() {
+    const el = q('#run-findings');
+    const countEl = q('#run-findings-count');
+    if (!el || !local.detail) return;
+    const findings = safeArray(local.detail.findings);
+    if (countEl) countEl.textContent = findings.length ? `${findings.length} recorded` : '';
+    if (!findings.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('shield')}</div><div class="empty-title">${local.terminal ? 'No findings from this run' : 'No findings yet'}</div><p class="empty-text">${local.terminal ? 'Workers finished without a proven exploit. Check intent results and the transcript for oracle outcomes.' : 'Findings appear here as soon as a worker proves a vector and the projection records it.'}</p></div>`;
+      return;
+    }
+    el.innerHTML = `<div class="run-finding-list">${findings.map((f) => `<a class="run-finding" href="#/findings/${enc(f.id)}">
+      ${sevBadge(f.severity)}
+      <span class="run-finding-main"><span class="run-finding-title">${esc(f.title || f.id)}</span><span class="run-finding-meta"><span>${esc(f.code || shortId(f.id, 12))}</span><span>·</span><span>${esc(classLabel(f.class))}</span><span>·</span>${findingStatusPill(f.status)}<span>·</span><span>${safeArray(f.evidence_ids).length} evidence</span></span></span>
+      ${icon('chevron-right')}
+    </a>`).join('')}</div>`;
+  }
+
+  function renderRunEvidence() {
+    const el = q('#run-evidence');
+    const countEl = q('#run-evidence-count');
+    if (!el || !local.detail) return;
+    const ev = local.evidence;
+    if (countEl) countEl.textContent = ev.length ? `${ev.length} blob${ev.length === 1 ? '' : 's'}` : '';
+    if (!ev.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('archive')}</div><div class="empty-title">${local.terminal ? 'No evidence captured' : 'No evidence yet'}</div><p class="empty-text">${local.terminal ? 'This run did not record any evidence blobs.' : 'Requests, responses, before/after state and notes are captured as intents execute.'}</p></div>`;
+      return;
+    }
+    el.innerHTML = `<div class="run-evidence-list">${ev.slice().sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))).map((e) => {
+      const km = evidenceKind(e.kind);
+      return `<div class="run-evidence">
+        <div class="run-evidence-kind">${icon(km.icon)}</div>
+        <div class="run-evidence-main"><div class="run-evidence-label" title="${esc(e.label || '')}">${esc(e.label || km.label)}</div><div class="run-evidence-meta">${esc(km.label)} · ${esc(fmtBytes(e.size))} · ${esc(timeAgo(e.created_at))}</div></div>
+        ${evidenceInspectButton(e, 'btn btn-xs btn-secondary')}
+        ${evidenceDownloadLink(e, 'btn btn-xs btn-ghost')}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderRunFacts() {
+    const el = q('#run-facts');
+    const countEl = q('#run-facts-count');
+    if (!el || !local.detail) return;
+    const facts = safeArray(local.detail.facts);
+    if (countEl) countEl.textContent = facts.length ? `${facts.length}` : '';
+    if (!facts.length) {
+      el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('spark')}</div><div class="empty-title">No facts recorded</div><p class="empty-text">Durable observations emitted by workers during the run land here.</p></div>`;
+      return;
+    }
+    el.innerHTML = `<div class="fact-list">${facts.map((f) => `<div class="fact-item"><div class="fact-text">${esc(f.text || '')}</div><div class="fact-meta">${f.source ? `<span class="fact-src">${esc(f.source)}</span>` : ''}${f.agent_id ? `<span>${esc(agentName(f.agent_id))}</span>` : ''}<span>${esc(timeAgo(f.created_at))}</span></div></div>`).join('')}</div>`;
+  }
+
+  function renderAgentTabs() {
+    const el = q('#run-agent-tabs');
+    if (!el || !local.detail) return;
+    const agents = safeArray(local.detail.agents);
+    const events = safeArray(local.detail.events);
+    if (local.activeAgent !== 'all' && !agents.some((a) => a.id === local.activeAgent)) local.activeAgent = 'all';
+    const tabs = [`<button class="agent-tab${local.activeAgent === 'all' ? ' is-active' : ''}" type="button" data-agent-tab="all" role="tab" aria-selected="${local.activeAgent === 'all'}"><span class="agent-role">ALL</span><span class="agent-name">Events</span><span class="agent-count">${events.length}</span></button>`];
+    for (const a of agents) {
+      const count = a.event_count != null ? Number(a.event_count) : events.filter((e) => e.agent_id === a.id).length;
+      tabs.push(`<button class="agent-tab${local.activeAgent === a.id ? ' is-active' : ''}" type="button" data-agent-tab="${esc(a.id)}" role="tab" aria-selected="${local.activeAgent === a.id}" title="${esc(`${a.role || 'agent'} · ${a.status || ''} · ${count} events`)}"><span class="agent-dot st-${esc(a.status || 'idle')}"></span><span class="agent-role">${esc(a.role || 'agent')}</span><span class="agent-name">${esc(a.name || a.id)}</span><span class="agent-count">${count}</span></button>`);
+    }
+    el.innerHTML = tabs.join('');
+  }
+
+  function transcriptEvents() {
+    const events = safeArray(local.detail && local.detail.events).slice().sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0) || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+    return local.activeAgent === 'all' ? events : events.filter((e) => e.agent_id === local.activeAgent);
+  }
+
+  function renderTranscript() {
+    const el = q('#run-transcript');
+    if (!el || !local.detail) return;
+    const events = transcriptEvents();
+    if (!events.length) {
+      el.innerHTML = `<div class="transcript-empty">${icon('terminal')}<span>${local.terminal ? 'No events were recorded for this view.' : 'Waiting for agent events — the planner emits its first event shortly.'}</span></div>`;
+    } else {
+      el.innerHTML = events.map(transcriptItemHTML).join('');
+    }
+    const meta = q('#run-transcript-meta');
+    if (meta) meta.textContent = `${events.length} event${events.length === 1 ? '' : 's'}${local.activeAgent === 'all' ? ' · all agents' : ''}`;
+    const t = el;
+    t.scrollTop = t.scrollHeight;
+    local.autoScroll = true;
+    const jump = q('#run-jump-latest');
+    if (jump) jump.hidden = true;
+  }
+
+  function renderRunAgents() {
+    if (!local.detail) return;
+    renderAgentTabs();
+    renderTranscript();
+  }
+
+  function renderRunGraph() {
+    const el = q('#run-graph');
+    const meta = q('#run-graph-meta');
+    if (!el) return;
+    const nodes = safeArray(local.graph && local.graph.nodes);
+    const edges = safeArray(local.graph && local.graph.edges);
+    if (nodes.length) {
+      el.innerHTML = miniGraphSVG(nodes, edges);
+      if (meta) meta.textContent = `${nodes.length} node${nodes.length === 1 ? '' : 's'} · ${edges.length} edge${edges.length === 1 ? '' : 's'}`;
+    } else {
+      el.innerHTML = `<div class="mini-graph-empty">${icon('graph')}<span>${local.terminal ? 'No graph nodes recorded for this run.' : 'Graph nodes appear as intents and findings are projected.'}</span></div>`;
+      if (meta) meta.textContent = '0 nodes';
+    }
+  }
+
+  function updateLiveIndicator() {
+    const live = q('#run-live');
+    const label = q('#run-live-label');
+    if (!live || !local.detail) return;
+    const active = !local.terminal;
+    live.classList.toggle('is-live', active && state.sse.connected);
+    const dot = live.querySelector('.dot');
+    if (dot) dot.className = 'dot ' + (active ? (state.sse.connected ? 'is-live' : 'is-warn') : 'is-idle');
+    if (label) label.textContent = active ? (state.sse.connected ? 'SSE live' : 'polling') : 'archived';
+  }
+
+  function renderAll() {
+    if (!local.detail) return;
+    renderRunHead();
+    renderRunStats();
+    renderRunIntents();
+    renderRunFindings();
+    renderRunEvidence();
+    renderRunFacts();
+    renderRunAgents();
+    renderRunGraph();
+    updateLiveIndicator();
+  }
+
+  function renderShell() {
+    view.innerHTML = `<div class="run-page">
+      <div class="run-top">${backLink('#/runs', 'All runs')}<section class="panel run-head reveal" id="run-head"></section></div>
+      <div class="run-stats" id="run-stats"></div>
+      <div class="run-grid">
+        <div class="run-col-main">
+          <section class="panel run-section reveal" id="run-intents-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('list')} Execution plan</div><div class="panel-title">Intent timeline</div><div class="panel-sub">Each intent is dispatched to a worker; outcomes are projected from the event log.</div></div></div><div id="run-intents"></div></section>
+          <section class="panel run-section reveal" id="run-findings-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('shield')} Proven results</div><div class="panel-title">Findings</div></div><div class="panel-actions"><span class="result-count" id="run-findings-count"></span><a class="view-all" href="#/findings">All findings ${icon('arrow-right')}</a></div></div><div id="run-findings"></div></section>
+          <section class="panel run-section reveal" id="run-evidence-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Proof trail</div><div class="panel-title">Evidence</div></div><div class="panel-actions"><span class="result-count" id="run-evidence-count"></span><a class="view-all" href="#/evidence">Vault ${icon('arrow-right')}</a></div></div><div id="run-evidence"></div></section>
+        </div>
+        <div class="run-col-side">
+          <section class="panel run-section run-agents reveal" id="run-agents-panel">
+            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div></div><div class="panel-actions"><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
+            <div id="run-agent-tabs" class="agent-tabs" role="tablist" aria-label="Agents"></div>
+            <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
+            <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
+          </section>
+          <section class="panel run-section reveal" id="run-facts-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('spark')} Knowledge</div><div class="panel-title">Facts</div></div><div class="panel-actions"><span class="result-count" id="run-facts-count"></span></div></div><div id="run-facts"></div></section>
+          <section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  // ---- live updates ----
+  function applyLoaded(loaded) {
+    // preserve locally received events the projection may not have caught up with yet
+    const prevEvents = safeArray(local.detail && local.detail.events);
+    const next = { ...loaded.detail, events: safeArray(loaded.detail.events).slice() };
+    const keys = new Set(next.events.map(agentEventKey));
+    for (const e of prevEvents) { const k = agentEventKey(e); if (!keys.has(k)) { next.events.push(e); keys.add(k); } }
+    next.events.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0) || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+    local.detail = next;
+    local.evidence = loaded.evidence;
+    local.graph = loaded.graph;
+    local.seen = new Set(next.events.map(agentEventKey));
+    local.lastEventId = next.events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+    local.terminal = isTerminalStatus(next.run.status);
+  }
+
+  function scheduleRefresh(delay = 450) {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(async () => { refreshTimer = null; await refresh(); }, delay);
+  }
+
+  async function refresh() {
+    if (!isCurrent(token)) return;
+    if (local.loading) { local.refreshQueued = true; return; }
+    local.loading = true;
+    const t = q('#run-transcript');
+    const nearBottom = t ? (t.scrollHeight - t.scrollTop - t.clientHeight < 64) : true;
+    try {
+      const loaded = await fetchAll();
+      if (!isCurrent(token)) return;
+      applyLoaded(loaded);
+      renderAll();
+      const t2 = q('#run-transcript');
+      if (t2) {
+        if (nearBottom || local.autoScroll) { t2.scrollTop = t2.scrollHeight; local.autoScroll = true; }
+        else { local.autoScroll = false; const jump = q('#run-jump-latest'); if (jump) jump.hidden = false; }
+      }
+    } catch { /* keep the last good state on transient refresh errors */ } finally {
+      local.loading = false;
+      if (local.refreshQueued) { local.refreshQueued = false; scheduleRefresh(180); }
+    }
+  }
+
+  function appendTranscriptEvent(ev) {
+    const t = q('#run-transcript');
+    if (!t) return;
+    if (local.activeAgent !== 'all' && ev.agent_id !== local.activeAgent) return;
+    const nearBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 56;
+    const emptyEl = t.querySelector('.transcript-empty');
+    if (emptyEl) emptyEl.remove();
+    const tpl = document.createElement('template');
+    tpl.innerHTML = transcriptItemHTML(ev).trim();
+    const node = tpl.content.firstElementChild;
+    if (node) t.appendChild(node);
+    if (nearBottom || local.autoScroll) { t.scrollTop = t.scrollHeight; local.autoScroll = true; }
+    else { const jump = q('#run-jump-latest'); if (jump) jump.hidden = false; }
+    const meta = q('#run-transcript-meta');
+    if (meta) {
+      const n = transcriptEvents().length;
+      meta.textContent = `${n} event${n === 1 ? '' : 's'}${local.activeAgent === 'all' ? ' · all agents' : ''}`;
+    }
+  }
+
+  function absorbAgentEvent(ev) {
+    if (!local.detail) return false;
+    if (ev.run_id && ev.run_id !== runId) return false;
+    const key = agentEventKey(ev);
+    if (local.seen.has(key)) return false;
+    local.seen.add(key);
+    if (ev.id != null) local.lastEventId = Math.max(local.lastEventId, Number(ev.id) || 0);
+    // avoid duplicate if an event with the same id is already in the transcript list
+    if (!local.detail.events.some((e) => agentEventKey(e) === key)) {
+      local.detail.events.push(ev);
+      local.detail.events.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0) || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+      const agent = findAgent(ev.agent_id);
+      if (agent) agent.event_count = (Number(agent.event_count) || 0) + 1;
+      renderAgentTabs();
+      appendTranscriptEvent(ev);
+      renderRunStats();
+    }
+    return true;
+  }
+
+  async function pollEvents() {
+    if (local.loadingPoll || local.loading || local.terminal) return;
+    local.loadingPoll = true;
+    try {
+      const after = local.lastEventId || 0;
+      const events = await api.get(`/api/runs/${enc(runId)}/events?after=${enc(after)}&limit=500`);
+      if (!isCurrent(token)) return;
+      let got = 0;
+      for (const raw of safeArray(events)) {
+        const ae = normalizeAgentEvent(raw);
+        if (ae && absorbAgentEvent(ae)) got++;
+      }
+      if (got > 0) scheduleRefresh(350);
+    } catch { /* transient */ } finally {
+      local.loadingPoll = false;
+    }
+  }
+
+  function onServerEvent(ev) {
+    if (!local.detail) return;
+    const rid = ev.run_id || (ev.data && ev.data.run_id) || null;
+    if (rid && rid !== runId) return;
+    if (ev.kind === 'agent_event') {
+      const ae = normalizeAgentEvent(ev.data);
+      if (!ae) return;
+      if (ae.run_id && ae.run_id !== runId) return;
+      absorbAgentEvent(ae);
+      if (['spawned', 'plan', 'finding', 'fact', 'completed', 'failed', 'cancelled', 'pause_requested', 'resumed', 'error'].includes(ae.kind)) {
+        scheduleRefresh(ae.kind === 'completed' || ae.kind === 'failed' || ae.kind === 'cancelled' ? 350 : 550);
+      }
+      return;
+    }
+    if (['run', 'intent', 'finding', 'evidence', 'graph'].includes(ev.kind)) {
+      scheduleRefresh(450);
+    }
+  }
+
+  // ---- actions ----
+  async function doAction(btn, action, label) {
+    await withBusy(btn, label, async () => {
+      try {
+        const res = await api.postNoBody(`/api/runs/${enc(runId)}/${action}`);
+        const titles = { pause: 'Pause requested', resume: 'Run resumed', cancel: 'Run cancelled' };
+        toast({ type: action === 'resume' ? 'success' : 'info', title: titles[action] || 'Run updated', message: (res && res.message) || (res && res.status) || '' });
+        await refresh();
+        refreshShell();
+      } catch (err) {
+        toast({ type: 'error', title: `Could not ${action} run`, message: err.message });
+      }
+    });
+  }
+
+  function bindRunPage() {
+    const pageEl = q('.run-page');
+    if (!pageEl) return;
+    const onClick = async (e) => {
+      const tab = e.target.closest('[data-agent-tab]');
+      if (tab) {
+        local.activeAgent = tab.getAttribute('data-agent-tab') || 'all';
+        renderAgentTabs();
+        renderTranscript();
+        return;
+      }
+      if (e.target.closest('#run-jump-latest')) {
+        const t = q('#run-transcript');
+        if (t) { t.scrollTop = t.scrollHeight; local.autoScroll = true; }
+        const jump = q('#run-jump-latest'); if (jump) jump.hidden = true;
+        return;
+      }
+      const btn = e.target.closest('[data-run-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-run-action');
+      const run = local.detail && local.detail.run;
+      if (!run) return;
+      if (action === 'pause') { await doAction(btn, 'pause', 'Pausing…'); return; }
+      if (action === 'resume') { await doAction(btn, 'resume', 'Resuming…'); return; }
+      if (action === 'cancel') {
+        const ok = await confirmDialog({ kicker: 'CANCEL RUN', title: 'Cancel this run?', message: 'Running workers are signalled to stop. Finished intents keep their findings and evidence; pending intents are left unfinished.', confirmLabel: 'Cancel run', cancelLabel: 'Keep running', danger: true });
+        if (!ok) return;
+        await doAction(btn, 'cancel', 'Cancelling…');
+        return;
+      }
+      if (action === 'fork') { openForkModal(run); return; }
+      if (action === 'report') { openReportModal({ runId: run.id, runGoal: run.goal }); }
+    };
+    pageEl.addEventListener('click', onClick);
+    const t = q('#run-transcript');
+    const onScroll = () => {
+      if (!t) return;
+      const near = t.scrollHeight - t.scrollTop - t.clientHeight < 56;
+      local.autoScroll = near;
+      const jump = q('#run-jump-latest');
+      if (jump) jump.hidden = near || t.scrollHeight <= t.clientHeight + 4;
+    };
+    if (t) t.addEventListener('scroll', onScroll, { passive: true });
+    const onVis = () => { if (!document.hidden && isCurrent(token) && !local.terminal) refresh(); };
+    document.addEventListener('visibilitychange', onVis);
+    cleanupFns.push(() => { pageEl.removeEventListener('click', onClick); if (t) t.removeEventListener('scroll', onScroll); document.removeEventListener('visibilitychange', onVis); });
+  }
+
+  // ---- initial load ----
+  let initial;
+  try {
+    initial = await fetchAll();
+  } catch (err) {
+    if (!isCurrent(token)) return;
+    view.innerHTML = `${backLink('#/runs', 'All runs')}<div class="panel">${errorState(err, { title: 'Could not load this run', hint: 'It may have been removed, or the API server is still starting.' })}</div>`;
+    bindRetry(view, () => renderRoute());
+    return;
+  }
+  if (!isCurrent(token)) return;
+  applyLoaded(initial);
+  renderShell();
+  renderAll();
+  bindRunPage();
+  state.pageEventHandler = onServerEvent;
+
+  syncTimer = setInterval(async () => {
+    if (!isCurrent(token) || document.hidden || !local.detail) return;
+    updateLiveIndicator();
+    if (local.terminal) return;
+    local.syncTick++;
+    if (!state.sse.connected) await pollEvents();
+    if (local.syncTick % 2 === 0 || !state.sse.connected) await refresh();
+  }, 1700);
+  onLeave(() => {
+    if (syncTimer) clearInterval(syncTimer);
+    if (refreshTimer) clearTimeout(refreshTimer);
+    for (const fn of cleanupFns) { try { fn(); } catch { /* noop */ } }
+    cleanupFns = [];
+  });
+}
+
+
+// ---------------------------------------------------------------------------
+// 6h. Findings list + finding detail
+// ---------------------------------------------------------------------------
+
+function findingMatches(f, filters) {
+  const needle = String(filters.q || '').trim().toLowerCase();
+  if (filters.severity !== 'all' && f.severity !== filters.severity) return false;
+  if (filters.cls !== 'all' && f.class !== filters.cls) return false;
+  if (filters.status !== 'all' && f.status !== filters.status) return false;
+  if (!needle) return true;
+  const hay = [f.id, f.code, f.title, f.summary, f.root_cause, f.target, f.remediation, classLabel(f.class), ...(f.tags || [])].join(' ').toLowerCase();
+  return needle.split(/\s+/).every((part) => hay.includes(part));
+}
+
+function findingCardHTML(f, q) {
+  const sev = SEVERITIES.includes(f.severity) ? f.severity : 'info';
+  return `<a class="finding-card sev-${sev}" href="#/findings/${enc(f.id)}">
+    <span class="fc-stripe" aria-hidden="true"></span>
+    <span class="fc-body">
+      <span class="fc-top">${sevBadge(f.severity)} ${f.code ? `<span class="code-chip">${esc(f.code)}</span>` : ''} ${classChip(f.class)} ${findingStatusPill(f.status)}</span>
+      <span class="fc-title">${highlight(f.title || f.id, q)}</span>
+      <span class="fc-summary">${f.summary ? highlight(f.summary, q) : 'No summary recorded.'}</span>
+      <span class="fc-foot">
+        <span class="fc-meta">${icon('crosshair')} ${esc(truncate(f.target || 'unknown target', 34))}</span>
+        <span class="fc-meta">${icon('archive')} ${safeArray(f.evidence_ids).length} evidence</span>
+        <span class="fc-meta">${icon('spark')} ${esc(f.confidence || '—')} confidence</span>
+        <span class="spacer"></span>
+        <span class="fc-meta" title="${esc(f.updated_at || f.created_at || '')}">${esc(timeAgo(f.updated_at || f.created_at))}</span>
+        <span class="fc-arrow">${icon('chevron-right')}</span>
+      </span>
+    </span>
+  </a>`;
+}
+
+function findingRowHTML(f, q) {
+  return `<tr>
+    <td>${sevBadge(f.severity)}</td>
+    <td><a class="t-title" href="#/findings/${enc(f.id)}">${highlight(f.title || f.id, q)}</a><div class="t-target">${esc(f.target || 'unknown target')}</div></td>
+    <td>${f.code ? `<span class="t-code">${esc(f.code)}</span>` : '<span class="dim">—</span>'}</td>
+    <td>${classChip(f.class)}</td>
+    <td>${findingStatusPill(f.status)}</td>
+    <td><span class="mono" style="font-size:10px;color:var(--muted)">${esc(f.confidence || '—')}</span></td>
+    <td><span class="mono" style="font-size:10px">${safeArray(f.evidence_ids).length}</span></td>
+    <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(f.updated_at || '')}">${esc(timeAgo(f.updated_at || f.created_at))}</span></td>
+  </tr>`;
+}
+
+async function pageFindings(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const filters = {
+    q: state.route.query.q || '',
+    severity: SEVERITIES.includes(state.route.query.severity) ? state.route.query.severity : 'all',
+    cls: state.route.query.class || 'all',
+    status: FINDING_STATUSES.includes(state.route.query.status) ? state.route.query.status : 'all',
+  };
+  let all = [];
+  let classKeys = Object.keys(CLASS_META);
+
+  view.innerHTML = `${pageHead({
+    kicker: 'INTELLIGENCE',
+    title: 'Findings',
+    sub: 'Evidence-backed vulnerabilities proven against real Freenet contracts. Every finding carries root cause, exploit steps, target, remediation and links to content-addressed evidence.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="findings-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/vectors">${icon('crosshair')} Attack Lab</a>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="filter-search">${icon('search')}<input class="input" id="findings-search" type="search" placeholder="Search title, code, target, summary…" aria-label="Search findings" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+    <select class="select filter-select" id="findings-class" aria-label="Filter by vector class"></select>
+    <select class="select filter-select" id="findings-status" aria-label="Filter by triage status"><option value="all">All statuses</option>${FINDING_STATUSES.map((s) => `<option value="${s}"${filters.status === s ? ' selected' : ''}>${esc(FINDING_STATUS_META[s].label)}</option>`).join('')}</select>
+    <span class="spacer" style="flex:1"></span>
+    <span class="result-count" id="findings-count" aria-live="polite">loading…</span>
+    <div class="view-toggle" role="group" aria-label="View mode">
+      <button type="button" data-findings-view="cards" class="${state.findingsView === 'cards' ? 'is-active' : ''}" title="Card view" aria-label="Card view">${icon('layout')}</button>
+      <button type="button" data-findings-view="table" class="${state.findingsView === 'table' ? 'is-active' : ''}" title="Table view" aria-label="Table view">${icon('list')}</button>
+    </div>
+  </div>
+  <div class="chips-scroll reveal" id="findings-sev-chips" style="margin-bottom:14px" role="group" aria-label="Filter by severity"></div>
+  <div id="findings-body"><div class="sk-grid" style="grid-template-columns:repeat(auto-fill,minmax(400px,1fr))">${Array.from({ length: 4 }, () => '<div class="sk" style="height:132px;border-radius:13px"></div>').join('')}</div></div>`;
+
+  const searchInput = q('#findings-search');
+  const classSel = q('#findings-class');
+  const statusSel = q('#findings-status');
+  const chipsEl = q('#findings-sev-chips');
+  const bodyEl = q('#findings-body');
+  const countEl = q('#findings-count');
+
+  function renderClassOptions() {
+    const present = new Set(all.map((f) => f.class));
+    const keys = classKeys.filter((k) => present.has(k));
+    for (const k of present) if (!keys.includes(k)) keys.push(k);
+    if (filters.cls !== 'all' && !keys.includes(filters.cls)) filters.cls = 'all';
+    classSel.innerHTML = `<option value="all">All classes</option>` + keys.map((k) => `<option value="${esc(k)}"${filters.cls === k ? ' selected' : ''}>${esc(classLabel(k))}</option>`).join('');
+    classSel.value = filters.cls;
+  }
+
+  function renderChips() {
+    const counts = {};
+    for (const f of all) counts[f.severity] = (counts[f.severity] || 0) + 1;
+    const chips = [{ key: 'all', label: 'All severities', count: all.length, color: null }].concat(SEVERITIES.filter((s) => counts[s] || s !== 'info').map((s) => ({ key: s, label: SEV_META[s].label, count: counts[s] || 0, color: SEV_META[s].color })));
+    chipsEl.innerHTML = chips.map((c) => `<button class="chip${filters.severity === c.key ? ' is-active' : ''}" type="button" data-findings-sev="${c.key}" aria-pressed="${filters.severity === c.key}">${c.color ? `<span class="sev-swatch" style="background:${c.color}"></span>` : ''}<span>${esc(c.label)}</span><span class="chip-count">${c.count}</span></button>`).join('');
+  }
+
+  function renderBody() {
+    const items = all.filter((f) => findingMatches(f, filters)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+    countEl.textContent = `${items.length} of ${all.length} finding${all.length === 1 ? '' : 's'}`;
+    if (!all.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'shield', title: 'No findings recorded yet', text: 'Run an exploit vector from the Attack Lab or launch an agent run. Proven exploits become findings with root cause, exploit steps and evidence here.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-findings-newrun' }] })}</div>`;
+      return;
+    }
+    if (!items.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No findings match these filters', text: 'Try a broader search, another severity or clear the filters to see every finding.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-findings-clear' }], inline: true })}</div>`;
+      return;
+    }
+    if (state.findingsView === 'table') {
+      bodyEl.innerHTML = `<div class="panel panel--flush reveal"><div class="table-wrap"><table class="data finding-table">
+        <thead><tr><th>Severity</th><th>Finding</th><th>Code</th><th>Class</th><th>Status</th><th>Conf.</th><th>Evid.</th><th>Updated</th></tr></thead>
+        <tbody>${items.map((f) => findingRowHTML(f, filters.q)).join('')}</tbody>
+      </table></div></div>`;
+    } else {
+      bodyEl.innerHTML = `<div class="finding-cards reveal">${items.map((f) => findingCardHTML(f, filters.q)).join('')}</div>`;
+    }
+  }
+
+  async function load() {
+    try {
+      const findings = await api.get('/api/findings');
+      if (!isCurrent(token)) return;
+      all = safeArray(findings);
+      renderClassOptions();
+      renderChips();
+      renderBody();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      all = [];
+      bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load findings', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(bodyEl, () => load());
+      countEl.textContent = '—';
+    }
+  }
+
+  // bindings
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderBody(); }, 120));
+  classSel.addEventListener('change', () => { filters.cls = classSel.value; renderBody(); });
+  statusSel.addEventListener('change', () => { filters.status = statusSel.value; renderBody(); });
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-findings-sev]');
+    if (!btn) return;
+    filters.severity = btn.getAttribute('data-findings-sev') || 'all';
+    renderChips();
+    renderBody();
+  });
+  view.querySelectorAll('[data-findings-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.findingsView = btn.getAttribute('data-findings-view') === 'table' ? 'table' : 'cards';
+      storeSet('artex.findingsView', state.findingsView);
+      view.querySelectorAll('[data-findings-view]').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderBody();
+    });
+  });
+  bodyEl.addEventListener('click', (e) => {
+    if (e.target.closest('[data-findings-newrun]')) { e.preventDefault(); openCreateRunModal(); }
+    else if (e.target.closest('[data-findings-clear]')) {
+      filters.q = ''; filters.severity = 'all'; filters.cls = 'all'; filters.status = 'all';
+      searchInput.value = ''; statusSel.value = 'all'; classSel.value = 'all';
+      renderChips(); renderBody();
+    }
+  });
+  q('#findings-refresh-btn').addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+
+  const reloadSoon = debounce(() => { if (isCurrent(token)) load(); }, 550);
+  state.pageEventHandler = (ev) => { if (ev.kind === 'finding') reloadSoon(); };
+  onLeave(() => reloadSoon.cancel());
+
+  await load();
+}
+
+// ---- finding detail --------------------------------------------------------
+
+function findingExtras(f) {
+  const d = asObject(f.details);
+  const r = asObject(d.result);
+  const obs = [...safeArray(r.observations), ...safeArray(d.observations)];
+  const facts = [...safeArray(r.facts), ...safeArray(d.facts)];
+  return { obs: Array.from(new Set(obs.filter(Boolean))), facts: Array.from(new Set(facts.filter(Boolean))) };
+}
+
+function evidenceGalleryHTML(evidence) {
+  if (!evidence.length) {
+    return emptyState({ iconName: 'archive', title: 'No evidence linked', text: 'This finding was recorded without evidence rows attached. Check the evidence vault for blobs from the same run.', actions: [{ label: 'Open evidence vault', href: '#/evidence', variant: 'btn-secondary', icon: 'archive' }], inline: true });
+  }
+  return `<div class="ev-gallery">${evidence.map((e) => {
+    const km = evidenceKind(e.kind);
+    return `<div class="ev-card ek-${esc(e.kind || 'file')}">
+      <div class="ev-card-kind">${icon(km.icon)}</div>
+      <div class="ev-card-main">
+        <div class="ev-card-top">${evidenceKindPill(e.kind)}<span class="ev-card-label">${esc(e.label || km.label)}</span></div>
+        <div class="ev-card-meta">
+          <span>${esc(e.content_type || 'application/octet-stream')}</span><span>·</span><span>${esc(fmtBytes(e.size))}</span>
+          <span class="ev-sha">${icon('hash')} ${esc(shortId(e.sha256 || '', 16))}${e.sha256 ? copyBtn(e.sha256, 'Copy blake3 hash') : ''}</span>
+          <span>·</span><span>${esc(timeAgo(e.created_at))}</span>
+        </div>
+        <div class="ev-card-actions">${evidenceInspectButton(e)} ${evidenceDownloadLink(e)}${e.run_id ? `<a class="btn btn-xs btn-ghost" href="#/runs/${enc(e.run_id)}">${icon('activity')} Run</a>` : ''}</div>
+      </div>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+async function pageFindingDetail(view, token, findingId) {
+  const q = (sel) => view.querySelector(sel);
+  if (!findingId) { view.innerHTML = `<div class="panel">${errorState(new Error('No finding id in the URL'), { title: 'Missing finding id', retry: false })}</div>`; return; }
+  view.innerHTML = `${backLink('#/findings', 'All findings')}<div class="sk sk-panel" style="height:170px;margin-bottom:14px;border-radius:18px"></div><div class="fd-grid"><div class="fd-main"><div class="sk sk-tall"></div><div class="sk sk-panel" style="height:220px"></div></div><div class="fd-side"><div class="sk sk-panel" style="height:280px"></div></div></div>`;
+
+  let finding = null;
+  let evidence = [];
+  let relatedVector = null;
+  let loadSeq = 0;
+
+  async function fetchFinding() {
+    const res = await api.get(`/api/findings/${enc(findingId)}`);
+    let f; let ev;
+    if (res && res.finding && typeof res.finding === 'object') { f = res.finding; ev = safeArray(res.evidence); }
+    else { f = res; ev = safeArray(res && res.evidence); }
+    if (!f || typeof f !== 'object' || !f.id) throw new ApiError('Finding not found', 404, `/api/findings/${findingId}`);
+    if (!ev.length) {
+      const evAll = await api.get('/api/evidence').catch(() => []);
+      const ids = new Set(safeArray(f.evidence_ids));
+      ev = safeArray(evAll).filter((e) => e.finding_id === f.id || ids.has(e.id));
+    }
+    let vec = null;
+    if (f.vector_id) {
+      const vecs = await api.get('/api/vectors').catch(() => []);
+      vec = safeArray(vecs).find((v) => v.id === f.vector_id) || null;
+    }
+    return { finding: f, evidence: ev, vector: vec };
+  }
+
+  function renderFindingPage() {
+    const f = finding;
+    if (!f) return;
+    const sev = SEVERITIES.includes(f.severity) ? f.severity : 'info';
+    const extras = findingExtras(f);
+    const steps = safeArray(f.exploit_steps);
+    const ev = evidence;
+    const vec = relatedVector;
+    const runLink = f.run_id ? `#/runs/${enc(f.run_id)}` : null;
+    const vecLink = f.vector_id ? `#/vectors?q=${enc(f.vector_id)}` : null;
+    const skillLink = vec && vec.skill ? `#/skills/${enc(vec.skill)}` : null;
+    const hasDetails = f.details && typeof f.details === 'object' && Object.keys(f.details).length > 0;
+    const statusOptions = FINDING_STATUSES.map((s) => `<option value="${s}"${f.status === s ? ' selected' : ''}>${esc(FINDING_STATUS_META[s].label)}</option>`).join('');
+
+    view.innerHTML = `${backLink('#/findings', 'All findings')}
+      <article class="paper reveal">
+        <section class="panel fd-head">
+          <div class="fd-title-row">
+            <div class="fd-title-main">
+              <div class="kicker kicker--red">${icon('shield')} Finding ${f.code ? esc(f.code) : ''} ${runLink ? `<span class="dim">·</span> <a href="${runLink}" style="color:inherit;text-decoration:underline;text-decoration-color:rgba(251,85,112,.4);text-underline-offset:2px">${esc(shortId(f.run_id, 14))}</a>` : ''}</div>
+              <h1 class="fd-title">${esc(f.title || f.id)}</h1>
+              <div class="fd-meta">
+                ${sevBadge(f.severity)} ${classChip(f.class)} ${findingStatusPill(f.status)} ${pill('confidence: ' + (f.confidence || '—'), 'gray', { iconName: 'spark' })}
+                <span class="meta-item">${icon('crosshair')} ${esc(truncate(f.target || 'unknown target', 56))}</span>
+                <span class="meta-item">${icon('clock')} updated ${esc(timeAgo(f.updated_at || f.created_at))}</span>
+                <span class="meta-item" title="${esc(f.id)}">${icon('hash')} ${esc(f.id)}</span>
+              </div>
+            </div>
+            <div class="fd-actions">
+              <div class="triage"><label class="triage-label" for="fd-status-select">Triage</label><select class="select" id="fd-status-select" aria-label="Update finding status">${statusOptions}</select></div>
+            </div>
+          </div>
+          ${f.summary ? `<p class="fd-summary">${esc(f.summary)}</p>` : ''}
+        </section>
+        <div class="fd-grid" style="margin-top:14px">
+          <div class="fd-main">
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('bug')} Anatomy</div><div class="panel-title">Root cause</div></div></div>
+              ${f.root_cause ? `<div class="prose-block">${renderMarkdown(f.root_cause)}</div>` : '<p class="muted" style="font-size:12.5px">No root cause recorded.</p>'}
+              ${hasDetails ? `<details class="detail-json"><summary>${icon('chevron-right')} Raw details JSON (oracle output, params, evidence drafts)</summary><pre class="code">${esc(truncate(safeJson(f.details), 12000))}</pre></details>` : ''}
+            </section>
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Reproduction</div><div class="panel-title">Exploit steps</div></div></div>
+              ${steps.length ? `<ol class="steps-list">${steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : '<p class="muted" style="font-size:12.5px">No exploit steps recorded for this finding.</p>'}
+            </section>
+            ${(extras.obs.length || extras.facts.length) ? `<section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('eye')} Observations</div><div class="panel-title">What the oracle saw</div></div></div>
+              ${extras.obs.length ? `<ul class="obs-list">${extras.obs.map((o) => `<li>${esc(typeof o === 'string' ? o : safeJson(o))}</li>`).join('')}</ul>` : ''}
+              ${extras.facts.length ? `<div class="detail-block-title" style="margin-top:${extras.obs.length ? '12px' : '0'}">${icon('spark')} Facts</div><ul class="obs-list is-facts">${extras.facts.map((o) => `<li>${esc(typeof o === 'string' ? o : safeJson(o))}</li>`).join('')}</ul>` : ''}
+            </section>` : ''}
+            <section class="panel" id="fd-evidence">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('archive')} Evidence gallery</div><div class="panel-title">Proof attached to this finding <span class="muted" style="font-weight:500;font-size:12px">· ${ev.length}</span></div><div class="panel-sub">Click Inspect to pretty-print requests/responses, view state hex or render images. Downloads are raw bytes.</div></div><div class="panel-actions"><a class="view-all" href="#/evidence">Evidence vault ${icon('arrow-right')}</a></div></div>
+              ${evidenceGalleryHTML(ev)}
+            </section>
+          </div>
+          <div class="fd-side">
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('clock')} Provenance</div><div class="panel-title">Timeline &amp; source</div></div></div>
+              <div class="prov-timeline">
+                <div class="prov-row"><span class="prov-dot"></span><div><span class="prov-label">Finding recorded</span><span class="prov-time">${esc(fmtDateTime(f.created_at, true))} · ${esc(timeAgo(f.created_at))}</span></div></div>
+                <div class="prov-row is-updated"><span class="prov-dot"></span><div><span class="prov-label">Last updated</span><span class="prov-time">${esc(fmtDateTime(f.updated_at, true))} · ${esc(timeAgo(f.updated_at))}</span></div></div>
+                ${f.run_id ? `<div class="prov-row"><span class="prov-dot"></span><div><span class="prov-label">Source run</span><span class="prov-time"><a href="${runLink}">${esc(f.run_id)}</a></span></div></div>` : ''}
+              </div>
+              <div class="prov-kv kv">
+                <div class="kv-row"><span class="kv-key">Finding ID</span><span class="kv-val mono">${esc(f.id)} ${copyBtn(f.id, 'Copy finding id')}</span></div>
+                ${f.code ? `<div class="kv-row"><span class="kv-key">Code</span><span class="kv-val mono">${esc(f.code)}</span></div>` : ''}
+                <div class="kv-row"><span class="kv-key">Vector</span><span class="kv-val">${f.vector_id ? `<a href="${vecLink}" class="mono" style="font-size:11px">${esc(vec ? vec.code + ' · ' : '')}${esc(f.vector_id)}</a>` : '<span class="dim">—</span>'}</span></div>
+                <div class="kv-row"><span class="kv-key">Run</span><span class="kv-val">${f.run_id ? `<a href="${runLink}" class="mono" style="font-size:11px">${esc(shortId(f.run_id, 18))}</a>` : '<span class="dim">—</span>'}</span></div>
+                <div class="kv-row"><span class="kv-key">Instance</span><span class="kv-val">${f.instance_id ? `<span class="mono" style="font-size:11px">${esc(f.instance_id)}</span>` : '<span class="dim">—</span>'}</span></div>
+                <div class="kv-row"><span class="kv-key">Target</span><span class="kv-val">${esc(f.target || '—')}</span></div>
+                <div class="kv-row"><span class="kv-key">Source</span><span class="kv-val">${esc(f.source || '—')}</span></div>
+                <div class="kv-row"><span class="kv-key">Confidence</span><span class="kv-val">${esc(f.confidence || '—')}</span></div>
+                <div class="kv-row"><span class="kv-key">Severity</span><span class="kv-val">${esc(SEV_META[sev].label)}</span></div>
+              </div>
+              <div class="cluster" style="margin-top:12px">
+                ${runLink ? `<a class="btn btn-xs btn-secondary" href="${runLink}">${icon('activity')} Open run</a>` : ''}
+                ${vecLink ? `<a class="btn btn-xs btn-secondary" href="${vecLink}">${icon('crosshair')} Vector</a>` : ''}
+                ${skillLink ? `<a class="btn btn-xs btn-secondary" href="${skillLink}">${icon('book')} Playbook</a>` : ''}
+                ${f.run_id ? `<a class="btn btn-xs btn-ghost" href="#/graph?run_id=${enc(f.run_id)}">${icon('graph')} Graph</a>` : ''}
+              </div>
+            </section>
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('lock')} Fix guidance</div><div class="panel-title">Remediation</div></div></div>
+              ${f.remediation ? `<div class="prose-block">${renderMarkdown(f.remediation)}</div>` : '<p class="muted" style="font-size:12.5px">No remediation recorded yet. Triage the finding to Confirmed, then add a fix note when the contract or host is patched.</p>'}
+            </section>
+            ${(f.tags && f.tags.length) ? `<section class="panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('hash')} Tags</div><div class="panel-title">Labels</div></div></div><div class="cluster">${f.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div></section>` : ''}
+            <section class="panel">
+              <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('send')} Deliver</div><div class="panel-title">Report &amp; share</div></div></div>
+              <p class="hint" style="margin-bottom:10px">Generate a report from this finding's run, or export the full report set from the Reports page.</p>
+              <div class="cluster"><button class="btn btn-sm btn-secondary" type="button" id="fd-report-btn">${icon('file')} Generate report</button><a class="btn btn-sm btn-ghost" href="#/reports">${icon('arrow-right')} Reports</a></div>
+            </section>
+          </div>
+        </div>
+      </article>`;
+
+    const statusSel = q('#fd-status-select');
+    if (statusSel) {
+      statusSel.addEventListener('change', async () => {
+        const next = statusSel.value;
+        const prev = f.status;
+        statusSel.disabled = true;
+        try {
+          const updated = await api.patch(`/api/findings/${enc(f.id)}`, { status: next });
+          finding = (updated && updated.id) ? { ...finding, ...updated } : { ...finding, status: next };
+          toast({ type: 'success', title: 'Finding status updated', message: `${finding.code || finding.id} → ${(FINDING_STATUS_META[next] || {}).label || next}` });
+          refreshShell();
+          if (isCurrent(token)) renderFindingPage();
+        } catch (err) {
+          statusSel.value = prev;
+          statusSel.disabled = false;
+          toast({ type: 'error', title: 'Could not update status', message: err.message || 'Unknown error' });
+        }
+      });
+    }
+    q('#fd-report-btn')?.addEventListener('click', () => openReportModal({ runId: f.run_id || '', runGoal: f.title || '' }));
+  }
+
+  async function load() {
+    const seq = ++loadSeq;
+    try {
+      const res = await fetchFinding();
+      if (seq !== loadSeq || !isCurrent(token)) return;
+      finding = res.finding; evidence = res.evidence; relatedVector = res.vector;
+      renderFindingPage();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      view.innerHTML = `${backLink('#/findings', 'All findings')}<div class="panel">${errorState(err, { title: 'Could not load this finding', hint: 'It may have been removed, or the API server is still starting.' })}</div>`;
+      bindRetry(view, () => renderRoute());
+    }
+  }
+
+  const reloadSoon = debounce(async () => {
+    if (!isCurrent(token)) return;
+    try {
+      const res = await fetchFinding();
+      if (!isCurrent(token)) return;
+      finding = res.finding; evidence = res.evidence; relatedVector = res.vector;
+      renderFindingPage();
+    } catch { /* keep current view */ }
+  }, 650);
+  state.pageEventHandler = (ev) => {
+    if (ev.kind === 'finding' && ev.data && ev.data.id === findingId) reloadSoon();
+    else if (ev.kind === 'evidence' && finding && ev.run_id && finding.run_id && ev.run_id === finding.run_id) reloadSoon();
+  };
+  onLeave(() => reloadSoon.cancel());
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 6i. Evidence vault
+// ---------------------------------------------------------------------------
+
+function evidenceTileHTML(e) {
+  const km = evidenceKind(e.kind);
+  return `<article class="ev-tile reveal">
+    <div class="ev-tile-top">${evidenceKindPill(e.kind)}<span class="mono" style="font-size:8.5px;color:var(--dim)">${esc(e.content_type || 'application/octet-stream')}</span></div>
+    <div class="ev-tile-label" title="${esc(e.label || '')}">${esc(e.label || km.label)}</div>
+    <div class="ev-tile-meta"><span>${icon('clock')} ${esc(timeAgo(e.created_at))}</span><span>·</span><span>${esc(fmtBytes(e.size))}</span><span>·</span><span class="ev-sha">${icon('hash')} ${esc(shortId(e.sha256 || '', 14))}${e.sha256 ? copyBtn(e.sha256, 'Copy blake3 hash') : ''}</span></div>
+    <div class="ev-tile-foot">
+      <div class="ev-tile-links">
+        ${e.run_id ? `<a href="#/runs/${enc(e.run_id)}" title="Source run">${icon('activity')} run ${esc(shortId(e.run_id, 10))}</a>` : ''}
+        ${e.finding_id ? `<a href="#/findings/${enc(e.finding_id)}" title="Linked finding">${icon('shield')} finding ${esc(shortId(e.finding_id, 10))}</a>` : ''}
+      </div>
+      <span class="spacer"></span>
+      ${evidenceInspectButton(e, 'btn btn-xs btn-secondary')}
+      ${evidenceDownloadLink(e, 'btn btn-xs btn-ghost')}
+    </div>
+  </article>`;
+}
+
+function evidenceRowHTML(e) {
+  return `<tr>
+    <td><div class="cell-main">${esc(e.label || evidenceKind(e.kind).label)}</div><div class="cell-sub mono">${esc(e.id)}</div></td>
+    <td>${evidenceKindPill(e.kind)}</td>
+    <td><span class="mono" style="font-size:10px">${esc(fmtBytes(e.size))}</span><div class="cell-sub">${esc(e.content_type || '')}</div></td>
+    <td>${hashCopy(e.sha256 || '', shortId(e.sha256 || '', 16))}</td>
+    <td><div class="cluster" style="gap:4px">${e.run_id ? `<a class="tag" href="#/runs/${enc(e.run_id)}" title="${esc(e.run_id)}">run ${esc(shortId(e.run_id, 9))}</a>` : ''}${e.finding_id ? `<a class="tag" href="#/findings/${enc(e.finding_id)}" title="${esc(e.finding_id)}">finding ${esc(shortId(e.finding_id, 9))}</a>` : ''}${!e.run_id && !e.finding_id ? '<span class="dim">—</span>' : ''}</div></td>
+    <td><span class="nowrap mono" style="font-size:10px;color:var(--muted)" title="${esc(fmtDateTime(e.created_at, true))}">${esc(timeAgo(e.created_at))}</span></td>
+    <td><div class="row-actions">${evidenceInspectButton(e, 'btn btn-xs btn-secondary')}<a class="icon-btn" href="/api/evidence/${enc(e.id)}/raw" download="${esc(e.id)}.bin" aria-label="Download evidence" title="Download raw">${icon('download')}</a></div></td>
+  </tr>`;
+}
+
+async function pageEvidence(view, token, openId) {
+  const q = (sel) => view.querySelector(sel);
+  const filters = { q: state.route.query.q || '', kind: EVIDENCE_KINDS.includes(state.route.query.kind) ? state.route.query.kind : 'all' };
+  let all = [];
+  let deepLinkOpened = false;
+
+  view.innerHTML = `${pageHead({
+    kicker: 'EVIDENCE VAULT',
+    title: 'Evidence',
+    sub: 'Every claim points at bytes. Requests, responses, before/after state, WASM and notes are content-addressed with blake3 and stored under the data directory — inspect them raw, pretty-printed or as hex.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="ev-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/findings">${icon('shield')} Findings</a>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="filter-search">${icon('search')}<input class="input" id="ev-search" type="search" placeholder="Search label, kind, hash, run, finding…" aria-label="Search evidence" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+    <span class="spacer" style="flex:1"></span>
+    <span class="result-count" id="ev-count" aria-live="polite">loading…</span>
+    <div class="view-toggle" role="group" aria-label="View mode">
+      <button type="button" data-ev-layout="grid" class="${state.evidenceView === 'grid' ? 'is-active' : ''}" title="Grid view" aria-label="Grid view">${icon('layout')}</button>
+      <button type="button" data-ev-layout="list" class="${state.evidenceView === 'list' ? 'is-active' : ''}" title="Table view" aria-label="Table view">${icon('list')}</button>
+    </div>
+  </div>
+  <div class="chips-scroll reveal" id="ev-kind-chips" style="margin-bottom:14px" role="group" aria-label="Filter by evidence kind"></div>
+  <div id="ev-body"><div class="ev-grid">${Array.from({ length: 6 }, () => '<div class="sk" style="height:140px;border-radius:13px"></div>').join('')}</div></div>`;
+
+  const searchInput = q('#ev-search');
+  const chipsEl = q('#ev-kind-chips');
+  const bodyEl = q('#ev-body');
+  const countEl = q('#ev-count');
+
+  function renderChips() {
+    const counts = {};
+    for (const e of all) counts[e.kind] = (counts[e.kind] || 0) + 1;
+    const chips = [{ key: 'all', label: 'All kinds', count: all.length, icon: 'archive' }].concat(EVIDENCE_KINDS.filter((k) => counts[k] || k === 'note').map((k) => ({ key: k, label: evidenceKind(k).label, count: counts[k] || 0, icon: evidenceKind(k).icon })));
+    chipsEl.innerHTML = chips.map((c) => `<button class="chip${filters.kind === c.key ? ' is-active' : ''}" type="button" data-ev-kind="${c.key}" aria-pressed="${filters.kind === c.key}">${icon(c.icon)}<span>${esc(c.label)}</span><span class="chip-count">${c.count}</span></button>`).join('');
+  }
+
+  function renderBody() {
+    const needle = filters.q.trim().toLowerCase();
+    const items = all.filter((e) => {
+      if (filters.kind !== 'all' && e.kind !== filters.kind) return false;
+      if (!needle) return true;
+      const hay = [e.id, e.label, e.kind, e.sha256, e.content_type, e.run_id, e.finding_id, e.path].join(' ').toLowerCase();
+      return needle.split(/\s+/).every((part) => hay.includes(part));
+    }).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    countEl.textContent = `${items.length} of ${all.length} blob${all.length === 1 ? '' : 's'}`;
+    if (!all.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'archive', title: 'No evidence captured yet', text: 'Evidence is recorded automatically when a vector or agent run executes: requests, responses, before/after state, transcript notes and WASM references.', actions: [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'New agent run', variant: 'btn-secondary', icon: 'plus', attrs: 'data-ev-newrun' }] })}</div>`;
+      return;
+    }
+    if (!items.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No evidence matches these filters', text: 'Try another kind, clear the search, or inspect the full vault.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-ev-clear' }], inline: true })}</div>`;
+      return;
+    }
+    if (state.evidenceView === 'grid') {
+      bodyEl.innerHTML = `<div class="ev-grid">${items.map(evidenceTileHTML).join('')}</div>`;
+    } else {
+      bodyEl.innerHTML = `<div class="panel panel--flush reveal"><div class="table-wrap"><table class="data">
+        <thead><tr><th>Evidence</th><th>Kind</th><th>Size / type</th><th>blake3</th><th>Links</th><th>Captured</th><th style="text-align:right">Actions</th></tr></thead>
+        <tbody>${items.map(evidenceRowHTML).join('')}</tbody>
+      </table></div></div>`;
+    }
+  }
+
+  async function load() {
+    try {
+      const evidence = await api.get('/api/evidence');
+      if (!isCurrent(token)) return;
+      all = safeArray(evidence);
+      renderChips();
+      renderBody();
+      if (openId && !deepLinkOpened) {
+        deepLinkOpened = true;
+        const target = all.find((e) => e.id === openId);
+        if (target) openEvidenceViewer(target);
+        else toast({ type: 'error', title: 'Evidence not found', message: `No evidence item with id ${openId}.` });
+      }
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      all = [];
+      bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load evidence', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(bodyEl, () => load());
+      chipsEl.innerHTML = '';
+      countEl.textContent = '—';
+    }
+  }
+
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderBody(); }, 120));
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-ev-kind]');
+    if (!btn) return;
+    filters.kind = btn.getAttribute('data-ev-kind') || 'all';
+    renderChips();
+    renderBody();
+  });
+  view.querySelectorAll('[data-ev-layout]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.evidenceView = btn.getAttribute('data-ev-layout') === 'grid' ? 'grid' : 'list';
+      storeSet('artex.evidenceView', state.evidenceView);
+      view.querySelectorAll('[data-ev-layout]').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderBody();
+    });
+  });
+  bodyEl.addEventListener('click', (e) => {
+    if (e.target.closest('[data-ev-newrun]')) { e.preventDefault(); openCreateRunModal(); }
+    else if (e.target.closest('[data-ev-clear]')) {
+      filters.q = ''; filters.kind = 'all';
+      searchInput.value = '';
+      renderChips(); renderBody();
+    }
+  });
+  q('#ev-refresh-btn').addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+
+  const reloadSoon = debounce(() => { if (isCurrent(token)) load(); }, 700);
+  state.pageEventHandler = (ev) => {
+    if (ev.kind === 'evidence' || ev.kind === 'finding') reloadSoon();
+  };
+  onLeave(() => reloadSoon.cancel());
+
+  await load();
+}
+
+
+// ---------------------------------------------------------------------------
+// 6j. Graph explorer
+// ---------------------------------------------------------------------------
+
+function graphNodeLinks(nd) {
+  const kind = String(nd.kind || '').toLowerCase();
+  const data = asObject(nd.data);
+  const rawId = String(nd.id || '');
+  const eid = data.id != null ? String(data.id) : (rawId.includes(':') ? rawId.split(':').pop() : rawId);
+  const links = [];
+  if (kind === 'finding' && eid) links.push({ href: `#/findings/${enc(eid)}`, label: 'Open finding', icon: 'shield' });
+  else if (kind === 'run' && eid) links.push({ href: `#/runs/${enc(eid)}`, label: 'Open run', icon: 'activity' });
+  else if (kind === 'evidence' && eid) links.push({ href: `#/evidence/${enc(eid)}`, label: 'Inspect evidence', icon: 'archive' });
+  else if (kind === 'vector' && eid) links.push({ href: `#/vectors?q=${enc(eid)}`, label: 'Open vector', icon: 'crosshair' });
+  else if (kind === 'skill' && eid) links.push({ href: `#/skills/${enc(eid)}`, label: 'Open skill', icon: 'book' });
+  else if (kind === 'testnet') links.push({ href: '#/testnet', label: 'Test network', icon: 'network' });
+  else if (kind === 'contract' || kind === 'instance') links.push({ href: '#/contracts', label: 'Contracts', icon: 'box' });
+  else if (kind === 'intent' || kind === 'goal') { const rid = data.run_id || nd.run_id || (kind === 'goal' ? eid : null); if (rid) links.push({ href: `#/runs/${enc(rid)}`, label: 'Open run', icon: 'activity' }); }
+  return links;
+}
+
+async function pageGraph(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const g = {
+    all: { nodes: [], edges: [] },
+    visible: { nodes: [], edges: [] },
+    layout: new Map(),
+    runFilter: state.route.query.run_id || '',
+    hidden: new Set(),
+    selectedId: null,
+    runs: [],
+    transform: { k: 1, tx: 0, ty: 0 },
+    loaded: false,
+  };
+  let drag = null;
+  let suppressClick = false;
+
+  view.innerHTML = `${pageHead({
+    kicker: 'INTELLIGENCE GRAPH',
+    title: 'Graph explorer',
+    sub: 'The dual graph: assets (testnets, nodes, contracts, instances) and exploration (goals, intents, agents, facts, findings, evidence, vectors). Force-laid client-side with no dependencies — click a node to inspect it.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="graph-refresh-btn">${icon('refresh')} Refresh</button><button class="btn btn-sm btn-ghost" type="button" id="graph-view-runs">${icon('activity')} Runs</button>`,
+  })}
+  <div class="graph-layout reveal">
+    <aside class="graph-side">
+      <section class="panel">
+        <div class="panel-head" style="margin-bottom:11px"><div class="panel-head-main"><div class="panel-kicker">${icon('filter')} Scope</div><div class="panel-title">Filters</div></div></div>
+        <div class="field"><label class="field-label" for="graph-run-select">Run</label><select class="select" id="graph-run-select"><option value="">All runs</option></select><p class="hint">Filter the projection to one run, or explore every asset and exploration node together.</p></div>
+        <div class="detail-block-title" style="margin-top:14px">${icon('layers')} Node kinds</div>
+        <div class="graph-legend" id="graph-legend"><div class="gi-empty" style="padding:8px">Loading…</div></div>
+        <div class="cluster" style="margin-top:9px">
+          <button class="btn btn-xs btn-ghost" type="button" data-graph-show-all>${icon('check')} Show all</button>
+          <button class="btn btn-xs btn-ghost" type="button" data-graph-hide-all>${icon('x')} Hide all</button>
+        </div>
+        <div class="graph-stats" id="graph-stats"></div>
+        <div class="graph-hint">Click a node to inspect it. Drag the canvas to pan, scroll or use the buttons to zoom. Toggling a kind hides its nodes and drops edges into them.</div>
+      </section>
+      <section class="panel graph-inspector" id="graph-inspector" aria-live="polite"></section>
+    </aside>
+    <section class="panel graph-stage">
+      <div class="graph-toolbar">
+        <span class="run-badge" id="graph-badge">${icon('graph')} all runs</span>
+        <span class="spacer"></span>
+        <div class="graph-zoom" role="group" aria-label="Zoom controls">
+          <button class="zoom-btn" type="button" data-graph-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+          <button class="zoom-btn" type="button" data-graph-zoom="reset" title="Reset view" aria-label="Reset view">${icon('refresh')}</button>
+          <button class="zoom-btn" type="button" data-graph-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+      <div class="graph-canvas" id="graph-canvas"><div class="graph-empty"><div class="evv-loading">${spinner()}<span>Loading graph projection…</span></div></div></div>
+    </section>
+  </div>`;
+
+  const canvas = q('#graph-canvas');
+  const legendEl = q('#graph-legend');
+  const inspectorEl = q('#graph-inspector');
+  const runSel = q('#graph-run-select');
+  const layoutEl = q('.graph-layout');
+
+  function viewTransform() {
+    const t = g.transform;
+    return `translate(${t.tx.toFixed(2)} ${t.ty.toFixed(2)}) scale(${t.k.toFixed(4)})`;
+  }
+  function applyTransform() {
+    const vp = canvas && canvas.querySelector('.graph-viewport');
+    if (vp) vp.setAttribute('transform', viewTransform());
+  }
+  function zoomAt(mx, my, factor) {
+    const t = g.transform;
+    const k2 = Math.max(0.45, Math.min(4.5, t.k * factor));
+    const ratio = k2 / t.k;
+    t.tx = mx - (mx - t.tx) * ratio;
+    t.ty = my - (my - t.ty) * ratio;
+    t.k = k2;
+    applyTransform();
+  }
+  function resetTransform() {
+    g.transform = { k: 1, tx: 0, ty: 0 };
+    applyTransform();
+  }
+
+  function renderLegend() {
+    if (!legendEl) return;
+    const counts = new Map();
+    for (const n of g.all.nodes) {
+      const k = String(n.kind || 'other').toLowerCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const kinds = Array.from(counts.keys()).sort((a, b) => {
+      const ia = GRAPH_KIND_ORDER.indexOf(a);
+      const ib = GRAPH_KIND_ORDER.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+    });
+    if (!kinds.length) {
+      legendEl.innerHTML = `<div class="gi-empty" style="padding:8px">No node kinds to filter yet.</div>`;
+      return;
+    }
+    legendEl.innerHTML = kinds.map((k) => {
+      const m = graphKindMeta(k);
+      const off = g.hidden.has(k);
+      return `<button class="legend-item${off ? ' is-off' : ''}" type="button" data-graph-kind="${esc(k)}" aria-pressed="${!off}" title="${off ? 'Show' : 'Hide'} ${esc(m.label)} nodes">
+        <span class="legend-dot" style="background:${m.color}"></span>
+        <span class="legend-name">${esc(m.label)}</span>
+        <span class="legend-count">${counts.get(k)}</span>
+        <span class="legend-check">${off ? '' : icon('check')}</span>
+      </button>`;
+    }).join('');
+  }
+
+  function updateStats() {
+    const statsEl = q('#graph-stats');
+    if (statsEl) {
+      const hiddenCount = g.all.nodes.length - g.visible.nodes.length;
+      statsEl.innerHTML = `<span><b>${g.visible.nodes.length}</b> / ${g.all.nodes.length} nodes</span><span><b>${g.visible.edges.length}</b> edges</span>${hiddenCount ? `<span><b>${hiddenCount}</b> hidden</span>` : ''}`;
+    }
+    const badge = q('#graph-badge');
+    if (badge) {
+      if (g.runFilter) {
+        const run = g.runs.find((r) => r.id === g.runFilter);
+        badge.innerHTML = `${icon('activity')} run ${esc(shortId(g.runFilter, 14))}${run ? ` · ${esc(truncate(run.goal || '', 28))}` : ''}`;
+        badge.title = g.runFilter;
+      } else {
+        badge.innerHTML = `${icon('graph')} all runs${g.runs.length ? ` · ${g.runs.length}` : ''}`;
+        badge.title = 'Showing the whole graph';
+      }
+    }
+  }
+
+  function drawInspector() {
+    if (!inspectorEl) return;
+    const node = g.selectedId ? g.all.nodes.find((n) => n.id === g.selectedId) : null;
+    if (!node) {
+      inspectorEl.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('eye')} Inspector</div><div class="panel-title">Node details</div></div></div><div class="gi-empty">${icon('crosshair')}<div>Select a node in the graph to inspect its kind, data and incident edges.</div></div>`;
+      return;
+    }
+    const meta = graphKindMeta(node.kind);
+    const data = asObject(node.data);
+    const incident = g.all.edges.filter((e) => e.from === node.id || e.to === node.id);
+    const links = graphNodeLinks(node);
+    const dataStr = safeJson(data);
+    const edgesHtml = incident.length
+      ? incident.map((e) => {
+        const outgoing = e.from === node.id;
+        const otherId = outgoing ? e.to : e.from;
+        const other = g.all.nodes.find((n) => n.id === otherId);
+        const om = other ? graphKindMeta(other.kind) : null;
+        return `<button class="gi-edge" type="button" data-gi-node="${esc(otherId)}" title="Select ${esc(other ? other.label || otherId : otherId)}"><span class="gi-dir">${outgoing ? '→' : '←'}</span><span class="gi-rel">${esc(e.relation || 'rel')}</span><span class="gi-neighbor">${esc(other ? (other.label || otherId) : otherId)}</span>${om ? `<span class="gi-neighbor-kind">${esc(om.label)}</span>` : ''}</button>`;
+      }).join('')
+      : '<div class="hint">No edges connect to this node.</div>';
+    inspectorEl.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('eye')} Inspector</div><div class="panel-title">Node details</div></div><div class="panel-actions"><button class="icon-btn" type="button" data-graph-clear title="Clear selection" aria-label="Clear selection">${icon('x')}</button></div></div>
+      <div class="gi-head"><div style="min-width:0"><div class="gi-kind"><span class="gi-dot" style="background:${meta.color}"></span>${esc(meta.label)}</div><div class="gi-title" style="margin-top:6px">${esc(node.label || node.id)}</div><div class="gi-id">${esc(node.id)}</div></div></div>
+      ${links.length ? `<div class="gi-actions">${links.map((l) => `<a class="btn btn-xs btn-secondary" href="${esc(l.href)}">${icon(l.icon)} ${esc(l.label)}</a>`).join('')}</div>` : ''}
+      <div class="gi-kv kv">
+        <div class="kv-row"><span class="kv-key">Kind</span><span class="kv-val mono">${esc(node.kind || '—')}</span></div>
+        ${node.run_id ? `<div class="kv-row"><span class="kv-key">Run</span><span class="kv-val"><a class="mono" style="font-size:10.5px" href="#/runs/${enc(node.run_id)}">${esc(shortId(node.run_id, 18))}</a></span></div>` : ''}
+        <div class="kv-row"><span class="kv-key">Created</span><span class="kv-val" title="${esc(fmtDateTime(node.created_at, true))}">${esc(timeAgo(node.created_at))}</span></div>
+      </div>
+      ${Object.keys(data).length ? `<details class="detail-json"${dataStr.length < 420 ? ' open' : ''}><summary>${icon('chevron-right')} Node data JSON</summary><pre class="code" style="max-height:220px;overflow:auto">${esc(truncate(dataStr, 5000))}</pre></details>` : ''}
+      <div class="gi-edges"><div class="gi-edges-title">${icon('link')} ${incident.length} incident edge${incident.length === 1 ? '' : 's'}</div>${edgesHtml}</div>`;
+  }
+
+  function bindCanvas() {
+    const svg = canvas && canvas.querySelector('svg.graph-svg');
+    if (!svg) return;
+    svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY, tx: g.transform.tx, ty: g.transform.ty, moved: false };
+      const move = (ev) => {
+        if (!drag) return;
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const sx = 1000 / rect.width;
+        const sy = 640 / rect.height;
+        if (!drag.moved && Math.abs(ev.clientX - drag.x) + Math.abs(ev.clientY - drag.y) > 4) {
+          drag.moved = true;
+          suppressClick = true;
+          svg.classList.add('is-dragging');
+        }
+        if (drag.moved) {
+          g.transform.tx = drag.tx + (ev.clientX - drag.x) * sx;
+          g.transform.ty = drag.ty + (ev.clientY - drag.y) * sy;
+          applyTransform();
+        }
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        svg.classList.remove('is-dragging');
+        drag = null;
+        setTimeout(() => { suppressClick = false; }, 90);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    });
+    svg.addEventListener('click', (e) => {
+      if (suppressClick) return;
+      const nodeEl = e.target.closest('[data-graph-node]');
+      if (nodeEl) {
+        e.preventDefault();
+        selectNode(nodeEl.getAttribute('data-graph-node'));
+      } else if (g.selectedId) {
+        g.selectedId = null;
+        draw();
+      }
+    });
+    svg.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const nodeEl = e.target.closest('[data-graph-node]');
+        if (nodeEl) { e.preventDefault(); selectNode(nodeEl.getAttribute('data-graph-node')); }
+      } else if (e.key === 'Escape' && g.selectedId) { g.selectedId = null; draw(); }
+    });
+    svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const mx = ((e.clientX - rect.left) / rect.width) * 1000;
+      const my = ((e.clientY - rect.top) / rect.height) * 640;
+      zoomAt(mx, my, e.deltaY < 0 ? 1.13 : 0.885);
+    }, { passive: false });
+  }
+
+  function draw() {
+    if (!canvas) return;
+    const nodes = g.visible.nodes;
+    const edges = g.visible.edges;
+    if (!g.all.nodes.length) {
+      const actions = g.runFilter
+        ? [{ label: 'Open run', href: `#/runs/${enc(g.runFilter)}`, icon: 'activity', variant: 'btn-secondary' }, { label: 'Show all runs', icon: 'graph', attrs: 'data-graph-all-runs' }]
+        : [{ label: 'Open Attack Lab', href: '#/vectors', icon: 'crosshair' }, { label: 'Start a run', href: '#/runs', icon: 'activity', variant: 'btn-secondary' }];
+      canvas.innerHTML = `<div class="graph-empty">${emptyState({ iconName: 'graph', title: g.runFilter ? 'No graph nodes for this run' : 'No graph data yet', text: g.runFilter ? 'This run has not projected graph nodes yet. Pick another run or show all runs; nodes appear as the planner, workers and findings are recorded.' : 'Run a vector or start an agent run — the asset + exploration graph is projected from the event log and appears here.', actions })}</div>`;
+      updateStats();
+      drawInspector();
+      return;
+    }
+    if (!nodes.length) {
+      canvas.innerHTML = `<div class="graph-empty">${emptyState({ iconName: 'filter', title: 'All kinds are hidden', text: 'Enable at least one node kind in the legend to bring the graph back.', actions: [{ label: 'Show all kinds', icon: 'check', attrs: 'data-graph-show-all' }], inline: true })}</div>`;
+      updateStats();
+      drawInspector();
+      return;
+    }
+    const selected = g.selectedId && nodes.some((n) => n.id === g.selectedId) ? g.selectedId : null;
+    const neighbors = new Set();
+    if (selected) {
+      neighbors.add(selected);
+      for (const e of edges) { if (e.from === selected) neighbors.add(e.to); if (e.to === selected) neighbors.add(e.from); }
+    }
+    const showAllLabels = nodes.length <= 34;
+    const showEdgeLabels = edges.length <= 44;
+    const pos = g.layout;
+    const defs = `<defs><radialGradient id="graph-center-glow" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="rgba(34,211,238,.16)"/><stop offset="100%" stop-color="rgba(34,211,238,0)"/></radialGradient></defs>`;
+    let edgeSvg = '';
+    for (const e of edges) {
+      const a = pos.get(e.from);
+      const b = pos.get(e.to);
+      if (!a || !b) continue;
+      const active = selected && (e.from === selected || e.to === selected);
+      const dim = selected && !active;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const lx = (a.x + b.x) / 2 + (-dy / len) * 7;
+      const ly = (a.y + b.y) / 2 + (dx / len) * 7;
+      const rel = truncate(e.relation || 'rel', 18);
+      edgeSvg += `<g class="gedge${active ? ' is-active' : ''}${dim ? ' is-dim' : ''}"><line class="gedge-line" x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}"/>${(showEdgeLabels || active) ? `<text class="gedge-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle">${esc(rel)}</text>` : ''}</g>`;
+    }
+    let nodeSvg = '';
+    const ordered = nodes.slice().sort((a, b) => graphKindMeta(a.kind).r - graphKindMeta(b.kind).r);
+    for (const nd of ordered) {
+      const p = pos.get(nd.id);
+      if (!p) continue;
+      const meta = graphKindMeta(nd.kind);
+      const r = meta.r;
+      const isSel = nd.id === selected;
+      const isNeighbor = !!selected && neighbors.has(nd.id) && !isSel;
+      const dim = !!selected && !neighbors.has(nd.id);
+      const important = ['goal', 'run', 'finding', 'testnet'].includes(String(nd.kind || '').toLowerCase());
+      const label = truncate(nd.label || nd.id, 26);
+      const showLabel = showAllLabels || isSel || isNeighbor || important;
+      nodeSvg += `<g class="gnode${isSel ? ' is-selected' : ''}${isNeighbor ? ' is-neighbor' : ''}${dim ? ' is-dim' : ''}" data-graph-node="${esc(nd.id)}" transform="translate(${p.x.toFixed(1)},${p.y.toFixed(1)})" tabindex="0" role="button" aria-label="${esc(`${meta.label}: ${nd.label || nd.id}`)}">
+        <circle class="gnode-halo" r="${(r + 6).toFixed(1)}"/>
+        <circle class="gnode-circle" r="${r}" fill="${meta.color}" fill-opacity="${isSel ? '0.36' : '0.2'}" stroke="${meta.color}" style="color:${meta.color}"/>
+        ${showLabel ? `<text class="gnode-label" y="${(r + 11.5).toFixed(1)}" text-anchor="middle">${esc(label)}</text>` : `<title>${esc(meta.label)}: ${esc(nd.label || nd.id)}</title>`}
+      </g>`;
+    }
+    canvas.innerHTML = `<svg class="graph-svg" viewBox="0 0 1000 640" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Evidence graph with ${nodes.length} nodes and ${edges.length} edges">${defs}<g class="graph-viewport" transform="${viewTransform()}">${edgeSvg}${nodeSvg}</g></svg><div class="graph-tip" id="graph-tip" hidden></div>`;
+    bindCanvas();
+    updateStats();
+    drawInspector();
+  }
+
+  function rebuild() {
+    const visibleNodes = g.all.nodes.filter((n) => !g.hidden.has(String(n.kind || 'other').toLowerCase()));
+    const ids = new Set(visibleNodes.map((n) => n.id));
+    const visibleEdges = g.all.edges.filter((e) => ids.has(e.from) && ids.has(e.to));
+    g.visible = { nodes: visibleNodes, edges: visibleEdges };
+    if (g.selectedId && !visibleNodes.some((n) => n.id === g.selectedId)) g.selectedId = null;
+    g.layout = visibleNodes.length ? layoutGraph(visibleNodes, visibleEdges, 1000, 640) : new Map();
+    draw();
+  }
+
+  function selectNode(id) {
+    if (!id) { g.selectedId = null; draw(); return; }
+    const nd = g.all.nodes.find((n) => n.id === id);
+    if (!nd) return;
+    const k = String(nd.kind || 'other').toLowerCase();
+    if (g.hidden.has(k)) {
+      g.hidden.delete(k);
+      g.selectedId = id;
+      renderLegend();
+      rebuild();
+      return;
+    }
+    g.selectedId = id;
+    draw();
+  }
+
+  function renderInspectorEmpty() { drawInspector(); }
+
+  async function loadRuns() {
+    try { g.runs = safeArray(await api.get('/api/runs?limit=100')); } catch { g.runs = []; }
+    if (!isCurrent(token) || !runSel) return;
+    let opts = `<option value="">All runs (${g.runs.length})</option>` + g.runs.map((r) => `<option value="${esc(r.id)}">${esc(truncate(r.goal || r.id, 46))} — ${esc(r.status)}</option>`).join('');
+    if (g.runFilter && !g.runs.some((r) => r.id === g.runFilter)) opts += `<option value="${esc(g.runFilter)}">run ${esc(shortId(g.runFilter, 18))}</option>`;
+    runSel.innerHTML = opts;
+    runSel.value = g.runFilter;
+  }
+
+  async function loadGraph(showSkeleton = false) {
+    if (showSkeleton && canvas) {
+      canvas.innerHTML = `<div class="graph-empty"><div class="evv-loading">${spinner()}<span>Loading graph projection…</span></div></div>`;
+    }
+    try {
+      const data = await api.get(`/api/graph${g.runFilter ? `?run_id=${enc(g.runFilter)}` : ''}`);
+      if (!isCurrent(token)) return;
+      const seenNodes = new Set();
+      const cleanNodes = [];
+      for (const nd of safeArray(data && data.nodes)) {
+        if (!nd || !nd.id || seenNodes.has(nd.id)) continue;
+        seenNodes.add(nd.id);
+        cleanNodes.push(nd);
+      }
+      const seenEdges = new Set();
+      const cleanEdges = [];
+      for (const e of safeArray(data && data.edges)) {
+        if (!e || !e.from || !e.to || e.from === e.to || !seenNodes.has(e.from) || !seenNodes.has(e.to)) continue;
+        const key = e.id || `${e.from}|${e.to}|${e.relation || ''}`;
+        if (seenEdges.has(key)) continue;
+        seenEdges.add(key);
+        cleanEdges.push(e);
+      }
+      g.all = { nodes: cleanNodes, edges: cleanEdges };
+      const kinds = new Set(g.all.nodes.map((n) => String(n.kind || 'other').toLowerCase()));
+      g.hidden = new Set(Array.from(g.hidden).filter((k) => kinds.has(k)));
+      if (g.selectedId && !g.all.nodes.some((n) => n.id === g.selectedId)) g.selectedId = null;
+      g.loaded = true;
+      renderLegend();
+      rebuild();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      g.all = { nodes: [], edges: [] };
+      if (canvas) {
+        canvas.innerHTML = `<div class="graph-empty"><div style="max-width:560px;width:100%">${errorState(err, { title: 'Could not load the graph', hint: 'The API server may still be starting.' })}</div></div>`;
+        bindRetry(canvas, () => loadGraph(true));
+      }
+      renderLegend();
+      updateStats();
+      drawInspector();
+    }
+  }
+
+  // ---- bindings ----
+  runSel?.addEventListener('change', () => {
+    g.runFilter = runSel.value || '';
+    g.selectedId = null;
+    g.transform = { k: 1, tx: 0, ty: 0 };
+    try { history.replaceState(null, '', g.runFilter ? `#/graph?run_id=${enc(g.runFilter)}` : '#/graph'); } catch { /* noop */ }
+    state.route = { ...state.route, name: 'graph', id: null, query: g.runFilter ? { run_id: g.runFilter } : {} };
+    loadGraph(true);
+  });
+  legendEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-graph-kind]');
+    if (!btn) return;
+    const k = btn.getAttribute('data-graph-kind') || '';
+    if (g.hidden.has(k)) g.hidden.delete(k); else g.hidden.add(k);
+    renderLegend();
+    rebuild();
+  });
+  layoutEl?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-graph-show-all]')) {
+      g.hidden.clear();
+      renderLegend();
+      rebuild();
+      return;
+    }
+    if (e.target.closest('[data-graph-hide-all]')) {
+      g.hidden = new Set(g.all.nodes.map((n) => String(n.kind || 'other').toLowerCase()));
+      renderLegend();
+      rebuild();
+      return;
+    }
+    if (e.target.closest('[data-graph-clear]')) { g.selectedId = null; draw(); return; }
+    if (e.target.closest('[data-graph-all-runs]')) {
+      g.runFilter = '';
+      g.selectedId = null;
+      g.transform = { k: 1, tx: 0, ty: 0 };
+      if (runSel) runSel.value = '';
+      try { history.replaceState(null, '', '#/graph'); } catch { /* noop */ }
+      state.route = { ...state.route, name: 'graph', id: null, query: {} };
+      loadGraph(true);
+      return;
+    }
+    const neighbor = e.target.closest('[data-gi-node]');
+    if (neighbor) { selectNode(neighbor.getAttribute('data-gi-node')); }
+  });
+  view.querySelectorAll('[data-graph-zoom]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const z = btn.getAttribute('data-graph-zoom');
+      if (z === 'in') zoomAt(500, 320, 1.2);
+      else if (z === 'out') zoomAt(500, 320, 0.83);
+      else resetTransform();
+    });
+  });
+  q('#graph-refresh-btn')?.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await loadRuns(); await loadGraph(false); refreshShell(); });
+  });
+  q('#graph-view-runs')?.addEventListener('click', () => navigate('#/runs'));
+
+  // tooltip (hover) — attached to the persistent canvas element
+  canvas?.addEventListener('mousemove', (e) => {
+    const tip = canvas.querySelector('#graph-tip');
+    if (!tip || drag) { if (tip) tip.hidden = true; return; }
+    const nodeEl = e.target.closest && e.target.closest('[data-graph-node]');
+    if (!nodeEl) { tip.hidden = true; return; }
+    const nd = g.all.nodes.find((n) => n.id === nodeEl.getAttribute('data-graph-node'));
+    if (!nd) { tip.hidden = true; return; }
+    const meta = graphKindMeta(nd.kind);
+    const rect = canvas.getBoundingClientRect();
+    tip.innerHTML = `<span class="tip-kind">${esc(meta.label)}</span>${esc(truncate(nd.label || nd.id, 46))}`;
+    tip.hidden = false;
+    tip.style.left = Math.max(76, Math.min(rect.width - 76, e.clientX - rect.left)) + 'px';
+    tip.style.top = Math.max(30, e.clientY - rect.top) + 'px';
+  });
+  canvas?.addEventListener('mouseleave', () => {
+    const tip = canvas.querySelector('#graph-tip');
+    if (tip) tip.hidden = true;
+  });
+
+  const reloadSoon = debounce(() => { if (isCurrent(token) && g.loaded) loadGraph(false); }, 1100);
+  state.pageEventHandler = (ev) => {
+    const relevant = ev.kind === 'graph' || ev.kind === 'run' || ev.kind === 'finding' || ev.kind === 'evidence' || ev.kind === 'testnet'
+      || (ev.kind === 'agent_event' && ['finding', 'fact', 'completed', 'failed', 'cancelled', 'spawned', 'plan'].includes(ev.data && ev.data.kind));
+    if (!relevant) return;
+    if (g.runFilter && ev.run_id && ev.run_id !== g.runFilter) return;
+    reloadSoon();
+  };
+  onLeave(() => reloadSoon.cancel());
+
+  await loadRuns();
+  await loadGraph(true);
+}
+
+// ---------------------------------------------------------------------------
+// 6k. Skills library
+// ---------------------------------------------------------------------------
+
+const SKILL_CAT_META = {
+  offense: { tone: 'offense', icon: 'crosshair' },
+  recon: { tone: 'recon', icon: 'eye' },
+  evidence: { tone: 'evidence', icon: 'archive' },
+  agent: { tone: 'agent', icon: 'cpu' },
+  reporting: { tone: 'reporting', icon: 'file' },
+  testnet: { tone: 'recon', icon: 'network' },
+  host: { tone: 'offense', icon: 'server' },
+  contract: { tone: 'offense', icon: 'box' },
+};
+function skillCatMeta(cat) {
+  const k = String(cat || '').toLowerCase();
+  return SKILL_CAT_META[k] || { tone: '', icon: 'book' };
+}
+function skillCatClass(cat) {
+  const m = skillCatMeta(cat);
+  return m.tone ? `cat-${m.tone}` : '';
+}
+
+function skillCardHTML(s) {
+  const cat = skillCatMeta(s.category);
+  const vecIds = safeArray(s.vector_ids);
+  return `<article class="panel skill-card reveal">
+    <div class="skill-card-top"><span class="skill-icon">${icon(cat.icon)}</span><span class="skill-cat ${skillCatClass(s.category)}">${esc(s.category || 'general')}</span>${s.version ? `<span class="skill-ver">v${esc(s.version)}</span>` : ''}</div>
+    <h2 class="skill-title"><a href="#/skills/${enc(s.id)}">${esc(s.title || s.name || s.id)}</a></h2>
+    <p class="skill-desc">${esc(s.description || 'No description recorded for this skill.')}</p>
+    ${safeArray(s.tags).length ? `<div class="skill-tags">${s.tags.slice(0, 5).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>` : ''}
+    ${vecIds.length ? `<div class="skill-vectors"><span class="muted mono" style="font-size:8.5px;letter-spacing:.08em;text-transform:uppercase">vectors</span>${vecIds.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(v)}</span>`).join('')}${vecIds.length > 2 ? `<span class="tag">+${vecIds.length - 2}</span>` : ''}</div>` : ''}
+    <div class="skill-foot"><span>${icon('clock')} ${esc(timeAgo(s.updated_at))}</span><span>·</span><span>${esc(s.id)}</span><span class="spacer"></span><a class="skill-open" href="#/skills/${enc(s.id)}">Open playbook ${icon('arrow-right')}</a></div>
+  </article>`;
+}
+
+async function pageSkills(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const filters = { q: state.route.query.q || '', cat: state.route.query.category || 'all' };
+  let all = [];
+
+  view.innerHTML = `${pageHead({
+    kicker: 'TRADE CRAFT',
+    title: 'Skills library',
+    sub: 'Operator playbooks: concrete preconditions, commands, API calls, evidence requirements, pitfalls and remediation. Skills link to the exploit vectors they exercise.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="skills-reload-btn">${icon('refresh')} Reload skills</button><a class="btn btn-sm btn-ghost" href="#/vectors">${icon('crosshair')} Attack Lab</a>`,
+  })}
+  <div class="filter-bar reveal">
+    <div class="filter-search">${icon('search')}<input class="input" id="skills-search" type="search" placeholder="Search skills, tags, vectors…" aria-label="Search skills" value="${esc(filters.q)}" autocomplete="off" spellcheck="false"></div>
+    <span class="spacer" style="flex:1"></span>
+    <span class="result-count" id="skills-count" aria-live="polite">loading…</span>
+  </div>
+  <div class="chips-scroll reveal" id="skills-cat-chips" style="margin-bottom:16px" role="group" aria-label="Filter by category"></div>
+  <div id="skills-body"><div class="skill-grid">${Array.from({ length: 6 }, () => '<div class="sk" style="height:210px;border-radius:16px"></div>').join('')}</div></div>`;
+
+  const searchInput = q('#skills-search');
+  const chipsEl = q('#skills-cat-chips');
+  const bodyEl = q('#skills-body');
+  const countEl = q('#skills-count');
+
+  function filtered() {
+    const needle = filters.q.trim().toLowerCase();
+    return all.filter((s) => {
+      if (filters.cat !== 'all' && String(s.category || 'general') !== filters.cat) return false;
+      if (!needle) return true;
+      const hay = [s.id, s.name, s.title, s.description, s.category, ...(s.tags || []), ...(s.vector_ids || [])].join(' ').toLowerCase();
+      return needle.split(/\s+/).every((p) => hay.includes(p));
+    });
+  }
+
+  function renderCats() {
+    const counts = new Map();
+    for (const s of all) { const c = String(s.category || 'general'); counts.set(c, (counts.get(c) || 0) + 1); }
+    const cats = Array.from(counts.keys()).sort();
+    if (filters.cat !== 'all' && !counts.has(filters.cat)) filters.cat = 'all';
+    chipsEl.innerHTML = [{ key: 'all', label: 'All categories', count: all.length }].concat(cats.map((c) => ({ key: c, label: c, count: counts.get(c) }))).map((c) => `<button class="chip${filters.cat === c.key ? ' is-active' : ''}" type="button" data-skill-cat="${esc(c.key)}" aria-pressed="${filters.cat === c.key}">${esc(c.label)}<span class="chip-count">${c.count}</span></button>`).join('');
+  }
+
+  function renderBody() {
+    const items = filtered();
+    countEl.textContent = `${items.length} of ${all.length} skill${all.length === 1 ? '' : 's'}`;
+    if (!all.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'book', title: 'No skills installed', text: 'Add SKILL.md playbooks under the skills directory, then reload the catalog. Each skill can declare category, tags and vector ids.', actions: [{ label: 'Reload skills', icon: 'refresh', attrs: 'data-skills-reload' }] })}</div>`;
+      return;
+    }
+    if (!items.length) {
+      bodyEl.innerHTML = `<div class="panel">${emptyState({ iconName: 'filter', title: 'No skills match these filters', text: 'Try another category, clear the search, or reload the catalog if you just added files.', actions: [{ label: 'Clear filters', icon: 'x', attrs: 'data-skills-clear' }], inline: true })}</div>`;
+      return;
+    }
+    bodyEl.innerHTML = `<div class="skill-grid">${items.map(skillCardHTML).join('')}</div>`;
+  }
+
+  async function load() {
+    try {
+      const skills = await api.get('/api/skills');
+      if (!isCurrent(token)) return;
+      all = safeArray(skills);
+      renderCats();
+      renderBody();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      all = [];
+      bodyEl.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load skills', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(bodyEl, () => load());
+      countEl.textContent = '—';
+      chipsEl.innerHTML = '';
+    }
+  }
+
+  async function reloadSkills(btn) {
+    await withBusy(btn, 'Reloading…', async () => {
+      try {
+        const res = await api.postNoBody('/api/skills/reload');
+        toast({ type: 'success', title: 'Skills reloaded', message: `${res && res.count != null ? res.count : '?'} skill${res && res.count === 1 ? '' : 's'} loaded from disk` });
+        await load();
+        refreshShell();
+      } catch (err) {
+        toast({ type: 'error', title: 'Reload failed', message: err.message || 'Unknown error' });
+      }
+    });
+  }
+
+  searchInput.addEventListener('input', debounce(() => { filters.q = searchInput.value; renderBody(); }, 120));
+  chipsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-skill-cat]');
+    if (!btn) return;
+    filters.cat = btn.getAttribute('data-skill-cat') || 'all';
+    renderCats();
+    renderBody();
+  });
+  bodyEl.addEventListener('click', (e) => {
+    const rb = e.target.closest('[data-skills-reload]');
+    if (rb) { e.preventDefault(); reloadSkills(rb); return; }
+    if (e.target.closest('[data-skills-clear]')) {
+      filters.q = ''; filters.cat = 'all'; searchInput.value = '';
+      renderCats(); renderBody();
+    }
+  });
+  q('#skills-reload-btn').addEventListener('click', (e) => reloadSkills(e.currentTarget));
+
+  await load();
+}
+
+async function pageSkillDetail(view, token, skillId) {
+  const q = (sel) => view.querySelector(sel);
+  if (!skillId) { view.innerHTML = `<div class="panel">${errorState(new Error('No skill id in the URL'), { title: 'Missing skill id', retry: false })}</div>`; return; }
+  view.innerHTML = `${backLink('#/skills', 'All skills')}<div class="sk sk-panel" style="height:130px;margin-bottom:14px;border-radius:18px"></div><div class="skill-layout"><div class="sk sk-tall"></div><div class="sk sk-panel" style="height:260px"></div></div>`;
+
+  let skill = null;
+  let vectors = [];
+
+  async function load() {
+    try {
+      const [s, vecs] = await Promise.all([
+        api.get(`/api/skills/${enc(skillId)}`),
+        api.get('/api/vectors').catch(() => []),
+      ]);
+      if (!isCurrent(token)) return;
+      if (!s || typeof s !== 'object' || (!s.id && !s.name)) throw new ApiError('Skill not found', 404, `/api/skills/${skillId}`);
+      skill = s;
+      vectors = safeArray(vecs);
+      renderSkill();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      view.innerHTML = `${backLink('#/skills', 'All skills')}<div class="panel">${errorState(err, { title: 'Could not load this skill', hint: 'It may have been removed from the skills directory — go back and reload the library.' })}</div>`;
+      bindRetry(view, () => renderRoute());
+    }
+  }
+
+  function renderSkill() {
+    const s = skill;
+    const cat = skillCatMeta(s.category);
+    const raw = String(s.body || '');
+    let mdHtml = '';
+    let toc = [];
+    if (raw.trim()) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderMarkdown(raw);
+      tmp.querySelectorAll('h1,h2,h3,h4').forEach((h, i) => { h.id = 'md-h-' + i; });
+      toc = Array.from(tmp.querySelectorAll('h2,h3')).map((h) => ({ id: h.id, level: h.tagName.toLowerCase(), text: h.textContent || '' }));
+      mdHtml = tmp.innerHTML;
+    }
+    const vecIds = safeArray(s.vector_ids);
+    const related = vecIds.map((id) => ({ id, vec: vectors.find((v) => v.id === id) || null }));
+    const tocHtml = toc.length
+      ? toc.map((t) => `<button class="toc-link${t.level === 'h3' ? ' toc-h3' : ''}" type="button" data-scroll-to="${esc(t.id)}">${esc(t.text)}</button>`).join('')
+      : '<div class="toc-empty">No section headings in this playbook.</div>';
+
+    view.innerHTML = `${backLink('#/skills', 'All skills')}
+      <article class="skill-layout reveal">
+        <section class="panel skill-article">
+          <header class="skill-head">
+            <div class="kicker ${cat.tone === 'offense' ? 'kicker--red' : cat.tone === 'evidence' ? 'kicker--violet' : ''}">${icon(cat.icon)} ${esc(s.category || 'general')} playbook</div>
+            <h1 class="skill-head-title">${esc(s.title || s.name || s.id)}</h1>
+            ${s.description ? `<p class="skill-head-desc">${esc(s.description)}</p>` : ''}
+            <div class="skill-head-meta">
+              <span class="skill-cat ${skillCatClass(s.category)}">${esc(s.category || 'general')}</span>
+              ${s.version ? `<span class="pill gray">v${esc(s.version)}</span>` : ''}
+              <span>${icon('clock')} updated ${esc(timeAgo(s.updated_at))}</span>
+              <span>·</span><span class="mono">${esc(s.id || s.name || '')}</span>
+            </div>
+          </header>
+          ${raw.trim() ? `<div class="md">${mdHtml}</div>` : `<div class="empty empty--inline"><div class="empty-icon">${icon('book')}</div><div class="empty-title">No markdown body yet</div><p class="empty-text">This skill has metadata but no playbook content. Add prose to its SKILL.md and reload the library.</p></div>`}
+        </section>
+        <aside class="skill-side">
+          <section class="panel">
+            <div class="toc-title">${icon('list')} On this page</div>
+            <nav class="toc" aria-label="Table of contents">${tocHtml}</nav>
+          </section>
+          <section class="panel">
+            <div class="panel-head" style="margin-bottom:10px"><div class="panel-head-main"><div class="panel-kicker">${icon('book')} Playbook</div><div class="panel-title">Details</div></div></div>
+            <div class="kv skill-meta-list">
+              <div class="kv-row"><span class="kv-key">Skill ID</span><span class="kv-val mono">${esc(s.id || '—')} ${s.id ? copyBtn(s.id, 'Copy skill id') : ''}</span></div>
+              <div class="kv-row"><span class="kv-key">Category</span><span class="kv-val">${esc(s.category || 'general')}</span></div>
+              <div class="kv-row"><span class="kv-key">Version</span><span class="kv-val mono">${esc(s.version || '—')}</span></div>
+              <div class="kv-row"><span class="kv-key">Path</span><span class="kv-val mono" title="${esc(s.path || '')}">${esc(truncate(s.path || '—', 30))}${s.path ? ' ' + copyBtn(s.path, 'Copy skill path') : ''}</span></div>
+              <div class="kv-row"><span class="kv-key">Updated</span><span class="kv-val" title="${esc(fmtDateTime(s.updated_at, true))}">${esc(timeAgo(s.updated_at))}</span></div>
+            </div>
+            ${safeArray(s.tags).length ? `<div class="cluster" style="margin-top:10px">${s.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>` : ''}
+          </section>
+          <section class="panel">
+            <div class="panel-head" style="margin-bottom:10px"><div class="panel-head-main"><div class="panel-kicker">${icon('crosshair')} Linked</div><div class="panel-title">Related vectors <span class="muted" style="font-weight:500;font-size:12px">· ${related.length}</span></div></div></div>
+            ${related.length ? `<div class="skill-vector-list">${related.map(({ id, vec }) => `<a href="#/vectors?q=${enc(id)}">${icon('crosshair')}<span><span class="mono">${esc(vec ? vec.code : id)}</span>${vec ? ` · ${esc(truncate(vec.name, 44))}` : ` · ${esc(id)}`}</span></a>`).join('')}</div>` : '<div class="hint">No vectors linked to this skill.</div>'}
+            <div class="cluster" style="margin-top:11px"><a class="btn btn-xs btn-secondary" href="#/vectors" style="width:100%">${icon('crosshair')} Open Attack Lab</a></div>
+          </section>
+          <section class="panel">
+            <div class="cluster"><button class="btn btn-xs btn-secondary" type="button" id="skill-reload-btn">${icon('refresh')} Reload skills</button><a class="btn btn-xs btn-ghost" href="#/skills">${icon('arrow-left')} Library</a></div>
+          </section>
+        </aside>
+      </article>`;
+    q('#skill-reload-btn')?.addEventListener('click', async (e) => {
+      await withBusy(e.currentTarget, 'Reloading…', async () => {
+        try {
+          const res = await api.postNoBody('/api/skills/reload');
+          toast({ type: 'success', title: 'Skills reloaded', message: `${res && res.count != null ? res.count : '?'} skill(s) loaded` });
+          await load();
+        } catch (err) { toast({ type: 'error', title: 'Reload failed', message: err.message }); }
+      });
+    });
+  }
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 6l. Reports
+// ---------------------------------------------------------------------------
+
+function openReportModal({ runId = '', runGoal = '' } = {}) {
+  api.get('/api/runs?limit=100').catch(() => []).then((runsRaw) => {
+    const runs = safeArray(runsRaw);
+    const runOptions = [`<option value="">All findings (portfolio report)</option>`].concat(runs.map((r) => `<option value="${esc(r.id)}">${esc(truncate(r.goal || r.id, 56))} — ${esc(r.status)}</option>`));
+    if (runId && !runs.some((r) => r.id === runId)) runOptions.push(`<option value="${esc(runId)}">${esc(truncate(runGoal || runId, 56))}</option>`);
+    const modal = openModal({
+      kicker: 'DELIVERABLES',
+      title: 'Generate report',
+      subtitle: 'Assemble findings, evidence references and run context into a shareable deliverable. You can preview and download it from the Reports page.',
+      size: 'md',
+      body: `<form id="report-form" class="stack-sm" novalidate>
+        <div class="field"><label class="field-label" for="report-title">Title <span class="field-optional">optional</span></label><input class="input" id="report-title" type="text" placeholder="Auto-generated title if left blank" maxlength="120" autocomplete="off"></div>
+        <div class="field"><label class="field-label" for="report-run">Scope</label><select class="select" id="report-run">${runOptions.join('')}</select><p class="hint">All findings gives a portfolio report across runs; pick a run for a single-engagement report.</p></div>
+        <div class="field">
+          <div class="field-label" style="margin-bottom:6px">Format</div>
+          <div class="segmented" role="radiogroup" aria-label="Report format">
+            <label class="seg-opt"><input type="radio" name="report-format" value="md" checked><span>${icon('file')} Markdown</span></label>
+            <label class="seg-opt"><input type="radio" name="report-format" value="json"><span>${icon('code')} JSON</span></label>
+            <label class="seg-opt"><input type="radio" name="report-format" value="csv"><span>${icon('list')} CSV</span></label>
+          </div>
+          <p class="hint" style="margin-top:6px">Markdown is the human deliverable; JSON is for tooling; CSV is one row per finding for spreadsheets and ticketing.</p>
+        </div>
+        <div id="report-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Reports are written to the data directory and hashed with SHA-256.</span><button class="btn btn-secondary" type="button" data-report-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="report-form" id="report-submit">${icon('file')} Generate report</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#report-form');
+        const errBox = m.el.querySelector('#report-error');
+        const runSelect = m.el.querySelector('#report-run');
+        if (runId) runSelect.value = runId;
+        m.el.querySelector('[data-report-cancel]').addEventListener('click', () => m.close());
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not generate report</span>${esc(msg)}</div></div>`; };
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const body = { format: (m.el.querySelector('input[name="report-format"]:checked') || {}).value || 'md' };
+          const title = m.el.querySelector('#report-title').value.trim();
+          if (title) body.title = title;
+          if (runSelect.value) body.run_id = runSelect.value;
+          const btn = m.el.querySelector('#report-submit');
+          m.setClosable(false);
+          await withBusy(btn, 'Generating…', async () => {
+            try {
+              const rep = await api.post('/api/reports', body);
+              toast({ type: 'success', title: 'Report generated', message: `${rep.title || rep.filename || 'report'} · ${fmtBytes(rep.size || 0)}`, timeout: 4500 });
+              m.close();
+              refreshShell();
+              const id = rep && rep.id;
+              if (id) { state._lastReportId = id; navigate(`#/reports/${enc(id)}`); }
+              else navigate('#/reports');
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Generation failed.');
+            }
+          });
+        });
+      },
+    });
+    return modal;
+  }).catch((err) => toast({ type: 'error', title: 'Could not open report form', message: err.message || 'Unknown error' }));
+}
+
+async function fetchReportText(rep) {
+  let res;
+  try { res = await fetch(`/api/reports/${enc(rep.id)}/download`); } catch { throw new ApiError('Could not reach the server for report content', 0, `/api/reports/${rep.id}/download`); }
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText || 'Download failed'}`;
+    try { const j = await res.json(); if (j && j.error) msg = j.error; } catch { /* ignore */ }
+    throw new ApiError(msg, res.status, `/api/reports/${rep.id}/download`);
+  }
+  return res.text();
+}
+
+function parseCSV(text) {
+  const rows = [];
+  let row = [];
+  let cur = '';
+  let inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cur += '"'; i++; } else inQ = false;
+      } else cur += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === ',') { row.push(cur); cur = ''; }
+    else if (ch === '\n') { row.push(cur); cur = ''; rows.push(row); row = []; }
+    else if (ch === '\r') { /* skip */ }
+    else cur += ch;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter((r) => r.length && !(r.length === 1 && r[0] === ''));
+}
+
+async function pageReports(view, token, reportId) {
+  const q = (sel) => view.querySelector(sel);
+  let reports = [];
+  let runs = [];
+  let selectedId = reportId || null;
+  let previewTab = 'preview';
+  const previewCache = new Map();
+  let loaded = false;
+
+  view.innerHTML = `${pageHead({
+    kicker: 'DELIVERABLES',
+    title: 'Reports',
+    sub: 'Generate markdown, JSON or CSV deliverables from findings and runs, preview them inline, then download or hand them off. Reports are persisted under the data directory with a SHA-256 fingerprint.',
+    actions: `<button class="btn btn-sm btn-primary" type="button" id="rep-new-btn">${icon('plus')} Generate report</button><button class="btn btn-sm btn-secondary" type="button" id="rep-refresh-btn">${icon('refresh')} Refresh</button>`,
+  })}
+  <div class="reports-layout reveal">
+    <section class="panel" id="rep-list-panel"><div class="sk sk-line w-40"></div><div style="margin-top:14px" class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></section>
+    <section class="panel rep-preview-card" id="rep-preview"><div class="rep-loading">${spinner()} Loading reports…</div></section>
+  </div>`;
+
+  const listPanel = q('#rep-list-panel');
+  const previewEl = q('#rep-preview');
+
+  function sortedReports() {
+    return reports.slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  }
+
+  function renderList() {
+    if (!listPanel) return;
+    const list = sortedReports();
+    if (!list.length) {
+      listPanel.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('file')} Deliverables</div><div class="panel-title">Reports</div></div></div>${emptyState({ iconName: 'file', title: 'No reports yet', text: 'Generate a markdown, JSON or CSV report from all findings or a single run. The report appears here with an inline preview and download.', actions: [{ label: 'Generate report', icon: 'plus', attrs: 'data-rep-new' }], inline: true })}`;
+      return;
+    }
+    listPanel.innerHTML = `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('file')} Deliverables</div><div class="panel-title">Reports <span class="muted" style="font-weight:500;font-size:12px">· ${list.length}</span></div></div></div>
+      <div class="rep-list">${list.map((r) => {
+        const fmt = ['md', 'json', 'csv'].includes(r.format) ? r.format : 'md';
+        return `<button class="rep-item${r.id === selectedId ? ' is-active' : ''}" type="button" data-rep-id="${esc(r.id)}" aria-current="${r.id === selectedId ? 'true' : 'false'}">
+          <span class="rep-item-top"><span class="rep-fmt fmt-${fmt}">${esc(fmt.toUpperCase())}</span><span class="rep-item-title">${esc(r.title || r.filename || r.id)}</span></span>
+          <span class="rep-item-meta"><span>${esc(timeAgo(r.created_at))}</span><span>·</span><span>${esc(fmtBytes(r.size))}</span>${r.run_id ? `<span>·</span><span class="rep-run">run ${esc(shortId(r.run_id, 10))}</span>` : `<span>·</span><span>portfolio</span>`}</span>
+        </button>`;
+      }).join('')}</div>`;
+  }
+
+  async function renderPreview() {
+    if (!previewEl) return;
+    const rep = reports.find((r) => r.id === selectedId);
+    if (!rep) {
+      if (selectedId) {
+        previewEl.innerHTML = `<div class="rep-empty">${emptyState({ iconName: 'file', title: 'Report not found', text: `No report with id "${selectedId}" exists in the data directory. It may have been removed.`, actions: [{ label: 'Show all reports', icon: 'list', attrs: 'data-rep-all' }], inline: true })}</div>`;
+      } else {
+        previewEl.innerHTML = `<div class="rep-empty">${emptyState({ iconName: 'file', title: 'No report selected', text: 'Generate a report to see a rendered markdown, JSON or CSV preview here — then download it or hand it to a stakeholder.', actions: [{ label: 'Generate report', icon: 'plus', attrs: 'data-rep-new' }], inline: true })}</div>`;
+      }
+      return;
+    }
+    const fmt = ['md', 'json', 'csv'].includes(rep.format) ? rep.format : 'md';
+    const head = `<div class="rep-preview-head">
+      <div style="min-width:0">
+        <div class="panel-kicker">${icon('file')} ${fmt === 'md' ? 'Markdown report' : fmt === 'json' ? 'JSON export' : 'CSV export'}</div>
+        <div class="rep-preview-title">${esc(rep.title || rep.filename || rep.id)}</div>
+        <div class="rep-preview-meta"><span>${esc(fmtBytes(rep.size))}</span><span>·</span><span>${esc(fmtDateTime(rep.created_at, true))}</span><span>·</span><span class="ev-sha">${icon('hash')} ${esc(shortId(rep.sha256 || '', 16))}${rep.sha256 ? copyBtn(rep.sha256, 'Copy SHA-256', 'copy-btn') : ''}</span>${rep.run_id ? `<span>·</span><a href="#/runs/${enc(rep.run_id)}">run ${esc(shortId(rep.run_id, 12))}</a>` : '<span>·</span><span>all findings</span>'}</div>
+      </div>
+      <div class="rep-preview-actions">
+        <a class="btn btn-sm btn-primary" href="/api/reports/${enc(rep.id)}/download" download="${esc(rep.filename || rep.id)}">${icon('download')} Download ${esc(fmt.toUpperCase())}</a>
+        <button class="btn btn-sm btn-secondary" type="button" data-rep-copy>${icon('copy')} Copy raw</button>
+      </div>
+    </div>`;
+    previewEl.innerHTML = `${head}<div class="rep-preview-body" id="rep-preview-body"><div class="rep-loading">${spinner()} Loading ${esc(rep.filename || 'report')}…</div></div>`;
+    let entry = previewCache.get(rep.id);
+    if (!entry) {
+      try { entry = { text: await fetchReportText(rep) }; } catch (err) { entry = { error: err }; }
+      previewCache.set(rep.id, entry);
+    }
+    if (!isCurrent(token) || selectedId !== rep.id) return;
+    const bodyEl = q('#rep-preview-body');
+    if (!bodyEl) return;
+    if (entry.error) {
+      bodyEl.innerHTML = errorState(entry.error, { title: 'Could not load report content', retry: false, hint: 'The file may be missing from the data directory.' });
+      return;
+    }
+    const text = entry.text || '';
+    rep._rawText = text;
+    const tabs = fmt === 'md'
+      ? `<div class="rep-tabs" role="tablist"><button class="rep-tab${previewTab === 'preview' ? ' is-active' : ''}" type="button" data-rep-tab="preview">Rendered</button><button class="rep-tab${previewTab === 'raw' ? ' is-active' : ''}" type="button" data-rep-tab="raw">Raw</button></div>`
+      : fmt === 'csv'
+        ? `<div class="rep-tabs" role="tablist"><button class="rep-tab${previewTab === 'preview' ? ' is-active' : ''}" type="button" data-rep-tab="preview">Table</button><button class="rep-tab${previewTab === 'raw' ? ' is-active' : ''}" type="button" data-rep-tab="raw">Raw</button></div>`
+        : `<div class="rep-tabs" role="tablist"><button class="rep-tab${previewTab === 'preview' ? ' is-active' : ''}" type="button" data-rep-tab="preview">Pretty</button><button class="rep-tab${previewTab === 'raw' ? ' is-active' : ''}" type="button" data-rep-tab="raw">Raw</button></div>`;
+    const tabsWrap = `<div class="spread" style="margin-bottom:10px">${tabs}<span class="result-count">${esc(rep.filename || '')}</span></div>`;
+    let content = '';
+    if (fmt === 'md') {
+      content = previewTab === 'raw'
+        ? `<pre class="rep-raw">${esc(text)}</pre>`
+        : `<div style="padding:22px 24px;border-radius:11px;border:1px solid var(--line);background:rgba(6,10,19,.48)"><div class="md">${renderMarkdown(text)}</div></div>`;
+    } else if (fmt === 'json') {
+      let pretty = text;
+      try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch { /* leave as-is */ }
+      content = `<pre class="rep-raw">${esc(previewTab === 'raw' ? text : pretty)}</pre>`;
+    } else {
+      const rows = parseCSV(text);
+      if (previewTab === 'raw' || rows.length < 1) content = `<pre class="rep-raw">${esc(text)}</pre>`;
+      else {
+        const header = rows[0];
+        const rest = rows.slice(1);
+        const shown = rest.slice(0, 400);
+        content = `<div class="rep-csv-wrap"><table><thead><tr>${header.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${shown.map((r) => `<tr>${header.map((_, i) => `<td>${esc(r[i] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${rest.length > shown.length ? `<div class="hint" style="margin-top:8px">Showing first ${shown.length} of ${rest.length} rows — download the CSV for every row.</div>` : ''}`;
+      }
+    }
+    bodyEl.innerHTML = tabsWrap + content;
+  }
+
+  function selectReport(id) {
+    if (!id || selectedId === id) return;
+    selectedId = id;
+    previewTab = 'preview';
+    try { history.replaceState(null, '', `#/reports/${enc(id)}`); } catch { /* noop */ }
+    state.route = { ...state.route, name: 'report', id };
+    renderList();
+    renderPreview();
+  }
+
+  async function load() {
+    try {
+      const [reps, runsRaw] = await Promise.all([
+        api.get('/api/reports'),
+        api.get('/api/runs?limit=100').catch(() => []),
+      ]);
+      if (!isCurrent(token)) return;
+      reports = safeArray(reps);
+      runs = safeArray(runsRaw);
+      loaded = true;
+      if (!selectedId || !reports.some((r) => r.id === selectedId)) {
+        if (reportId && reports.some((r) => r.id === reportId)) selectedId = reportId;
+        else if (state._lastReportId && reports.some((r) => r.id === state._lastReportId)) selectedId = state._lastReportId;
+        else if (!reportId) selectedId = sortedReports()[0] ? sortedReports()[0].id : null;
+        else selectedId = reportId; // deep link to missing report -> not found state
+      }
+      renderList();
+      await renderPreview();
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      listPanel.innerHTML = `<div class="panel" style="margin:4px">${errorState(err, { title: 'Could not load reports', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(listPanel, () => load());
+      previewEl.innerHTML = '';
+    }
+  }
+
+  // persistent listeners (innerHTML of both containers is replaced)
+  listPanel.addEventListener('click', (e) => {
+    const newBtn = e.target.closest('[data-rep-new]');
+    if (newBtn) { e.preventDefault(); openReportModal(); return; }
+    const item = e.target.closest('[data-rep-id]');
+    if (item) selectReport(item.getAttribute('data-rep-id'));
+  });
+  previewEl.addEventListener('click', async (e) => {
+    const newBtn = e.target.closest('[data-rep-new]');
+    if (newBtn) { e.preventDefault(); openReportModal(); return; }
+    if (e.target.closest('[data-rep-all]')) {
+      selectedId = sortedReports()[0] ? sortedReports()[0].id : null;
+      try { history.replaceState(null, '', selectedId ? `#/reports/${enc(selectedId)}` : '#/reports'); } catch { /* noop */ }
+      state.route = { ...state.route, name: selectedId ? 'report' : 'reports', id: selectedId };
+      renderList();
+      await renderPreview();
+      return;
+    }
+    const tab = e.target.closest('[data-rep-tab]');
+    if (tab) { previewTab = tab.getAttribute('data-rep-tab') || 'preview'; await renderPreview(); return; }
+    if (e.target.closest('[data-rep-copy]')) {
+      const rep = reports.find((r) => r.id === selectedId);
+      if (!rep) return;
+      let text = rep._rawText != null ? rep._rawText : (previewCache.get(rep.id) || {}).text;
+      if (text == null) { try { text = await fetchReportText(rep); rep._rawText = text; } catch { text = ''; } }
+      copyText(text);
+    }
+  });
+  q('#rep-new-btn')?.addEventListener('click', () => openReportModal());
+  q('#rep-refresh-btn')?.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => {
+      previewCache.clear();
+      await load();
+      refreshShell();
+    });
+  });
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 6m. Settings
+// ---------------------------------------------------------------------------
+
+function maskSecretValue(key, value) {
+  const k = String(key || '').toLowerCase();
+  if (/(key|secret|token|password|passwd|auth)/.test(k) && value) return '••••••••';
+  return value;
+}
+function normalizeRawSettings(raw) {
+  const out = [];
+  if (!raw) return out;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (Array.isArray(item) && item.length >= 2) out.push([String(item[0]), String(item[1] ?? '')]);
+      else if (item && typeof item === 'object') { const k = item.key ?? item.name ?? item.k ?? null; if (k != null) out.push([String(k), String(item.value ?? item.v ?? '')]); }
+    }
+  } else if (typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) out.push([k, typeof v === 'string' ? v : safeJson(v)]);
+  }
+  return out;
+}
+
+async function pageSettings(view, token) {
+  const q = (sel) => view.querySelector(sel);
+  const headHtml = pageHead({
+    kicker: 'CONTROL PLANE',
+    title: 'Settings',
+    sub: 'LLM planner credentials, autonomy policy, testnet defaults and runtime paths. Mutable values are stored in the local database; environment variables provide the fallbacks.',
+    actions: `<button class="btn btn-sm btn-secondary" type="button" id="settings-refresh-btn">${icon('refresh')} Refresh</button>`,
+  });
+  view.innerHTML = `${headHtml}
+  <div class="sk-grid">${Array.from({ length: 3 }, () => '<div class="sk sk-panel" style="height:180px;border-radius:16px"></div>').join('')}</div>`;
+
+  let data = null;
+  let health = null;
+  let dirty = false;
+
+  function renderHealthCard(h) {
+    const ok = !!(h && h.ok);
+    const item = (label, value, mono = false) => `<div class="health-item"><div class="health-label">${esc(label)}</div><div class="health-value${mono ? ' mono' : ''}">${value}</div></div>`;
+    return `<div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('activity')} Runtime</div><div class="panel-title">Health</div></div><div class="panel-actions"><button class="btn btn-xs btn-ghost" type="button" id="settings-health-btn">${icon('refresh')} Check</button></div></div>
+      <div class="health-status"><span class="dot ${ok ? 'is-live' : 'is-bad'}"></span>${ok ? 'Server operational' : 'Server not responding'}</div>
+      <div class="health-grid">
+        ${item('Version', esc(h && h.version ? h.version : '—'))}
+        ${item('Uptime', esc(h ? formatUptime(h.uptime_secs) : '—'))}
+        ${item('LLM', h && h.llm_configured ? `ready · ${esc(h.llm_model || 'configured')}` : 'deterministic')}
+        ${item('Autonomy', esc(h ? autonomyLabel(h.autonomy) : '—'))}
+        ${item('Active testnets', esc(h ? String(h.active_testnets ?? 0) : '—'))}
+        ${item('Resolved binary', esc(h && h.freenet_binary ? truncate(h.freenet_binary, 24) : '—'), true)}
+      </div>`;
+  }
+
+  function renderSettings() {
+    const s = (data && data.settings) || data || {};
+    const raw = data && data.raw;
+    const configured = s.llm_configured != null ? !!s.llm_configured : (health ? !!health.llm_configured : !!(s.llm_api_key && s.llm_api_key !== '********'));
+    const h = health || { ok: true, version: '', uptime_secs: 0, llm_configured: configured, llm_model: s.llm_model || '', active_testnets: 0, autonomy: s.autonomy || 'full', freenet_binary: s.freenet_binary || '', data_dir: s.data_dir || '' };
+    const autonomyOptions = [
+      { value: 'full', icon: 'zap', title: 'Full', desc: 'Act autonomously. Destructive, state-writing vectors execute without prompting.' },
+      { value: 'destructive_only', icon: 'shield', title: 'Destructive only', desc: 'Gate state-mutating vectors; read-only probes and evidence capture run automatically.' },
+      { value: 'ask', icon: 'pause', title: 'Ask first', desc: 'Pause for operator confirmation before actions that mutate contract state.' },
+    ];
+    const rawRows = normalizeRawSettings(raw);
+    const rawHtml = rawRows.length
+      ? `<div class="table-wrap"><table class="data compact raw-table"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>${rawRows.map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td><code>${esc(maskSecretValue(k, v))}</code></td></tr>`).join('')}</tbody></table></div>`
+      : `<div class="hint">No database overrides yet — environment variables and built-in defaults are in effect. Values you save here become persisted overrides.</div>`;
+    const apiBase = location.origin;
+    const dot = (label, value, copy = true) => `<div class="api-item"><span class="api-key">${esc(label)}</span><span class="api-val" title="${esc(value)}">${esc(value)}</span>${copy ? copyBtn(value, 'Copy ' + label) : ''}</div>`;
+
+    view.innerHTML = `${headHtml}<div class="settings-layout reveal">
+      <form class="settings-form" id="settings-form" novalidate>
+        <section class="panel settings-section">
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('spark')} Planner brain</div><div class="panel-title">LLM &amp; planner</div><div class="panel-sub">Optional OpenAI-compatible endpoint for LLM planning. Without a key the deterministic planner and workers still run end to end.</div></div><div class="panel-actions">${configured ? pill('configured', 'green', { dot: true }) : pill('not configured', 'gray', { dot: true })}</div></div>
+          <div class="settings-grid">
+            <div class="field"><label class="field-label" for="set-base-url">Base URL</label><input class="input mono" id="set-base-url" type="url" value="${esc(s.llm_base_url || '')}" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false"><p class="hint">OpenAI-compatible base URL — the server calls <span class="mono">/chat/completions</span>.</p></div>
+            <div class="field"><label class="field-label" for="set-model">Model</label><input class="input mono" id="set-model" type="text" value="${esc(s.llm_model || '')}" placeholder="deepseek-chat" autocomplete="off" spellcheck="false"><p class="hint">Model id passed to the provider for planner and worker calls.</p></div>
+            <div class="field span-all"><label class="field-label" for="set-api-key">API key</label><div class="pw-wrap"><input class="input mono" id="set-api-key" type="password" value="" placeholder="${configured ? '•••••••• configured — leave blank to keep the current key' : 'Paste an API key to enable LLM planning'}" autocomplete="new-password" spellcheck="false"><button class="icon-btn pw-toggle" type="button" data-pw-toggle aria-label="Show API key" title="Show / hide key">${icon('eye')}</button></div><p class="hint">The server masks this field when reading settings. Only a newly typed value is sent on save; leave blank to keep the stored key.</p></div>
+          </div>
+        </section>
+        <section class="panel settings-section">
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('lock')} Policy</div><div class="panel-title">Autonomy</div><div class="panel-sub">How much the pipeline may do without asking. Applies to new runs and optionally gates destructive vectors.</div></div></div>
+          <div class="radio-cards" role="radiogroup" aria-label="Autonomy policy">${autonomyOptions.map((o) => `<label class="radio-card"><input type="radio" name="autonomy" value="${o.value}"${(s.autonomy || 'full') === o.value ? ' checked' : ''}><span class="radio-card-inner"><span class="radio-card-title">${icon(o.icon)} ${esc(o.title)}</span><span class="radio-card-desc">${esc(o.desc)}</span></span></label>`).join('')}</div>
+        </section>
+        <section class="panel settings-section">
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('network')} Lab defaults</div><div class="panel-title">Testnet &amp; worker defaults</div><div class="panel-sub">Pre-filled values for new testnets and new agent runs.</div></div></div>
+          <div class="settings-grid">
+            <div class="field"><label class="field-label" for="set-gateways">Default gateways</label><input class="input" id="set-gateways" type="number" min="1" max="5" step="1" value="${esc(s.default_gateways ?? 1)}"><p class="hint">Gateway nodes per testnet (1–5).</p></div>
+            <div class="field"><label class="field-label" for="set-peers">Default peers</label><input class="input" id="set-peers" type="number" min="0" max="12" step="1" value="${esc(s.default_peers ?? 2)}"><p class="hint">Regular peers per testnet (0–12).</p></div>
+            <div class="field"><label class="field-label" for="set-workers">Default workers</label><input class="input" id="set-workers" type="number" min="1" max="16" step="1" value="${esc(s.default_workers ?? 3)}"><p class="hint">Parallel worker agents for new runs.</p></div>
+            <div class="field"><label class="field-label" for="set-max-steps">Default max steps</label><input class="input" id="set-max-steps" type="number" min="1" max="512" step="1" value="${esc(s.default_max_steps ?? 64)}"><p class="hint">Step budget ceiling for new runs.</p></div>
+          </div>
+        </section>
+        <section class="panel settings-section">
+          <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Runtime</div><div class="panel-title">Freenet runtime</div><div class="panel-sub">How the server resolves the Freenet binary used to spawn testnet nodes.</div></div></div>
+          <div class="settings-grid">
+            <div class="field"><label class="field-label" for="set-binary">Freenet binary</label><input class="input mono" id="set-binary" type="text" value="${esc(s.freenet_binary || '')}" placeholder="stdio → PATH lookup" autocomplete="off" spellcheck="false"><p class="hint"><span class="mono">stdio</span> resolves <span class="mono">freenet</span> from <span class="mono">PATH</span>; otherwise a path or binary name is used.</p></div>
+            <div class="field"><label class="field-label">Resolved binary</label><div class="input mono" style="display:flex;align-items:center;height:38px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:rgba(6,10,19,.4);color:var(--text-2)" title="${esc(h.freenet_binary || '')}">${esc(h.freenet_binary || '—')}</div><p class="hint">Reported live by <span class="mono">/api/health</span> — read-only.</p></div>
+          </div>
+          <div id="health-card" style="margin-top:6px">${''}</div>
+        </section>
+        <div class="save-bar">
+          <span class="save-state" id="save-state"><span class="dot is-idle"></span> No unsaved changes</span>
+          <span class="spacer"></span>
+          <button class="btn btn-sm btn-ghost" type="button" id="settings-discard" disabled>Discard</button>
+          <button class="btn btn-sm btn-primary" type="submit" id="settings-save">${icon('check')} Save changes</button>
+        </div>
+      </form>
+      <aside class="settings-side">
+        <section class="panel health-card" id="health-card-side">${renderHealthCard(h)}</section>
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:10px"><div class="panel-head-main"><div class="panel-kicker">${icon('code')} Interfaces</div><div class="panel-title">API &amp; MCP</div></div></div>
+          <div class="api-list">
+            ${dot('REST', apiBase + '/api')}
+            ${dot('SSE', apiBase + '/api/events')}
+            ${dot('MCP', apiBase + '/mcp')}
+            ${dot('Health', apiBase + '/api/health')}
+          </div>
+          <p class="hint" style="margin-top:9px">The MCP endpoint is a minimal Streamable-HTTP JSON-RPC surface (<span class="mono">initialize</span>, <span class="mono">tools/list</span>, <span class="mono">tools/call</span>) so an external agent can drive the pipeline. <a href="/mcp" target="_blank" rel="noopener">Inspect /mcp</a>.</p>
+        </section>
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:10px"><div class="panel-head-main"><div class="panel-kicker">${icon('folder')} Filesystem</div><div class="panel-title">Data paths</div></div></div>
+          <div class="kv">
+            <div class="kv-row"><span class="kv-key">Data dir</span><span class="kv-val mono" title="${esc(s.data_dir || h.data_dir || '')}">${esc(truncate(s.data_dir || h.data_dir || '—', 28))} ${(s.data_dir || h.data_dir) ? copyBtn(s.data_dir || h.data_dir, 'Copy data dir') : ''}</span></div>
+            <div class="kv-row"><span class="kv-key">Skills dir</span><span class="kv-val mono" title="${esc(s.skills_dir || '')}">${esc(truncate(s.skills_dir || '—', 28))} ${s.skills_dir ? copyBtn(s.skills_dir, 'Copy skills dir') : ''}</span></div>
+            <div class="kv-row"><span class="kv-key">Assets dir</span><span class="kv-val mono" title="${esc(s.assets_dir || '')}">${esc(truncate(s.assets_dir || '—', 28))} ${s.assets_dir ? copyBtn(s.assets_dir, 'Copy assets dir') : ''}</span></div>
+          </div>
+          <p class="hint" style="margin-top:9px">Data paths come from the process configuration / environment and are not editable from the UI.</p>
+        </section>
+        <section class="panel">
+          <div class="panel-head" style="margin-bottom:10px"><div class="panel-head-main"><div class="panel-kicker">${icon('database')} Overrides</div><div class="panel-title">Persisted settings</div></div></div>
+          ${rawHtml}
+        </section>
+      </aside>
+    </div>`;
+
+    // health card duplication: fill inline slot with the same card content? keep only side card.
+    const inlineSlot = q('#health-card');
+    if (inlineSlot) inlineSlot.innerHTML = '';
+
+    const formEl = q('#settings-form');
+    const saveState = q('#save-state');
+    const discardBtn = q('#settings-discard');
+    const setSaveState = (kind) => {
+      if (!saveState) return;
+      if (kind === 'dirty') saveState.innerHTML = `<span class="dot is-warn"></span> Unsaved changes`;
+      else if (kind === 'saved') saveState.innerHTML = `<span class="dot is-live"></span> Saved`;
+      else saveState.innerHTML = `<span class="dot is-idle"></span> No unsaved changes`;
+      saveState.classList.toggle('is-dirty', kind === 'dirty');
+      saveState.classList.toggle('is-saved', kind === 'saved');
+    };
+    dirty = false;
+    const markDirty = () => { if (!dirty) { dirty = true; setSaveState('dirty'); if (discardBtn) discardBtn.disabled = false; } };
+    formEl.addEventListener('input', markDirty);
+    formEl.addEventListener('change', markDirty);
+
+    // password visibility toggle
+    const pwInput = q('#set-api-key');
+    const pwToggle = q('[data-pw-toggle]');
+    if (pwInput && pwToggle) {
+      pwToggle.addEventListener('click', () => {
+        const show = pwInput.type === 'password';
+        pwInput.type = show ? 'text' : 'password';
+        pwToggle.setAttribute('aria-label', show ? 'Hide API key' : 'Show API key');
+      });
+    }
+
+    const refreshHealth = async () => {
+      const btn = q('#settings-health-btn');
+      await withBusy(btn, 'Checking…', async () => {
+        try {
+          const h2 = await api.get('/api/health');
+          health = h2;
+          const card = q('#health-card-side');
+          if (card) card.innerHTML = renderHealthCard(h2);
+          toast({ type: 'success', title: 'Health checked', message: h2 && h2.ok ? `Server operational · v${h2.version || ''}` : 'Server reported a problem', timeout: 2600 });
+        } catch (err) {
+          const card = q('#health-card-side');
+          if (card) card.innerHTML = renderHealthCard(null);
+          toast({ type: 'error', title: 'Health check failed', message: err.message || 'Unknown error' });
+        }
+      });
+    };
+    q('#settings-health-btn')?.addEventListener('click', refreshHealth);
+
+    discardBtn?.addEventListener('click', async () => {
+      dirty = false;
+      await load();
+      toast({ type: 'info', title: 'Changes discarded', message: 'Reloaded settings from the server.', timeout: 2400 });
+    });
+
+    formEl.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const num = (sel, name, min, max) => {
+        const raw = q(sel)?.value ?? '';
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name} must be a whole number between ${min} and ${max}.`);
+        return n;
+      };
+      let payload;
+      try {
+        payload = {
+          llm_base_url: q('#set-base-url').value.trim(),
+          llm_model: q('#set-model').value.trim(),
+          autonomy: (formEl.querySelector('input[name="autonomy"]:checked') || {}).value || 'full',
+          default_gateways: num('#set-gateways', 'Default gateways', 1, 5),
+          default_peers: num('#set-peers', 'Default peers', 0, 12),
+          default_workers: num('#set-workers', 'Default workers', 1, 16),
+          default_max_steps: num('#set-max-steps', 'Default max steps', 1, 512),
+          freenet_binary: q('#set-binary').value.trim() || 'stdio',
+        };
+      } catch (err) {
+        toast({ type: 'error', title: 'Check the highlighted values', message: err.message });
+        return;
+      }
+      const keyVal = q('#set-api-key').value.trim();
+      if (keyVal && keyVal !== '********') payload.llm_api_key = keyVal;
+      const saveBtn = q('#settings-save');
+      await withBusy(saveBtn, 'Saving…', async () => {
+        try {
+          const res = await api.put('/api/settings', payload);
+          dirty = false;
+          setSaveState('saved');
+          if (res && res.settings) { data = { ...(data || {}), ...res, settings: res.settings }; }
+          toast({ type: 'success', title: 'Settings saved', message: 'Changes apply to new runs and testnets immediately.', timeout: 3600 });
+          refreshShell();
+          // reload from the server so masked values / resolved settings are canonical
+          await load(true);
+          setSaveState('saved');
+        } catch (err) {
+          toast({ type: 'error', title: 'Could not save settings', message: err.message || 'Unknown error' });
+        }
+      });
+    });
+  }
+
+  async function load(keepNotice = false) {
+    try {
+      const [s, h] = await Promise.all([
+        api.get('/api/settings'),
+        api.get('/api/health').catch(() => null),
+      ]);
+      if (!isCurrent(token)) return;
+      data = s || {};
+      health = h || null;
+      renderSettings();
+      if (keepNotice) {
+        const saveState = q('#save-state');
+        if (saveState) { saveState.innerHTML = `<span class="dot is-live"></span> Saved`; saveState.classList.add('is-saved'); }
+      }
+    } catch (err) {
+      if (!isCurrent(token)) return;
+      view.innerHTML = `<div class="panel">${errorState(err, { title: 'Could not load settings', hint: 'The API server may still be starting.' })}</div>`;
+      bindRetry(view, () => load());
+    }
+  }
+
+  q('#settings-refresh-btn')?.addEventListener('click', async (e) => {
+    await withBusy(e.currentTarget, 'Refreshing…', async () => { await load(); refreshShell(); });
+  });
+
+  await load();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Boot
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  if (!location.hash || location.hash === '#') {
+    try { history.replaceState(null, '', '#/'); } catch { /* noop */ }
+  }
+  bindChrome();
+  updateSseUi();
+  const route = parseRoute();
+  state.route = route;
+  updateChrome(route);
+  connectSSE();
+  refreshShell();
+  await renderRoute();
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+else boot();
+
+})();

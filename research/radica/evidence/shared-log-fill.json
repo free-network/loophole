@@ -7,7 +7,7 @@
   "POW_BITS": 12,
   "direct_wasm": {
     "entries": 10000,
-    "state_bytes": 3619089,
+    "state_bytes": 3619088,
     "validate_10000_valid": {
       "valid": true,
       "raw": "0000000000000000"
@@ -20,22 +20,22 @@
       "valid": false,
       "raw": "0000000001000000"
     },
-    "build_ms": 1396
+    "build_ms": 578
   },
   "planner": {
     "post_bootstrap": {
-      "victim_claim_ts": 1798282911432,
+      "victim_claim_ts": 1798283240749,
       "attacker_claim_ts": 1,
-      "now": 1798282912432
+      "now": 1798283241749
     },
     "planner_toPublish": [
       {
         "type": "handle_attest",
         "owner": "2df04125f0015afb47ce853aef8772094ff9498c14cb1b9e12973c2927da0fa6",
         "handle": "alice",
-        "claim_ts": 1798282911432,
-        "claim_sig": "786f9361c54721c91b8e35c6fd46fd1d1de22cc7ce695971fc33e1a15f4dd885678e5403147d1e6b24da12d1ce76b9802eea190c4a6fb969993f9554a2d81f0d",
-        "observed_at": 1798282912432
+        "claim_ts": 1798283240749,
+        "claim_sig": "e282c33fa1b9e23b6d5c390e80354d45c228059bdb3528414105b1c0c92f77047e4d94614aff064ca9e9bd077260e3d3d1bef1adebfd1133e3607a01e7da7f0d",
+        "observed_at": 1798283241749
       }
     ],
     "planner_would_attest": "victim",
@@ -54,22 +54,22 @@
     "put": {
       "status": 0,
       "key_printed": "AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA",
-      "stdout_tail": "  2026-12-26T11:02:03.772458Z  INFO fdev::commands: Contract published successfully, response_key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:321",
+      "stdout_tail": "  2026-12-26T11:07:28.578114Z  INFO fdev::commands: Contract published successfully, response_key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:321",
       "stderr": ""
     },
     "get_after_put": {
       "exists": true,
-      "bytes": 3619089,
+      "bytes": 3619088,
       "entry_count": 10000
     },
     "update_attestation": {
       "status": 1,
-      "stdout_tail": "  2026-12-26T11:02:03.905818Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:471",
+      "stdout_tail": "  2026-12-26T11:07:28.716041Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:471",
       "stderr": "Error: Failed to receive response: client error: update error for contract AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA, reason: execution error: log is full"
     },
     "update_new_claim_bob": {
       "status": 1,
-      "stdout_tail": "  2026-12-26T11:02:04.091579Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:471",
+      "stdout_tail": "  2026-12-26T11:07:28.875075Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA\n    at crates/fdev/src/commands.rs:471",
       "stderr": "Error: Failed to receive response: client error: update error for contract AwjTPmc8qYWsQt9js1qudkRbMrmnSqcTvYfBZ8P1whFA, reason: execution error: log is full"
     },
     "state_after_updates": {
@@ -77,7 +77,7 @@
       "has_attestation": false,
       "has_bob": false
     },
-    "state_after_sha256": "297b71238fa573811cdd2a7e0f5eb58f89cd6b615acb28d2b41bd1b00be09e44"
+    "state_after_sha256": "253b0bd26a47f434ccf62845802b87b32a68b45dc34b2edefb6f458be9c55fc4"
   },
   "summary": {
     "fill_cost": "Ed25519 signatures only, no PoW (legacy v1 entries are accepted for new writes)",

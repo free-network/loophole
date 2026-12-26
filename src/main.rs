@@ -218,6 +218,11 @@ fn build_state(cfg: Config) -> Result<Arc<AppState>> {
     if let Err(e) = demo::seed_if_empty(&state) {
         tracing::warn!("demo seed failed: {e:#}");
     }
+    match pipeline::recover_interrupted(&state) {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(runs = n, "marked interrupted runs as failed"),
+        Err(e) => tracing::warn!("recover_interrupted failed: {e:#}"),
+    }
     state.sync_asset_graph().ok();
     Ok(state)
 }
@@ -236,9 +241,10 @@ fn default_goal() -> String {
 }
 
 fn implemented_vector_ids() -> Vec<String> {
+    // Include the negative controls in a full demo sweep: they are part of the proof.
     vectors::catalog()
         .into_iter()
-        .filter(|v| v.implemented && v.class != VectorClass::Control)
+        .filter(|v| v.implemented)
         .map(|v| v.id)
         .collect()
 }

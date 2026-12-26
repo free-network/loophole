@@ -18,7 +18,7 @@ This document is deliberately opinionated. Where a decision is a recommendation 
 > - Calliope board pin replay is **not** possible: pin merge is a commutative max-join on
 >   `(at_ms, pinned)` (FDA-N-02).
 > - Radica legacy profile does **not** leave `enc_pub` unsigned; profile/v3 signs it and historical
->   v2 records are rejected (FDA-N-05). The real Radica bugs are PoW bypass via `v=None` (FDA-R-04),
+>   v2 records are rejected (FDA-R-04). The real Radica bugs are PoW bypass via `v=None` (FDA-R-05),
 >   cross-feed legacy comment replay (FDA-R-05), the handle oracle bypasses (FDA-R-01), future-dated
 >   first-PUT divergence (FDA-R-02), shared-log fill (FDA-R-03) and missing DM ACL (FDA-R-06).
 > - Calliope board 150-entry cap flood, equal-bump order divergence, validate-state signature gap

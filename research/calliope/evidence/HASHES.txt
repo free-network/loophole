@@ -1,0 +1,159 @@
+# SHA256 + BLAKE3 of key artifacts (reproduce with scripts/run_all.sh)
+
+target wasm
+  path: /home/maciej/freenet-rev/target-contract/site/contracts/calliope_thread.wasm
+  size: 287497  blake3: 27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a  sha256: 19d1c6b68e18410292f300440110ce42505f88a30c779a36f2da57743f0815cb
+target wasm
+  path: /home/maciej/freenet-rev/target-contract/site/contracts/calliope_board.wasm
+  size: 303376  blake3: 22ab1dd66e1128ccbe678b8a8203f39c9aebd06c6b45f12bef1a2c12a893ea36  sha256: c90b97ecf5950443be9aac4c5cb591bbd68ab15798201bf670be10dbe3163844
+real thread params
+  path: /home/maciej/freenet-rev/target-contract/thread_params.bin
+  size: 54  blake3: 11fcb982058590847d4085bb82fb3f4f5b1fd19442e98320238311d590c5479b  sha256: c83ec5ef8d7f03c387fc684115d931d7ea66cb7797ba8dec3adadc5c1244593a
+real board params
+  path: /home/maciej/freenet-rev/target-contract/board_general_params.bin
+  size: 40  blake3: d6dc230a631c6e8213df8460c4943d41b810509b28e7455a833089992e0f3bba  sha256: 1696aaa0aa0a79da229cb2d470aff1dc95bbf2039b70068f1e4076b3173d3205
+real board state
+  path: /home/maciej/freenet-rev/target-contract/board_general.state
+  size: 17257  blake3: 3ccd975518fbf1531e715df74b97976358fdc84063a0417bb4c5085510d50c2b  sha256: 4e99f5ecc8b3b6a5949a4d4ccd7b896b103a0990afcb2029bf7b34dd61cb3017
+real thread state
+  path: /home/maciej/freenet-rev/target-contract/thread_3rS9sW.state
+  size: 2243  blake3: 8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8  sha256: b0e5f58fa532aa138a49ba1bc596c63f4d13adea8b3c071814d9029a649ce5bc
+FDA-C-01 delta (evidence/thread/fda_c01_flood_300posts.update.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_flood_300posts.update.cbor
+  size: 25662  blake3: 07848f833892a0715d149c35be5f83f2f08f7dc5ea2eff2318d4f11e34fa9b19  sha256: 87cbf4985e9da5d76b1f06f7aa66d80aeed70d2854a8cb8faf442e28d06961fd
+FDA-C-01 output state (evidence/thread/fda_c01_flood_300posts.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_flood_300posts.output.state.cbor
+  size: 25662  blake3: b744809a664a906e881d77c85cfc0ed338e7d51c10f8d58451c3e02dd08f93a6  sha256: 331761c52aea88c974a6de9a909faa4d231afb7a5fd00fc2d29a45fe67097460
+FDA-C-01 summary (evidence/thread/fda_c01_flood_300posts.summary.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_flood_300posts.summary.cbor
+  size: 9570  blake3: 2e84fe677c20db68fa37124d3581f5eb70a61b93d469af4b2776db7fbf498d58  sha256: 0c925e435c9e7c33d351b2a9b6dfb0831f1376c11eddf13fd73c633929476e78
+N-01 State variant payload (evidence/thread/n01_state_v0_p3_only.update.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_state_v0_p3_only.update.cbor
+  size: 95  blake3: da22c9cb48d53f9942d96701bf1df9a2bc012b9e1b2f9cd47ee914db37e82f4f  sha256: 00dff2d8a363fd5819087af8e29800de18c8c7b2a8b6a2ec7bae8f2acc5be25e
+N-01 State output (evidence/thread/n01_state_v0_p3_only.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_state_v0_p3_only.output.state.cbor
+  size: 245  blake3: 0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96  sha256: cb72335d5cf7611e8d00e4d2dddb3343bde4fb399b3979b661ed50a4b0b62e51
+N-01 Delta output (identical) (evidence/thread/n01_delta_v1_p3_only.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_delta_v1_p3_only.output.state.cbor
+  size: 245  blake3: 0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96  sha256: cb72335d5cf7611e8d00e4d2dddb3343bde4fb399b3979b661ed50a4b0b62e51
+N-01 State zero-sig output (evidence/thread/n01_state_v0_zero_sig_removal.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_state_v0_zero_sig_removal.output.state.cbor
+  size: 168  blake3: 8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1  sha256: dce655b1bfec9bcebe8239b421f6f9eeaa4a91e20934c6bcef096c374c862e70
+N-01 Delta zero-sig output (identical) (evidence/thread/n01_delta_v1_zero_sig_removal.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_delta_v1_zero_sig_removal.output.state.cbor
+  size: 168  blake3: 8410e1f4f0cd4574be132d744909e4f322881406597e656241f85335c1e668a1  sha256: dce655b1bfec9bcebe8239b421f6f9eeaa4a91e20934c6bcef096c374c862e70
+N-01 State valid-rem output (evidence/thread/n01_state_v0_valid_removal.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_state_v0_valid_removal.output.state.cbor
+  size: 272  blake3: 5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d  sha256: 81c8c42f4f76afd8de61cd599d609892ea360ba70877e857cc5db3e3adfde76f
+N-01 Delta valid-rem output (identical) (evidence/thread/n01_delta_v1_valid_removal.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/n01_delta_v1_valid_removal.output.state.cbor
+  size: 272  blake3: 5c64da929279ab24f99cb53547b5ebd2963326e9edaae1674137f4c14f822a9d  sha256: 81c8c42f4f76afd8de61cd599d609892ea360ba70877e857cc5db3e3adfde76f
+FDA-C-03 thread fake state (evidence/thread/fda_c03_fake_tombstones_fresh.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c03_fake_tombstones_fresh.state.cbor
+  size: 1932  blake3: deb9e07965d24bba06f36c2c4c11681cc5d01c37ba067239016805f3d0279ef0  sha256: db2764e06046cbb52f781ce2d7e8def7d3dd341b784149f9cec49f167ba0a43e
+FDA-C-07 fresh seq state (evidence/thread/fda_c07_fake_fresh_seq2pow32.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c07_fake_fresh_seq2pow32.state.cbor
+  size: 132  blake3: a1d50ee8a08841d4c786920f3bd4d7fe0f55a64e9063b172cae14fd3ab7616eb  sha256: 786539cb8ee96ec01231d0d1d3664d6489c7975d7e1c36537cffc995ac50216c
+thread results (evidence/thread/results.json)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/results.json
+  size: 6328  blake3: 686d58f989f01278cb6ce07305407f1f3c554234962a32671fa92eb33d0428a6  sha256: 539d471c26f7787a6b2cfd70333aca1b5a7adb8f1ec9cd4e183e7b4c92284232
+FDA-C-02 flood delta (evidence/board/fda_c02_flood_150_threads.update.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c02_flood_150_threads.update.cbor
+  size: 27693  blake3: 394a87ccdac44142a421f001557f7096e331c45fd404013465fb66b972cfd798  sha256: bb620651e748581404974effbd906b0742567f069333ed73c044177736cbc134
+FDA-C-02 output state (evidence/board/fda_c02_flood_150_threads.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c02_flood_150_threads.state.cbor
+  size: 27693  blake3: d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d  sha256: d68a13e3e1f3c32694e65ad1aab9f6a2e6e421b370e2efa2f585eb1207571f63
+FDA-C-02 summary (evidence/board/fda_c02_flood_150_threads.summary.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c02_flood_150_threads.summary.cbor
+  size: 11376  blake3: 5ec22f9f95f219630845c12c738fde56a684710f2efb4a0acf91e8f6d3964a9d  sha256: 288435bf85e78bf9a736e341dbadcdfe03d20b130be8a1a7aafcce47e07cfa1f
+FDA-C-06 hijack delta (evidence/board/fda_c06_metadata_hijack.update.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c06_metadata_hijack.update.cbor
+  size: 294  blake3: 5a693260d30920a3314e7e4ad3642d6f679b281a1d7c0700b616a6d262a1c404  sha256: 819c731f538fd37654904730e4bf9b49f49b22ca290bd03b8b19666b7abef755
+FDA-C-06 output state (evidence/board/fda_c06_metadata_hijack.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c06_metadata_hijack.state.cbor
+  size: 17283  blake3: cb92c198a80b593c90eac94f1b1c38f8cff0f302168e6a9c4cd7633550876af3  sha256: 03cc87224dd60fb1883e4a641758bb276e830e218d69d31600a882462a3bc6bb
+FDA-C-04 AB state (evidence/board/fda_c04_order_AB_final.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c04_order_AB_final.state.cbor
+  size: 17199  blake3: c7a519602079ca8647e23e3f73109b253aae2ab0bee896fa369d1ad6dd1e6a90  sha256: 3b46a9e3fed001506d94792f6af559d8fc0865f991c9df851937e65bdb089d37
+FDA-C-04 BA state (evidence/board/fda_c04_order_BA_final.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c04_order_BA_final.state.cbor
+  size: 17199  blake3: 5efda4e76867178cad7a1f5ab68652431008269031c272df50cf73ec3c83a70b  sha256: 33ecefde031145bb3cc26e8af0bda83bda24a698a5730e4c43299126b4f3f307
+FDA-C-04 summary AB (evidence/board/fda_c04_summary_AB.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c04_summary_AB.cbor
+  size: 3190  blake3: 8bcbd2321b06eef76ad601e223e3ebe7cee7b5df3703fd6a563ea41cf0627a90  sha256: 550f45a8a7d3a8951d8f80a8cd977c3c512c192fa7b595e7395606475d25139a
+FDA-C-04 summary BA (evidence/board/fda_c04_summary_BA.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c04_summary_BA.cbor
+  size: 3190  blake3: 8bcbd2321b06eef76ad601e223e3ebe7cee7b5df3703fd6a563ea41cf0627a90  sha256: 550f45a8a7d3a8951d8f80a8cd977c3c512c192fa7b595e7395606475d25139a
+FDA-C-04 empty delta (evidence/board/fda_c04_delta_AB_vs_summaryBA.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c04_delta_AB_vs_summaryBA.cbor
+  size: 26  blake3: 6805629cca7f456633412157b6026db550bce543ce9d6de13ba453f60bf07ba7  sha256: b8f422bcbdb69516d794aea6adab32b94d4ae6618c3c1d5ddadc667e625bb9fa
+FDA-C-03 board fake state (evidence/board/fda_c03_fake_board_state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/fda_c03_fake_board_state.cbor
+  size: 17238  blake3: 465d4aa25063c1bfa77bd12bd533cb30f627f1b2fbee810f601a98c22d88b7e8  sha256: 4c0eb0e6d447eaec9007bce1e9814c6b346ad70bcba148776bfe27a07a7e6af2
+N-02 replay final state (evidence/board/n02_replay_step2_pinnedTrue_at1000.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/n02_replay_step2_pinnedTrue_at1000.state.cbor
+  size: 409  blake3: 26146e5a841b1af6d8859cfac515d981582909ccd14a597e8698c50744830c5a  sha256: b8e7dc829e0ab674beec0db6f65c22ca7793e3d228ccabe1d0a448b7e46e798f
+board results (evidence/board/results.json)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/board/results.json
+  size: 11519  blake3: 15a75c0d58b1f01c46fc250363850811dc9bed3d2a0f0ed9b6ef8c2f23d15819  sha256: 57dec3e767107e9ae9e7be87071197e4764be42b866ddfe1f7f2e6082c85b15f
+node results (evidence/node/results.json)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/results.json
+  size: 33038  blake3: 25fa11ad3ffd971f1b455e6343c2a0b5cdf97dfae6cc5f63f0ef095436d12fc3  sha256: adb07cad1c7d92dc3ea4a15c177165d15b719f2cb9bda831903b784efbe7004f
+node: board after flood (evidence/node/board_after_flood.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/board_after_flood.state.cbor
+  size: 27693  blake3: d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d  sha256: d68a13e3e1f3c32694e65ad1aab9f6a2e6e421b370e2efa2f585eb1207571f63
+node: board after hijack (evidence/node/board_after_hijack.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/board_after_hijack.state.cbor
+  size: 17283  blake3: cb92c198a80b593c90eac94f1b1c38f8cff0f302168e6a9c4cd7633550876af3  sha256: 03cc87224dd60fb1883e4a641758bb276e830e218d69d31600a882462a3bc6bb
+node: thread State P3 (evidence/node/th_after_state_p3.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/th_after_state_p3.state.cbor
+  size: 245  blake3: 0576e2d9ecb0911f11534cfee9e879952bf1aabf22f21cd7919826ec9e23fd96  sha256: cb72335d5cf7611e8d00e4d2dddb3343bde4fb399b3979b661ed50a4b0b62e51
+node: thread State bad removal (evidence/node/th_after_state_badrem.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/th_after_state_badrem.state.cbor
+  size: 321  blake3: f82279ed603b9ec8fba10f22c39a18b8da6096f9bef1bbdb8b8a9aed285a79af  sha256: 9e030787ff32f6cbae5d24b7481f55dd8f73091bc48045a4d656832aad6f0f8a
+node: fake state at real board id (evidence/node/n2_board_fake_installed.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/n2_board_fake_installed.state.cbor
+  size: 17238  blake3: 465d4aa25063c1bfa77bd12bd533cb30f627f1b2fbee810f601a98c22d88b7e8  sha256: 4c0eb0e6d447eaec9007bce1e9814c6b346ad70bcba148776bfe27a07a7e6af2
+node: eq order AB (evidence/node/eq_node1_final.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/eq_node1_final.state.cbor
+  size: 191  blake3: 96a5690630acec081040a4a53bb568a22e2e7108270a0d2a505fff6434e57b84  sha256: 90148c9fa11dbd08db9ddc38b036e591f1f8c900a279b8e4f33172be038fdd02
+node: eq order BA (evidence/node/eq_node2_final.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/eq_node2_final.state.cbor
+  size: 191  blake3: 96187f8082fa53f59be3d1130333f8add0033993a109cbd165445d9ac9924014  sha256: e1454ad167046e13d5768e89c0ff88437ebd5757f0831802a5a9ea6be2576f11
+node: eq summary AB (evidence/node/eq_node1_summary.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/eq_node1_summary.cbor
+  size: 105  blake3: d41cf4b515285952e9ff5c4b199b508428f2a5777f0288e16a2db771796f8245  sha256: ca7e7d5f40b9f72ab6247bf2fef68b720f9778a0bf42884f09351061e329812a
+node: eq summary BA (evidence/node/eq_node2_summary.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/eq_node2_summary.cbor
+  size: 105  blake3: d41cf4b515285952e9ff5c4b199b508428f2a5777f0288e16a2db771796f8245  sha256: ca7e7d5f40b9f72ab6247bf2fef68b720f9778a0bf42884f09351061e329812a
+
+# SHA256 + BLAKE3 of key artifacts (reproduce with scripts/run_all.sh)
+
+# --- additional FDA-C-01 extension artifacts ---
+FDA-C-01 over-ceiling wipe delta (300 @ 2^32) (evidence/thread/fda_c01_over_ceiling_wipe_300at2pow32.update.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_over_ceiling_wipe_300at2pow32.update.cbor
+  size: 27462  blake3: dfdae9172efe6a155e5a9dce7f56fb2ed9e468a41d8fb6ca714742efce72c721  sha256: b415722bbc7351c593a731d6bcfc284ba4cbd8d0537683b61073fd9ac2baf992
+FDA-C-01 over-ceiling wipe output (empty state) (evidence/thread/fda_c01_over_ceiling_wipe_300at2pow32.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_over_ceiling_wipe_300at2pow32.output.state.cbor
+  size: 18  blake3: ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd  sha256: 15dfc4bb6d3ca108deca3de874be5993a9d34e3a922648f8bda5b3fec5fd1fcd
+FDA-C-01 truncation-before-filter proof output (1 post) (evidence/thread/fda_c01_over_ceiling_299at5000.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_over_ceiling_299at5000.output.state.cbor
+  size: 184  blake3: 9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9  sha256: ca3485b75a9e9f57c29f1a08b748f19848794d8d639b5648f270f33b796a656d
+FDA-C-01 trim base state (evidence/thread/fda_c01_trim_removals_horizon.base_state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_trim_removals_horizon.base_state.cbor
+  size: 742  blake3: 0ac1a06c1677c3ab4fe302acdd752cc65740a1a62abf66036f639fac1b227eb1  sha256: f95d73a18a6ef108380759241262e022bf3a1d8ba248c26232b963c8779a1668
+FDA-C-01 trim output state (evidence/thread/fda_c01_trim_removals_horizon.output.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/thread/fda_c01_trim_removals_horizon.output.state.cbor
+  size: 26017  blake3: 991d97545720e3da131250457e9de6e9c8e6c050f880fc7600927201e07b8178  sha256: 596d42f12adc066b04f98ba89968c151db5a8fc5e1a140a7ab0d36fb3adfe81c
+node thread over-ceiling result (evidence/node/eviction_over_ceiling_result.json)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/eviction_over_ceiling_result.json
+  size: 561  blake3: 0662f2cc2eb6a4f3f4d096da4e42e62d8f4f478f065be4575822579fb24de5c4  sha256: 3819e5aa6773deb05a872c9e866a9c4936ae09cc8619ddf612b5d757c182a254
+node thread after eviction flood (evidence/node/th_after_eviction_flood.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/th_after_eviction_flood.state.cbor
+  size: 25662  blake3: cafb577761c409e097f8fdad37085d69bfff7a2f43a859818cdf990576c64526  sha256: 2c42bd48e9eab4d5a6aa6624bf1a8d06afb86d5563a0515c3a6cc462651f7b02
+node thread after over-ceiling wipe (evidence/node/th_after_over_ceiling_wipe.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/th_after_over_ceiling_wipe.state.cbor
+  size: 18  blake3: ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd  sha256: 15dfc4bb6d3ca108deca3de874be5993a9d34e3a922648f8bda5b3fec5fd1fcd
+node board after flood (evidence/node/board_after_flood.state.cbor)
+  path: /home/maciej/freenet-rev/freenet-artex/research/calliope/evidence/node/board_after_flood.state.cbor
+  size: 27693  blake3: d7be1838a65832bf63591dbe8b1e3ecec93859bf65b4b9f6cfb1ae5eb2151d1d  sha256: d68a13e3e1f3c32694e65ad1aab9f6a2e6e421b370e2efa2f585eb1207571f63

@@ -1,9 +1,9 @@
 {
   "title": "Feed clock-free first PUT accepts future-dated records; update drops them; future comments lock the per-post cap",
   "wasm": "/home/maciej/radica/ui/src/wasm/contract.wasm",
-  "now": 1798282946518,
-  "future_ts": 2798282946518,
-  "past_ts": 1798282846518,
+  "now": 1798283251762,
+  "future_ts": 2798283251762,
+  "past_ts": 1798283151762,
   "A_direct_validate_future_legacy": {
     "valid": true,
     "raw": "0000000000000000"
@@ -16,18 +16,18 @@
   "B_first_put_future": {
     "key": "GsiuWofBFqdRevsE5mn7zyikacsy99sXVeGf34v4jRg",
     "put_status": 0,
-    "put_stdout_tail": "  2026-12-26T11:02:26.761769Z  INFO fdev::commands: Contract published successfully, response_key: GsiuWofBFqdRevsE5mn7zyikacsy99sXVeGf34v4jRg\n    at crates/fdev/src/commands.rs:321",
+    "put_stdout_tail": "  2026-12-26T11:07:31.874775Z  INFO fdev::commands: Contract published successfully, response_key: GsiuWofBFqdRevsE5mn7zyikacsy99sXVeGf34v4jRg\n    at crates/fdev/src/commands.rs:321",
     "stored_has_future_comment": true,
-    "stored_comment_timestamp": 2798282946518,
-    "state_sha256": "9710b1e0c3895dc2df5f7a46060953c42d268fdb57bd06d6f59b00ef48560720"
+    "stored_comment_timestamp": 2798283251762,
+    "state_sha256": "6c6888377b351def7c9c9c05c1a0d673e4b90bbc806837831f5bb059e789d62e"
   },
   "C_update_future_dropped": {
     "key": "E5mJpPt7oyYZJu6SEuRvLa82gm6TtLRvhgJX5w6Zf7q5",
     "before_bytes": 449,
     "update_status": 0,
-    "update_stdout_tail": "  2026-12-26T11:02:27.114126Z  INFO fdev::commands: Contract updated successfully, response_key: E5mJpPt7oyYZJu6SEuRvLa82gm6TtLRvhgJX5w6Zf7q5, summary_bytes: 92\n    at crates/fdev/src/commands.rs:482",
+    "update_stdout_tail": "  2026-12-26T11:07:32.235113Z  INFO fdev::commands: Contract updated successfully, response_key: E5mJpPt7oyYZJu6SEuRvLa82gm6TtLRvhgJX5w6Zf7q5, summary_bytes: 92\n    at crates/fdev/src/commands.rs:482",
     "stored_has_future_comment": false,
-    "state_sha256": "45744db4b6c63e2be97ee7a4bb9cb556d1caa44d7639972052a686bce890ecd2",
+    "state_sha256": "4b643fd20554b6df1016284c372db8c0f20208ec21d9dd12e561166209446703",
     "divergence": "same future-dated comment is present on owner1's feed (first PUT) but absent on owner2's feed (update). Nodes that first-put the attacker state keep it; nodes that already hold the feed never accept it."
   },
   "D_direct": {
@@ -44,13 +44,13 @@
   "D_node": {
     "key": "3dUSTaQC2yP4JnRzhNrFDrNtPq8fdMoyGKZETvMA5gG1",
     "put_status": 0,
-    "put_stdout_tail": "  2026-12-26T11:02:50.775845Z  INFO fdev::commands: Contract published successfully, response_key: 3dUSTaQC2yP4JnRzhNrFDrNtPq8fdMoyGKZETvMA5gG1\n    at crates/fdev/src/commands.rs:321",
+    "put_stdout_tail": "  2026-12-26T11:07:52.118303Z  INFO fdev::commands: Contract published successfully, response_key: 3dUSTaQC2yP4JnRzhNrFDrNtPq8fdMoyGKZETvMA5gG1\n    at crates/fdev/src/commands.rs:321",
     "stored_comment_count_after_put": 500,
     "update_real_comment_status": 0,
-    "update_stdout_tail": "\n  2026-12-26T11:02:51.104802Z  INFO fdev::commands: Contract updated successfully, response_key: 3dUSTaQC2yP4JnRzhNrFDrNtPq8fdMoyGKZETvMA5gG1, summary_bytes: 9591\n    at crates/fdev/src/commands.rs:482",
+    "update_stdout_tail": "\n  2026-12-26T11:07:52.472894Z  INFO fdev::commands: Contract updated successfully, response_key: 3dUSTaQC2yP4JnRzhNrFDrNtPq8fdMoyGKZETvMA5gG1, summary_bytes: 9591\n    at crates/fdev/src/commands.rs:482",
     "stored_comment_count_after_update": 500,
     "stored_has_real_comment": false,
-    "state_sha256_after": "62717a2996fdf6ab1ee997fabd9b39ebea24b3cfad6d7e96289566883e91c477",
+    "state_sha256_after": "da2645fbf0e881cd4770a69cb0174e997113f800a12538d31f855f31be75e479",
     "note": "update_state returned success, but merge evicted the real comment; the state is unchanged and the comment never sticks."
   },
   "summary": {
@@ -58,7 +58,7 @@
     "first_put_stores_future": true,
     "update_drops_future": true,
     "eviction_lock_first_put_accepts": true,
-    "eviction_lock_real_comment_sticks": true,
+    "eviction_lock_blocks_real_comment": true,
     "TASK_062_known": true
   }
 }

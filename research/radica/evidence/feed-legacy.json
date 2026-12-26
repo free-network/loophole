@@ -81,18 +81,18 @@
       "putY": {
         "status": 0,
         "key_printed": "7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6",
-        "stdout": "  2026-12-26T11:01:11.016719Z  INFO fdev::commands: Contract updated successfully, response_key: 7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6\n    at crates/fdev/src/commands.rs:329"
+        "stdout": "  2026-12-26T11:07:21.032185Z  INFO fdev::commands: Contract published successfully, response_key: 7i2tHobXaYe1uShNyTTGuioxbDgYReBUxDr7Ytr2JsD6\n    at crates/fdev/src/commands.rs:321"
       },
       "putZ": {
         "status": 0,
         "key_printed": "CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc",
-        "stdout": "  2026-12-26T11:01:11.092366Z  INFO fdev::commands: Contract updated successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:329"
+        "stdout": "  2026-12-26T11:07:21.121759Z  INFO fdev::commands: Contract published successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:321"
       },
       "y_has_victim_comment": true,
       "z_before": "fetched",
       "update_replay_legacy": {
         "status": 0,
-        "stdout": "\n  2026-12-26T11:01:11.285212Z  INFO fdev::commands: Contract updated successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, summary_bytes: 110\n    at crates/fdev/src/commands.rs:482",
+        "stdout": "\n  2026-12-26T11:07:21.319081Z  INFO fdev::commands: Contract updated successfully, response_key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, summary_bytes: 110\n    at crates/fdev/src/commands.rs:482",
         "stderr": ""
       },
       "z_after_replay_has_victim_comment": true,
@@ -104,21 +104,21 @@
         "timestamp": 1700000000001,
         "sig": "1116708adbc2c57058b7b6620fa7ac68988f1094c6968234ea1c84cec56b17f63a22351cc29ba6c6bc1c019d8530b2e9ca2713237e158116dc8fb3aca85cc700"
       },
-      "z_before_len": 536,
+      "z_before_len": 464,
       "update_replay_v3_control": {
         "status": 1,
-        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:01:11.400881Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
+        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:07:21.442969Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
         "stderr": "Error: Failed to receive response: client error: update error for contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, reason: execution error: not enough proof of work"
       },
       "z_after_v3_control_has_comment": false,
       "update_replay_legacy_like_control": {
         "status": 1,
-        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:01:11.521751Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
+        "stdout": "Updating contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n  2026-12-26T11:07:21.562262Z  INFO fdev::commands: Request submitted, waiting for network response (timeout: 300s)..., key: CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc\n    at crates/fdev/src/commands.rs:471",
         "stderr": "Error: Failed to receive response: client error: update error for contract CBnrifvnkCmxPF2ugM19uSjQXrUc4yxmBxhXCmkSBAFc, reason: execution error: bad signature"
       },
       "z_after_like_control_has_like": false,
       "state_hashes": {
-        "z_after_replay_sha256": "2905402a7089d24aa23fd86b43464b6834ba31c6cd73732f25ca1efec73486d5"
+        "z_after_replay_sha256": "4431aa78792cda0fc9a57dc94b83da93dbf6bcd14805cf9100bb603c077856ae"
       }
     }
   }

@@ -151,6 +151,53 @@
     "legit_present": false,
     "posts": 300
   },
+  "fda_c01_over_ceiling_wipe_300at2pow32": {
+    "variant": "Delta",
+    "result": "Ok(new_state 18 bytes)",
+    "out_b3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_over_ceiling_wipe_check": {
+    "posts": 0,
+    "removals": 0,
+    "state_len": 18,
+    "state_blake3": "ec2185ef2974013ab50b372bba4638abfc0847d75984c6321be1cad1521458dd",
+    "validate": "Ok(Valid)",
+    "note": "300 over-ceiling posts evict all 15 posts, then are filtered -> empty valid state"
+  },
+  "fda_c01_over_ceiling_299at5000": {
+    "variant": "Delta",
+    "result": "Ok(new_state 184 bytes)",
+    "out_b3": "9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_over_ceiling_299_check": {
+    "posts": 1,
+    "seqs": [
+      14
+    ],
+    "state_blake3": "9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9",
+    "note": "truncation-before-filter proof: 14 real posts evicted, 299 filtered, 1 real post kept"
+  },
+  "fda_c01_trim_base_validate": {
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_trim_removals_horizon": {
+    "variant": "Delta",
+    "result": "Ok(new_state 26017 bytes)",
+    "out_b3": "991d97545720e3da131250457e9de6e9c8e6c050f880fc7600927201e07b8178",
+    "validate": "Ok(Valid)"
+  },
+  "fda_c01_trim_removals_horizon_check": {
+    "posts": 300,
+    "min_post_seq": 3,
+    "retained_removal_seqs": [
+      100,
+      259,
+      260
+    ],
+    "note": "removals with seq < min retained post seq (3) dropped; seq 100/259/260 kept"
+  },
   "fda_c03_validate_fake_tombstones": {
     "validate": "Ok(Valid)",
     "removals": 15,

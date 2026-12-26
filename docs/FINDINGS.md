@@ -14,24 +14,38 @@ class and source artifacts under `research/`.
 > from the prior reverse-engineering pass were **disproven** by real execution and are recorded as
 > negative controls: `calliope_thread` State-branch replacement (FDA-N-01) and Calliope board pin
 > replay (FDA-N-02). The prior `radica` profile `enc_pub` unsigned-field hypothesis is also disproven
-> (FDA-N-05). The catalog and skills were corrected.
+> (FDA-R-04). The catalog and skills were corrected.
+
+> **Live-node incident disclosure (Radica audit).** At 2026-12-26T10:48:37Z an early
+> `fdev execute put` omitted `--port`, so fdev defaulted to 7509 and published **one inert empty
+> feed contract** to the operator's live node: instance
+> `CDgn8P42EvMqVnBaA96jDCknHmzS9qceGpLWa2nw1gap`, feed code hash `1de9075b…`, params = one random
+> throwaway 32-byte pubkey (no app path), state 0 bytes. No existing contract/state/identity was
+> modified; the secret key was discarded and nobody holds it. A read-only check confirmed the node
+> stores the empty state. The node is in default network mode, so the empty contract may have been
+> offered to peers; it is inert. Every later command was pinned to `--port 7531`; the audit's other
+> evidence is from the private node only. Recommend mentioning it to the Freenet maintainer; see
+> `research/radica/FINDINGS.md`.
 
 ## Summary
 
 | ID | Severity | Class | Target | Status | Finding |
 | --- | --- | --- | --- | --- | --- |
-| FDA-C-01 | Critical | Authorization / deletion | `calliope_thread` | Confirmed (direct WASM; on-node repeatable) | A single unauthenticated delta of 300 posts at `seq = max+256` fills the 300-post cap and evicts every existing post. |
-| FDA-C-02 | High | Availability | `calliope_board` | Confirmed (direct WASM; on-node) | 150 unauthenticated threads at `bump=2^40` evict the real 43 threads, clear all 4 real tombstones and the 1 pin, and block future legitimate threads. |
-| FDA-C-03 | High | Signature spoofing | `calliope_board` / `calliope_thread` | Confirmed (direct WASM; on-node PUT in progress) | `validate_state` ignores removal/pin signatures; a fresh PUT can seed forged tombstones/pins that later merge paths drop, creating first-install divergences. |
-| FDA-C-04 | High | Order execution | `calliope_board` | Confirmed (direct WASM) | Equal-bump thread metadata is first-writer-wins; two delivery orders yield different valid states with **identical 3190-byte summaries** and an empty 26-byte delta both ways, so anti-entropy never heals the split. |
-| FDA-C-06 | Medium | Authorization / metadata | `calliope_board` | Confirmed (direct WASM) | Thread metadata is unauthenticated: a higher bump replaces title/preview/thumb/created_ms, and `bump=2^40` + `replies=u32::MAX` pins a thread permanently. |
-| FDA-C-07 | Low | Order execution | `calliope_thread` | Confirming (first-PUT only) | Seeding a fresh thread with one post at `seq=2^32` freezes normal appends (`seq=2^32+1` exceeds the delta ceiling); not exploitable against an existing thread. |
+| FDA-C-01 | High | Authorization / deletion | `calliope_thread` | Confirmed (direct WASM + private node) | A single unauthenticated delta of 300 posts at `seq = max+256` fills the 300-post cap and evicts every existing post. |
+| FDA-C-02 | Critical | Availability | `calliope_board` | Confirmed (direct WASM + private node) | 150 unauthenticated threads at `bump=2^40` evict the real 43 threads, clear all 4 real tombstones and the 1 pin, and block future legitimate threads. |
+| FDA-C-03 | Medium | Signature spoofing | `calliope_board` / `calliope_thread` | Confirmed (direct WASM + node, incl. real board instance) | `validate_state` ignores removal/pin signatures; a fresh PUT can seed forged tombstones/pins that later merge paths drop, creating first-install divergences. |
+| FDA-C-04 | High | Order execution | `calliope_board` | Confirmed (direct WASM + two-node) | Equal-bump thread metadata is first-writer-wins; two delivery orders yield different valid states with **identical 3190-byte summaries** and an empty 26-byte delta both ways, so anti-entropy never heals the split. |
+| FDA-C-06 | High | Authorization / metadata | `calliope_board` | Confirmed (direct WASM + node) | Thread metadata is unauthenticated: a higher bump replaces title/preview/thumb/created_ms, and `bump=2^40` + `replies=u32::MAX` pins a thread permanently. |
+| FDA-C-07 | Low | Order execution | `calliope_thread` | Confirmed (fresh-install only) | Seeding a fresh thread with one post at `seq=2^32` freezes normal appends (`seq=2^32+1` exceeds the delta ceiling); not exploitable against an existing thread. |
 | FDA-R-01 | High | Backdating | `radica_log` + handles oracle | Confirmed (real JS modules + deployed log.wasm) | Four oracle bypasses: bootstrap `ts=1`; post-bootstrap in-window `victim_ts-1`; equal-ts tie won by a grindable owner key; stale tie after clamping won by key grind. |
-| FDA-R-02 | High | Stale state | `radica_log` | Confirmed (contract) / node replay | Clock-free `validate_state` accepts future-dated non-owner entries on a fresh PUT while `update_state` skips them; replicas diverge and early nodes retain poison. |
+| FDA-R-02 | High | Stale state | `radica_feed` | Confirmed (node) | Clock-free `validate_state` accepts future-dated non-owner comments on a fresh PUT while `update_state` skips them; replicas diverge and 500 future comments lock a post cap so a real comment is accepted but evicted. |
 | FDA-R-03 | High | Availability | `radica_log` | Confirmed (node) | 10,000 free legacy (`v=None`) entries fill a 3.6 MB shared log; handle attestations and new claims fail with `log is full`; Tier-2 fallback hands the handle to a `ts=1` attacker. |
-| FDA-R-04 | Medium | Signature / PoW bypass | `radica_feed` | Confirmed (direct WASM + node) | Newly created comments/likes can set `v=None` and use the legacy message, skipping the 12-bit PoW required for v3 non-owner records. |
-| FDA-R-05 | Medium | Signature spoofing | `radica_feed` | Confirmed (direct WASM + node) | Legacy comment signatures omit the feed owner; a victim's signed comment replays into an attacker's feed on the same `post_id` (v3 control rejected). |
-| FDA-R-06 | Medium | Authorization | `radica_log` | Confirmed (code + contract) | DM and room logs accept entries from non-participants; TASK-066 defers the ACL. |
+| FDA-R-04 | — | Control (disproven lead) | `radica_feed` | Disproven (direct WASM + node) | Legacy profile `enc_pub` is signed by deployed `profile/v3`; tampering rejected; historical `profile/v2` records rejected (compat gap). |
+| FDA-R-05 | Medium | PoW bypass + replay | `radica_feed` | Confirmed (direct WASM + node) | Legacy `v=None` comments/likes skip the 12-bit PoW; the legacy comment message omits the feed owner, so a victim's signed comment replays into an attacker's feed on the same `post_id` (v3 control rejected). Vector split: `FDA-R-05` (PoW) and `FDA-R-05B` (replay). |
+| FDA-R-06 | High | Authorization / availability | `radica_log` | Confirmed (node) | DM/room logs accept non-participant entries; DM `owner=None` (both participants need PoW); 10k cap lets one entry evict a victim's older entry. TASK-066 defers the ACL. |
+| FDA-R-07 | Critical | Authorization / client fold | `radica_log` + room fold | Confirmed (real `roomFold`/`privateRooms`/crypto + node) | Attacker room descriptor becomes creator; victim adopts attacker room key and encrypts future messages to the attacker. |
+| FDA-R-08 | Low | Trust boundary | `radica` handles fold | Code-confirmed; no remote bypass | `foldHandles` trusts attestation author/`claim_sig` without verifying; shipped callers verify first. |
+| FDA-R-09 | Low/Medium | Client integrity | Radica inbox | Code-confirmed; not reproduced | `chat_delete`/`chat_burn` handler removes local messages for any entry author. |
 | FDA-H-01 | High | Host trust | Freenet host | Code-proven + target evidence | First-install asymmetry: fresh PUT/GET-cache runs `validate_state` only; existing writes run `update_state`; contract validate/merge gaps become persisted divergence. |
 | FDA-H-02 | Medium | Host trust | Freenet host | Code-proven | `UpdateData::StateAndDelta` is reduced to its full state; the delta half is silently dropped. |
 | FDA-H-03 | Medium | Order / lost update | Freenet host | Code-proven + in-tree test | Identical concurrent client UPDATEs are coalesced; one execution serves both and the second write is lost. |
@@ -42,10 +56,11 @@ class and source artifacts under `research/`.
 | FDA-H-08 | Medium | Order execution | Freenet host | Code-proven / design risk | Client UPDATE applies locally then forwards the post-merge full state, fire-and-forget; cross-node convergence relies entirely on contract merge laws and anti-entropy. |
 | FDA-H-09 | Info | Host trust | Web container | Review (hardened) | Web-container token/CSP/Origin boundary is strongly hardened; residual design risks only (bridge trusts `event.source`, localhost-origin trust, app token can reach delegates). |
 | FDA-N-01 | Info | Control | `calliope_thread` | Disproven lead | `UpdateData::State` merges like Delta; existing posts survive State inputs and invalid removals are dropped. |
+| FDA-N-03 | Info | Control | `calliope_thread` | Disproven lead | `seq=2^32` is filtered by the ceiling on State/Delta updates; only a fresh install can freeze. |
 | FDA-N-02 | Info | Control | `calliope_board` | Disproven lead | Pin merge is a commutative max-join on `(at_ms, pinned)`; replay does not overwrite. |
-| FDA-N-03 | Info | Control | `freepic_blob` | Negative control passes | Content-addressed immutability holds: wrong hash/tampered state rejected. |
-| FDA-N-04 | Info | Control | Calliope web container | Negative control passes | Ed25519 signature covers the compressed web bytes; version must strictly increase. |
-| FDA-N-05 | Info | Control | `radica_feed` | Disproven lead | Deployed profile message is `profile/v3` and signs `enc_pub`; historical v2 profiles are rejected (compat gap). |
+| FDA-N-04 | Info | Control | `freepic_blob` | Negative control passes | Content-addressed immutability holds: wrong hash/tampered state rejected. |
+| FDA-N-05 | Info | Control | Calliope web container | Negative control passes | Ed25519 signature covers the compressed web bytes; version must strictly increase. |
+
 
 Raw evidence, scripts and reproduction commands: `research/calliope/`, `research/radica/`,
 `research/host/`. Finding details produced by live runs are also stored in the app DB and can be
@@ -67,11 +82,15 @@ truncates to the newest 300. Any peer may append posts; posts are unauthenticate
 posts all at `seq = current_max + 256` sits at the ceiling (gap exactly 256), pushes the total over
 300, and the truncation drains the lowest `(seq, id)` entries — every pre-existing post.
 
-**Proof.** The real 15-post rooms state was fed a delta of 300 posts at `seq = max+256`; the
-result contained the 300 attacker posts and none of the original 15. Direct harness case
-`t_delta_cap_eviction` under `research/calliope/evidence/`; on-node confirmation in progress.
-The attack is repeatable: re-adding old posts or new legitimate posts lower than the attacker's
-ceiling entries leaves the thread at 300 attacker posts until the owner signs removals.
+**Proof.** On the real 15-post rooms state, one delta of 300 posts at `seq = max+256` (25,662 B)
+replaced all 15 real posts (output blake3 `b744809a…`). Stronger: 300 posts at `seq=2^32`
+truncate away the old posts first and are then ceiling-filtered, leaving the 18-byte empty state
+(`ec2185ef…`); 299 over-ceiling posts leave one old post, proving truncate-before-filter. Cap trim
+also drops tombstones below the retained post floor. On a private node the 300-post delta wiped
+the real thread to the 18 B empty state and fdev reported `Contract updated successfully`
+(`research/calliope/evidence/thread|node/`). The attack is repeatable: re-adding old/new posts
+lower than the attacker entries leaves the thread at the attacker's 300 until the owner signs
+removals.
 
 **Impact.** Permanent, unauthenticated erasure of any Calliope thread's discussion. No key,
 signature, PoW or owner cooperation is needed. This breaks the append-only moderation model.
@@ -94,8 +113,13 @@ same trim removes tombstones below the retained-thread horizon and pins on evict
 real board's 4 removals and 1 pin were cleared. A subsequent legitimate thread with a normal bump
 is merged and immediately dropped by the same truncation.
 
-**Proof.** Direct harness case `board` in `research/calliope/evidence/` (real 43-thread state →
-150 attacker threads, 0 originals, 0 removals, 0 pins; legitimate follow-up dropped).
+**Proof.** On the real general board (43 threads / 4 removals / 1 pin), one 27,693 B delta of 150
+top-id threads at `bump=2^40` produced 150 attacker threads / 0 originals / 0 removals / 0 pins
+(output blake3 `d7be1838…`, `validate Ok(Valid)`). A follow-up legitimate thread at either a low
+bump or `2^40` was silently dropped (state unchanged). On a private node, the flood applied to
+the real state; the trim rule (removals sorted before the first retained thread are dropped; pins
+on evicted threads are dropped) was confirmed separately. Evidence:
+`research/calliope/evidence/board/`, `evidence/node/`.
 
 **Impact.** Unauthenticated takeover/freeze of a board's visible content and moderation state;
 threads can be renamed and pinned by the same bump mechanism (FDA-C-06). Because caps are
@@ -143,8 +167,10 @@ ids absent from the peer summary, so it returns an empty delta. The host treats 
 convergence (FDA-H-04); re-PUT of a full state is a merge and cannot replace the losing title.
 
 **Proof.** Two equal-bump entries (same thread/bump, titles A/B) applied in both orders yield
-different states; summaries are byte-identical (3190 B) and deltas empty (26 B) both ways;
-full-state merge does not heal.
+different states (`TITLE-A` vs `TITLE-B`); summaries are byte-identical (3,190 B, blake3
+`8bcbd232…`) and deltas empty (26 B: `threads/removals/pins` all empty) both ways; a full-state
+PUT/merge in either direction is a no-op and does not adopt the other title. Confirmed across two
+private nodes (instance `Afjcjbs2…`). The different-bump control converges to `TITLE-B`.
 
 **Impact.** Permanent split-brain between nodes that receive the two orders (e.g., distinct
 network paths/proxies). Clients see inconsistent thread titles/previews; anti-entropy reports
@@ -165,8 +191,11 @@ existing thread id, permanently renaming it and making its reply count maximal i
 The real board's own thread metadata can be overwritten without any admin key. `nonce` is kept
 from the existing entry.
 
-**Proof.** Existing real thread → delta with bump=2^40 and altered title/preview; state now shows
-attacker metadata and replies=u32::MAX (direct harness; on-node pending).
+**Proof.** On real params/state, a delta for a real thread with `bump=2^40`, `title=HIJACKED`,
+`preview=pwned-by-anyone`, `thumb=bbbb…`, `created_ms=u64::MAX` and `replies=u32::MAX` produced a
+valid state (blake3 `cb92c198…`): title/preview/thumb/created_ms replaced, nonce kept, replies
+u32::MAX. A restore attempt at the same bump is ignored; `bump=2^40+1` is filtered. Confirmed on a
+private node.
 
 **Impact.** Thread spoofing/hijack, misleading UI, inability for legitimate clients (whose bumps
 are unix-ms) to correct metadata without exceeding 2^40.
@@ -221,19 +250,31 @@ time (monotonic, persisted) and tie-break by a non-grindable committed claim has
 designated winner rule. Bound observation windows and persist firstSeen per `(owner, claim_sig)`
 across restarts; fail closed when unattested. Re-check `foldHandles` issuer/signature binding.
 
-### FDA-R-02 — Future-dated first PUT diverges replicas (High)
+### FDA-R-02 — Future-dated first PUT diverges feed replicas and locks comment caps (High)
 
-`validate_state` is clock-free (TASK-062) and `merge` uses `now=u64::MAX/2`; `update_state`
-`merge_at` drops non-owner entries dated > `now+MAX_SKEW_MS`. A fresh PUT stores state as sent
-after `validate_state` only, so a node seeded with a future-dated entry keeps it, while a node
-that merges the same bytes drops it. The early node re-sends the entry; the late node skips it
-forever, so summaries never converge and future-dated entries can dominate eviction ranking.
-Evidence: `research/radica/evidence/` (on-node; see FINDINGS for case output).
+**Target:** `radica_feed.wasm` (`contract/src/lib.rs`). **Evidence:** `research/radica/evidence/future-divergence.json` (direct WASM + node).
+
+`validate_state` is clock-free (`merge` uses `now=u64::MAX/2`) while `update_state` `merge_at` drops
+non-owner comments dated > `now+MAX_SKEW_MS`. On-node results:
+
+1. A feed first-PUT containing a non-owner comment dated now+24 h stored it (`stored_has_future_comment: true`).
+2. The same state delivered as an Update to a feed that already held the post returned success but
+   dropped the future comment (state unchanged): the two replicas diverge, and the first-put node
+   keeps re-sending an entry the merge node always skips.
+3. 500 future-dated comments on one post pass `validate_state` and fill `MAX_COMMENTS_PER_POST`.
+   With the newest-first eviction ranking, a subsequent legitimate (older) comment is accepted by
+   `update_state` but immediately evicted: the count stays 500, the real comment never appears, and
+   the update returns success. The attacker can lock any post's comment capacity this way.
+
+This is the same class as TASK-062's accepted first-PUT window, now with a concrete
+persistent-cap-lock impact. Remediation: make `validate_state` reject non-owner records beyond the
+skew window (or make first-install use the same merge semantics as updates); do not let
+future-dated records outrank present ones in eviction.
 
 ### FDA-R-03 — Shared log permanent fill (High)
 
 Ownerless, non-chat logs refuse new entries at `MAX_ENTRIES=10,000` and never evict. New
-records can use the legacy `v=None` format and skip PoW (FDA-R-04), so 10,000 entries from one
+records can use the legacy `v=None` format and skip PoW (FDA-R-05), so 10,000 entries from one
 key cost only ed25519 signatures and tiny bodies (3,619,089 bytes, ~1.4 s to build). Node proof:
 the state was PUT successfully; a valid `handle_attest` and a victim's `handle_claim` then both
 failed with `execution error: log is full`, the state stayed at 10,000 entries, and Tier-2
@@ -241,29 +282,88 @@ fallback selected the attacker's `ts=1` claim. Filling the real handles/reports 
 new handle claims/attestations or moderation reports. Evidence:
 `research/radica/evidence/shared-log-fill.json` (node).
 
-### FDA-R-04 — Legacy v=None comments/likes skip PoW (Medium)
+### FDA-R-04 — Disproven: legacy profile `enc_pub` unsigned (Control)
 
-`check` chooses the signed message by `v`: `Some(3)` adds 12-bit PoW for non-owners; `None` uses
-the legacy message without any PoW. A newly created comment/like may simply omit `v`. Node and
-direct WASM probes accept such entries; the equivalent v3 record without PoW is rejected
-(`not enough proof of work`). The free writes can fill caps/evict honest legacy records; v3
-records outrank legacy in eviction.
+The deployed `contract.wasm` and the client use `radica/profile/v3` **with** `enc_pub` even when
+`v` is absent. Signing `profile/v2` without `enc_pub` fails validation; tampering `enc_pub` on a
+v3-signed profile fails; only the genuine key validates. Historical `profile/v2` records are
+rejected by the deployed wasm (a compatibility gap, not an exploit). Evidence:
+`research/radica/evidence/feed-legacy.json`.
 
-### FDA-R-05 — Legacy comment cross-feed replay (Medium)
+### FDA-R-05 — Legacy v=None comments/likes: PoW bypass and cross-feed replay (Medium)
 
-Legacy comment message `radica/comment/v2:<id>:<post_id>:<author>:<text>:<timestamp>` omits the
-feed owner. A victim's signed legacy comment replays into an attacker's feed that has a post
-with the same arbitrary `post_id`; node update and client verification accept it. v3 includes
-the owner and is rejected in the same setup; legacy likes include the owner and fail replay.
-Evidence: `research/radica/evidence/feed-legacy.json` (node).
+Two related issues in `radica_feed` (vectors `FDA-R-05` and `FDA-R-05B`):
 
-### FDA-R-06 — DM/room ACL missing (Medium)
+- **PoW bypass.** `check` selects the signed message by `v`. `Some(3)` requires 12-bit BLAKE3 PoW
+  for non-owner comments/likes; `None` uses the legacy message with no PoW check. A newly created
+  comment/like may omit `v`, so free writes are possible. The equivalent v3 record without PoW is
+  rejected (`not enough proof of work`).
+- **Cross-feed replay.** The legacy comment message
+  `radica/comment/v2:<id>:<post_id>:<author>:<text>:<timestamp>` omits the feed owner. A victim's
+  signed legacy comment replays into an attacker's feed on any post with the same arbitrary
+  `post_id`; node update and the real client verifier accept it. v3 comments include the owner and
+  are rejected in the same setup; legacy likes include the owner and fail replay.
+
+Evidence: `research/radica/evidence/feed-legacy.json` (node + direct WASM). Impact: free comment/
+like spam (anti-spam bypass) and signature-context confusion (victim appears to endorse content
+in an unrelated feed). Remediation: require v3 for new records (bound the version and reject
+legacy writes after a migration window), bind the feed owner into all record messages, and apply
+PoW uniformly.
+
+### FDA-R-06 — DM/room ACL missing and cap eviction (High)
 
 `log-contract` never checks that a DM author is one of `params`' pair, nor room membership; any
-key with a valid signature/PoW can inject entries. `kind()` treats the last 64-hex segment as the
-"owner" (for `dm/<A>:<B>`, that is B only), so B gets future-timestamp bypass and eviction
-protection while A and third parties do not. Deferred in TASK-066. Encryption keeps message
-payloads private; the impact is metadata/ordering/availability and any client-fold effect.
+key with a valid signature/PoW can inject entries. For `dm/<A>:<B>` the last name segment is
+`A:B` (129 chars), so `kind()` yields `owner=None`; both participants need PoW and neither is
+protected. Room logs are chats (evicting), and at 10k entries a single newer attacker entry
+evicts the oldest-ranked victim entry. Node proof: a third-party key's DM entry was stored; 9,999
+attacker v2 entries + 1 victim message = 10,000, and one more entry evicted the victim on node
+(`research/radica/evidence/dm-room-acl.json`). Legacy entries cannot evict v2 (lower rank).
+Deferred in TASK-066. Encryption keeps payloads private unless chained with FDA-R-07.
+
+### FDA-R-07 — Private-room takeover and future-message decryption (Critical)
+
+**Target:** `radica` room log + `shared/roomFold.js`, `ui/src/privateRooms.ts`, `ui/src/crypto.ts`;
+evidence `research/radica/evidence/room-takeover.json`.
+
+Room creator metadata is unauthenticated and the client fold accepts a later self-declared creator
+descriptor. Using the real room-fold, PrivateRoomManager and client crypto modules, the evidence
+run shows:
+
+1. An honest room has creator C with `keys_enc_pub=C` and an encrypted room key for the victim.
+2. An attacker entry inside the skew window, with a later timestamp and attacker-chosen
+   `keys_enc_pub`, becomes creator in `foldRoom` (`attacker_won=true`).
+3. The victim client's stored room switches creator and `keys_enc_pub` to the attacker;
+   `getPrivateRoomKey` opens the attacker's `encrypted_keys[me]`, so the victim derives the
+   attacker's room key.
+4. A message encrypted by the victim (real client crypto) is decrypted by the attacker
+   (`"meet at the usual place, 9pm"`).
+
+The room id is discoverable: `room_invite` entries (with the room id) are written to
+`inbox/<member>`, an open log anyone can read. A node accepted and stored the attacker descriptor
+(2 entries, state valid, fold picks attacker as creator). This breaks private-room confidentiality
+for all messages sent after the victim refreshes. Root cause spans the open log contract (no room
+ACL, FDA-R-06) and the client fold trusting self-declared creator metadata/order. Remediation:
+sign room descriptors with the room's identity key, bind the creator to the room id, reject
+creator/keys changes unless authenticated by the existing creator or a roster transition, pin
+room keys per epoch, and require invite confidentiality (sealed room id) rather than a public
+inbox entry.
+
+### FDA-R-08 — handles fold trusts attestation fields without verification (Low, defense-in-depth)
+
+`shared/handles.js` `foldHandles`/`planHandleAttestations` accept a `handle_attest` whose author is
+in the trusted issuer set and whose `claim_sig` equals the owner's latest claim, without verifying
+the entry signature/PoW. Shipped `LogStore.take` and `attester` verify entries first and
+`log-contract` rejects forged entries, so no remote bypass was found; any new client/tool that
+folds log entries without verification would be vulnerable. Remediation: verify inside the fold
+or expose a guarded loader only.
+
+### FDA-R-09 — inbox chat_delete/chat_burn honors any author (Low/Medium, code-confirmed)
+
+`ui/src/freenet.ts` around the inbox `chat_delete`/`chat_burn` handler removes local messages for
+a matching entry from any author rather than only the original sender. This is code-confirmed but
+the full persistence path was not reproduced; catalogued as likely. Remediation: require
+`entry.author == message.sender` (or an authorized moderator) before deleting local state.
 
 ---
 
@@ -301,11 +401,31 @@ for probes. Key points:
 - **FDA-N-02 — board pin replay.** Pin merge is a commutative max-join on `(at_ms, pinned)`; an
   older signed pin never overwrites a newer one, and equal `at_ms` resolves to `pinned=true` in
   either order (16-pair cross-product). The earlier "upsert regardless of at_ms" model is wrong.
-- **FDA-N-05 — Radica legacy profile enc_pub.** The deployed contract signs profile/v3
+- **FDA-R-04 — Radica legacy profile enc_pub.** The deployed contract signs profile/v3
   **including** `enc_pub`; tampering fails and historical v2 profiles are rejected. The real
   findings are PoW bypass (FDA-R-04) and cross-feed replay (FDA-R-05).
-- **FDA-N-03 / N-04 — negative controls pass:** blob immutability and web-container signature/
+- **FDA-N-04 / N-05 — negative controls pass:** blob immutability and web-container signature/
   version monotonicity reject tampering as expected.
+
+## Live verification (2026-12-26)
+
+- **End-to-end demo:** `freenet-artex demo --serve --peers 2` on a fresh data directory ran
+  **18/18 executable vectors** through the agent pipeline: 18 intents done, 0 failed, 18 proven
+  findings, 90 run-linked evidence blobs (102 total including seed notes), 27 facts, 140 events,
+  and a **175,596-byte** Markdown report (`docs/reports/demo-report.md`; original under
+  `data/reports/`). The daemon then served the UI with the live 3-node testnet.
+- **Seed findings:** 12 additional code-proven/research findings (host FDA-H-01..09, Radica
+  R-07/R-08/R-09) are imported as `open`/research-seed, so the UI shows 30 findings total
+  (2 critical, 8 high, 8 medium, 5 low, 7 info) without misrepresenting host code proofs as live
+  replays.
+- **UI:** headless Chromium (1600x1100) loaded dashboard, findings, attack lab, testnet, graph,
+  skills and run detail with **zero console/page errors**; screenshots in `docs/screenshots/`.
+  `/api/findings` is 277 KB and `/api/dashboard` 161 KB (after stripping evidence blobs from
+  stored finding results), both <50 ms.
+- **MCP:** `tools/list` returned all 7 tools; `tools/call list_findings(severity=critical)`
+  returned FDA-C-02 and FDA-R-07.
+- **Tests:** `cargo test --lib` → 59 passed, 0 failed, 3 ignored; 18/18 attack runner sweep
+  (`attacks::runner::run_attacks -- --ignored`) proven, 0 errors.
 
 ## Reproduction
 

@@ -208,6 +208,51 @@ raw_f2 = open(f'{L.EVID}/{E}/fda_c01_second_flood_527.output.state.cbor', 'rb').
 rec('fda_c01_second_flood_check', legit_present=(L.post_id(legit) in {L.post_id(p) for p in L.dec(raw_f2)['posts']}),
     posts=len(L.dec(raw_f2)['posts']))
 
+# FDA-C-01 extension A: over-ceiling posts still evict. The 300-post truncation
+# runs BEFORE the seq-ceiling filter: 300 posts at seq=2^32 (all > ceiling
+# max+256) push out all 15 real posts and are then themselves filtered out,
+# leaving a completely empty thread in one unauthenticated Delta.
+over_posts = [L.post(seq=2 ** 32, body=f'over {i}', nonce=i.to_bytes(8, 'big'), name='att',
+                     created_ms=1700000000000 + i) for i in range(300)]
+out_ov, raw_ov = run_update('fda_c01_over_ceiling_wipe_300at2pow32', REAL_PARAMS, REAL_STATE,
+                            L.TR(posts=over_posts, removals=[]), variant=1)
+raw_ov = open(f'{L.EVID}/{E}/fda_c01_over_ceiling_wipe_300at2pow32.output.state.cbor', 'rb').read()
+st_ov = L.dec(raw_ov)
+rec('fda_c01_over_ceiling_wipe_check', posts=len(st_ov['posts']), removals=len(st_ov['removals']),
+    state_len=len(raw_ov), state_blake3=L.b3(raw_ov).hex(),
+    validate=L.validate('thread', REAL_PARAMS, raw_ov)[0],
+    note='300 over-ceiling posts evict all 15 posts, then are filtered -> empty valid state')
+# 299 over-ceiling posts => truncates 14 oldest, filters 299, leaves 1 post (seq 14)
+over299 = [L.post(seq=5000, body=f'o {i}', nonce=i.to_bytes(8, 'big'), name='att',
+                  created_ms=1700000000000 + i) for i in range(299)]
+out_o2, raw_o2 = run_update('fda_c01_over_ceiling_299at5000', REAL_PARAMS, REAL_STATE,
+                            L.TR(posts=over299, removals=[]), variant=1)
+raw_o2 = open(f'{L.EVID}/{E}/fda_c01_over_ceiling_299at5000.output.state.cbor', 'rb').read()
+st_o2 = L.dec(raw_o2)
+rec('fda_c01_over_ceiling_299_check', posts=len(st_o2['posts']),
+    seqs=[p['seq'] for p in st_o2['posts']], state_blake3=L.b3(raw_o2).hex(),
+    note='truncation-before-filter proof: 14 real posts evicted, 299 filtered, 1 real post kept')
+# FDA-C-01 extension B: the same post-cap trim drops removal tombstones whose seq
+# is below the minimum retained post seq (retention horizon).
+Q = [L.post(seq=i, body=f'q{i}', nonce=bytes([i]) * 8, name='u') for i in (2, 3, 4)]
+def qrem(i, seq):
+    return L.TRem(bytes([0xee]) * 15 + bytes([i]), seq, 1700000000000, b'\x00' * 64)
+horizon_base = L.enc(L.TR(posts=Q, removals=[qrem(1, 1), qrem(2, 100), qrem(3, 259), qrem(4, 260)]))
+rec('fda_c01_trim_base_validate', validate=L.validate('thread', REAL_PARAMS, horizon_base)[0])
+L.write_ev(f'{E}/fda_c01_trim_removals_horizon.base_state.cbor', horizon_base)
+# 298 posts at seq 260 (within ceiling): base 3 posts + 298 = 301 -> drop 1 oldest
+# post (seq 2); retained min post seq = 3 -> removals with seq < 3 (1, 2) dropped.
+att298 = [L.post(seq=260, body=f'spam {i}', nonce=i.to_bytes(8, 'big'), name='att',
+                 created_ms=1700000000000 + i) for i in range(298)]
+out_tr, raw_tr = run_update('fda_c01_trim_removals_horizon', REAL_PARAMS, horizon_base,
+                            L.TR(posts=att298, removals=[]), variant=1)
+raw_tr = open(f'{L.EVID}/{E}/fda_c01_trim_removals_horizon.output.state.cbor', 'rb').read()
+st_tr = L.dec(raw_tr)
+rec('fda_c01_trim_removals_horizon_check', posts=len(st_tr['posts']),
+    min_post_seq=min(p['seq'] for p in st_tr['posts']),
+    retained_removal_seqs=[r['seq'] for r in st_tr['removals']],
+    note='removals with seq < min retained post seq (3) dropped; seq 100/259/260 kept')
+
 # ======================================================================= FDA-C-03
 # validate_state accepts a full state with zero-signature removals (fresh install).
 rem_list = [L.TRem(PIDS[i], POSTS[i]['seq'], 1700000000000, b'\x00' * 64) for i in range(len(POSTS))]

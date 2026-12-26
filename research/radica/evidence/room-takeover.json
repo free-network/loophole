@@ -1,0 +1,110 @@
+{
+  "title": "Private-room takeover via self-declared creator descriptor; future messages encrypted under attacker-chosen key",
+  "wasm": "/home/maciej/radica/ui/src/wasm/log.wasm",
+  "modules": {
+    "fold": "/home/maciej/radica/shared/roomFold.js foldRoom (called from ui/src/freenet.ts applyLog and ui/src/privateRooms.ts pastRoomKeys)",
+    "manager": "/home/maciej/radica/ui/src/privateRooms.ts PrivateRoomManager (mergeFoldedRoom, getPrivateRoomKey)",
+    "crypto": "/home/maciej/radica/ui/src/crypto.ts"
+  },
+  "now": 1798283272887,
+  "setup": {
+    "roomId": "privroom_1760000000_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "roomLog": "room/privroom_1760000000_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "creator": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+    "victim": "c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109",
+    "attacker": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+    "honest_entry_ts": 1798283172887,
+    "attacker_entry_ts": 1798283812887,
+    "attacker_ts_within_skew": true,
+    "honest_key_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+    "attacker_key_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "copies_sealed_with_real_client_crypto": {
+      "creatorCopyM": "e2e:f83166fc2a4883b61f04f7f8:2dd6a573630182980d47119804f99bbb59379116b8e02ed148f31be3e0e9159848d000b69139aa12af187f86ba42b1fc295689e0b9e831987e4de5e1bf024a9797aba2176641fcac11c8f1795dcb4aa1",
+      "attackerCopyM": "e2e:cc8fadfbe8b8ab4e33eb9358:4d6cfaa00b01e6f961e668e3256a251e3ec6bc431c3e0678ec13b6d27cb5df730815ba7cb0d7ef56369bd840b5337a317a4a282fce1b9274d6b6c5dbf94638d51dc29ec3fff19ce12cb391ac81dc5f41"
+    }
+  },
+  "fold": {
+    "honest": {
+      "creator": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "members": [
+        "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+        "c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109"
+      ],
+      "keys_enc_pub": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "encrypted_keys_for_victim": "e2e:f83166fc2a4883b61f04f7f8:2dd6a573630182980d47119804f99bbb59379116b8e02ed148f31be3e0e9159848d000b69139aa12af187f86ba42b1fc295689e0b9e831987e4de5e1bf024a9797aba2176641fcac11c8f1795dcb4aa1"
+    },
+    "after_attacker_descriptor": {
+      "creator": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "members": [
+        "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+        "c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109"
+      ],
+      "moderators": [],
+      "keys_enc_pub": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "encrypted_keys_for_victim": "e2e:cc8fadfbe8b8ab4e33eb9358:4d6cfaa00b01e6f961e668e3256a251e3ec6bc431c3e0678ec13b6d27cb5df730815ba7cb0d7ef56369bd840b5337a317a4a282fce1b9274d6b6c5dbf94638d51dc29ec3fff19ce12cb391ac81dc5f41",
+      "attacker_won": true
+    }
+  },
+  "client": {
+    "stored_room_before": {
+      "creator": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "keys_enc_pub": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1",
+      "encrypted_keys_for_victim": "e2e:f83166fc2a4883b61f04f7f8:2dd6a573630182980d47119804f99bbb59379116b8e02ed148f31be3e0e9159848d000b69139aa12af187f86ba42b1fc295689e0b9e831987e4de5e1bf024a9797aba2176641fcac11c8f1795dcb4aa1"
+    },
+    "victim_key_before": "5555555555555555555555555555555555555555555555555555555555555555",
+    "victim_key_before_is_honest": true,
+    "stored_room_after": {
+      "creator": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "keys_enc_pub": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+      "encrypted_keys_for_victim": "e2e:cc8fadfbe8b8ab4e33eb9358:4d6cfaa00b01e6f961e668e3256a251e3ec6bc431c3e0678ec13b6d27cb5df730815ba7cb0d7ef56369bd840b5337a317a4a282fce1b9274d6b6c5dbf94638d51dc29ec3fff19ce12cb391ac81dc5f41"
+    },
+    "victim_key_after": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "victim_adopted_attacker_key": true,
+    "victim_kept_honest_key": false,
+    "note": "getPrivateRoomKey opens encrypted_keys[me] with keys_enc_pub first (ui/src/privateRooms.ts:428-442) and mergeFoldedRoom stores the fold's creator/keys for native rooms (lines 139-168)."
+  },
+  "confidentiality": {
+    "victim_encrypts_with_adopted_key": true,
+    "attacker_knows_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "leaked_message": {
+      "plaintext": "meet at the usual place, 9pm",
+      "ciphertext": "sym:e83d6ca35d68e29e1f20d72b:5b97cb0479a...",
+      "attacker_decrypts": "meet at the usual place, 9pm"
+    },
+    "attacker_can_read_future_messages": true
+  },
+  "node": {
+    "room_log_key": "2PzijXDXQFUgPSa7chVt1SgZq7ofeHGNVQenfixTCQYa",
+    "validate_honest_state": {
+      "valid": true,
+      "raw": "0000000000000000"
+    },
+    "validate_state_with_attacker_descriptor": {
+      "valid": true,
+      "raw": "0000000000000000"
+    },
+    "put_status": 0,
+    "update_status": 0,
+    "update_stdout_tail": "  2026-12-26T11:07:53.290715Z  INFO fdev::commands: Contract updated successfully, response_key: 2PzijXDXQFUgPSa7chVt1SgZq7ofeHGNVQenfixTCQYa, summary_bytes: 249\n    at crates/fdev/src/commands.rs:482",
+    "stored_entry_count": 2,
+    "node_fold_creator": "11fd45714f88a20def29308b6fc2bb3f997717c74c059dbaf3bf5dadc6cf960a",
+    "node_fold_attacker_is_creator": true,
+    "state_sha256": "ce5c33968fb38e34ffd97a5a920a0b7dcd8f43ca6c294cc62d98d3f58fa8dc69"
+  },
+  "discovery": {
+    "inbox_log": "inbox/c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109",
+    "inbox_key": "5xhXNvaoqdXeRxUK4Z1KPMHGPYy6nLqmU19eV3qb1MeQ",
+    "put_status": 0,
+    "anyone_can_get_inbox": true,
+    "room_id_in_public_inbox_log": true,
+    "note": "ui/src/privateRooms.ts:548 writes `room_invite` (with the room id) to inbox/<newMember>; inbox/<pk> is an open log-contract entry (anyone can append with PoW) and readable by anyone who knows the pubkey."
+  },
+  "summary": {
+    "attacker_becomes_creator_in_fold": true,
+    "victim_client_stores_attacker_creator": true,
+    "victim_uses_attacker_key": true,
+    "attacker_reads_victim_future_message": true,
+    "room_log_accepts_attacker_descriptor": true,
+    "room_id_leaks_via_public_inbox": true
+  }
+}

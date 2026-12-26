@@ -1,0 +1,88 @@
+{
+  "title": "DM/room logs: no write ACL; non-participant writes and real-message eviction",
+  "wasm": "/home/maciej/radica/ui/src/wasm/log.wasm",
+  "now": 1798283275915,
+  "A_dm_acl": {
+    "dm_log": "dm/93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37:fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028",
+    "third_party_author": "d76dfc6e3d5e78f46c54e9421c979dcdc0d9d03981b61a865ab202b1808dce90",
+    "participants": [
+      "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37",
+      "fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028"
+    ],
+    "validate_dm_with_third_party_entry": {
+      "valid": true,
+      "raw": "0000000000000000"
+    },
+    "validate_dm_with_only_participant_entry": {
+      "valid": true,
+      "raw": "0000000000000000"
+    }
+  },
+  "B_owner_detection": {
+    "kind_owner_for_dm": null,
+    "last_name_segment": "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37:fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028",
+    "last_name_segment_len": 129,
+    "participant_A_v2_without_pow_validate": {
+      "valid": false,
+      "raw": "0000000001000000"
+    },
+    "participant_B_v2_without_pow_validate": {
+      "valid": false,
+      "raw": "0000000001000000"
+    },
+    "note": "kind() = (name.contains('/') && last.len()==64 && lowercase hex) -> owner; 'pkA:pkB' is 129 chars, so owner=None. Both participants need PoW like anyone else."
+  },
+  "C_eviction": {
+    "room_log": "room/privroom_audit_1760000000_abababababababababababababababab",
+    "attacker_entries_requested": 9999,
+    "attacker_entries_generated": 9999,
+    "pow_grind_ms": 40231,
+    "initial_state_entries": 10000,
+    "validate_initial_10000": {
+      "valid": true,
+      "raw": "0000000000000000"
+    },
+    "validate_10001_over_cap": {
+      "valid": false,
+      "raw": "0000000001000000"
+    },
+    "victim_entry_key": "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37:vroom00001",
+    "victim_ts": 1798283075915,
+    "attacker_ts_range": [
+      1798283175915,
+      1798283185914
+    ],
+    "note": "initial=10000 -> Valid. Adding one attacker entry makes 10001; canonical merge evicts the oldest-ranked entry (victim, ts older than every attacker entry), so the 10001-entry state is Invalid and update_state drops the victim entry."
+  },
+  "C_node": {
+    "key": "FUnkea2SBVHt9tnjajyDAPQizhSGR7c3mSKVo89svLRJ",
+    "put_status": 0,
+    "put_stdout_tail": "  2026-12-26T11:08:42.813389Z  INFO fdev::commands: Contract published successfully, response_key: FUnkea2SBVHt9tnjajyDAPQizhSGR7c3mSKVo89svLRJ\n    at crates/fdev/src/commands.rs:321",
+    "count_after_put": 10000,
+    "victim_present_after_put": true,
+    "update_status": 0,
+    "update_stdout_tail": "  2026-12-26T11:08:46.868649Z  INFO fdev::commands: Contract updated successfully, response_key: FUnkea2SBVHt9tnjajyDAPQizhSGR7c3mSKVo89svLRJ, summary_bytes: 930001\n    at crates/fdev/src/commands.rs:482",
+    "update_stderr": "",
+    "count_after_update": 10000,
+    "victim_present_after_update": false,
+    "extra_present_after_update": true,
+    "state_sha256_before": "cca97064f73828f519b5ce1fe745f57ab8761ce83428b0dbdee5659e5122c9e0",
+    "state_sha256_after": "8d240b9ec074db7676aeecb8a819e3f9119732335eac126160b57ca285194d2f"
+  },
+  "A_dm_node": {
+    "key": "5bSVwGBJFumhT1eYJB2JpBpHLFR3c3jnNHUsqqzWx1JV",
+    "put_status": 0,
+    "update_status": 0,
+    "update_stdout_tail": "  2026-12-26T11:08:47.220285Z  INFO fdev::commands: Contract updated successfully, response_key: 5bSVwGBJFumhT1eYJB2JpBpHLFR3c3jnNHUsqqzWx1JV, summary_bytes: 195\n    at crates/fdev/src/commands.rs:482",
+    "third_party_entry_stored": true,
+    "participant_entry_stored": true,
+    "entry_count": 2
+  },
+  "summary": {
+    "third_party_can_write_dm": true,
+    "participants_are_not_owners": true,
+    "initial_10000_valid": true,
+    "over_cap_10001_invalid": true,
+    "victim_evicted_by_one_entry": true
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "label": "fda_c01_over_ceiling_299at5000",
+  "contract": "thread",
+  "wasm_blake3": "27581540617754e5e4440eabad77c3e6bef05cb82fa33570d788b71257981a9a",
+  "params_blake3": "11fcb982058590847d4085bb82fb3f4f5b1fd19442e98320238311d590c5479b",
+  "base_state_blake3": "8015cd3e3539f367c4af5fb32ab14ed78055fb46243bbd3e5c2e2d107d11f3d8",
+  "update_variant_index": 1,
+  "update_variant_name": "Delta",
+  "update_cbor_len": 24679,
+  "update_cbor_blake3": "a763e95d62a2ba9da1cceb041c74115d9ceb9f36e58a548c2eb8e5add21672bb",
+  "update_bincode_len": 24699,
+  "update_bincode_blake3": "cc7b3d78de06d3784090938bccf2f3633cafc39823b61045b3541cbabd9d4561",
+  "update_bincode_hex_head": "0100000000000000010000006760000000000000a265706f73747399012ba863",
+  "update_result": "Ok(new_state 184 bytes)",
+  "output_state_len": 184,
+  "output_state_blake3": "9ee6e7938def79192717ac9d3b262d981e5a14436d88091085a506e3767e42b9",
+  "output_state_sha256": "ca3485b75a9e9f57c29f1a08b748f19848794d8d639b5648f270f33b796a656d",
+  "output_state_json": {
+    "posts": [
+      {
+        "seq": 14,
+        "nonce": [
+          138,
+          0,
+          231,
+          69,
+          230,
+          170,
+          224,
+          166
+        ],
+        "kind": 1,
+        "name": "",
+        "trip": null,
+        "body": "I mean they're like default internet. talk to people, share media. what's not to love?",
+        "image": null,
+        "created_ms": 1785540143306
+      }
+    ],
+    "removals": []
+  },
+  "validate_output": "Ok(Valid)",
+  "summarize_output": "Ok(summary 64 bytes)",
+  "summary_json": {
+    "post_ids": [
+      [
+        213,
+        189,
+        44,
+        141,
+        5,
+        81,
+        174,
+        106,
+        240,
+        170,
+        231,
+        96,
+        59,
+        125,
+        192,
+        3
+      ]
+    ],
+    "removed": [],
+    "horizon": "Open"
+  },
+  "summary_cbor_len": 64,
+  "summary_cbor_blake3": "256ebfec5603dd8e7ad769aaf6f24b5c913d250fdceea0d41463af5aa5756c8b"
+}
