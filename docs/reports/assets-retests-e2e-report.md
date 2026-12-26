@@ -473,3 +473,128 @@ updated; reference skills `agent-toolbox`, `freenet-vector-catalog` and
   exploit still needs an agent run that authors and executes a custom oracle within budget.
 - Remaining compiler warnings are pre-existing (vendor `freenet-test-network`, unused `ApiResult`
   alias, a sandbox test helper).
+
+## 10. Follow-up (same day): "Add tokens to this run" (operator token grants)
+
+The run detail page now has an **Add tokens** button: presets **+5M / +10M / +15M** and an
+**Enter amount** field (millions of tokens, e.g. `7.5` → 7,500,000; single-grant limit 1B). The
+modal shows the current used/budget, a live grant/new-budget preview, and — for a run that failed on
+its token budget — a note that the run will be resumed with a fresh planner. Backend:
+`POST /api/runs/:id/tokens` (`{tokens}`: positive integer, a string like `"5m"`, or `amount`).
+
+### 10.1 Behaviour
+
+- **Run-level cap.** A capped `run.token_budget` grows by the grant from
+  `max(token_budget, tokens_used, hub usage)` (saturating at `u32::MAX`): an active run keeps its
+  unused headroom plus the grant, and a run that already overshot its cap when it failed gets the
+  full grant as *new headroom* rather than spending it on the overshoot. An unlimited run-level
+  budget (`0`) stays unlimited; the grant is then carried by the agent tree.
+- **Active autonomous run.** The live planner's `max_tokens` is topped up in place via the hub's
+  new event-sourced `add_budget` op (`POST /v1/agents/:id/budget`), so the planner and the workers
+  it spawns can spend the additional tokens. If the run-level overrun had already started the
+  supervisor's **wrap-up grace window**, the top-up cancels wrap-up and the run keeps going. If the
+  planner had already failed, the handler waits briefly for the supervisor to mark the run failed
+  and then resumes it.
+- **Failed run.** Only when its `error`/`summary` mentions a token budget. The run is reset to
+  `running` and a **fresh planner** is spawned carrying the grant through `run.token_grant_pending`
+  (the HCL default 8M + the grant; the supervisor applies it on spawn and clears the field).
+  Existing goals, facts, findings, assets and workspace are kept; old failed/cancelled agents are
+  not reused. Intents left `pending`/`running` by the cancelled attempt are closed on resume
+  (`skipped`/`failed`, reason `interrupted: run resumed by operator token grant … re-plan if still
+  needed`) because their workers are gone; this also lets the supervisor's open-intent check settle.
+- **Not revived:** completed/cancelled runs, vector runs that failed, and runs that failed on a
+  non-token limit (tool calls, wall clock, agent count). The endpoint returns `400` with the reason;
+  `warnings` are returned when another hard cap is also exhausted and the resumed run is likely to
+  stop again. A `run` SSE event with `action: "tokens_added"` is emitted (event feed: **Tokens
+  added**), and the response reports `agent_grant` / `pending_grant` / `resumed` / `revive_note`.
+
+### 10.2 Implementation
+
+- **Vendored runtime patch** (`vendor/subagent-net`, documented in
+  `README.freenet-loophole.md`): `Event::BudgetAdded { tokens }` + `StepKind::BudgetAdded`
+  (event-sourced: replicas, snapshots and reloads fold the same top-up; a failed agent is not
+  auto-resumed, `resume` continues it with the larger budget), `Op::AddBudget` and the hub op
+  `add_budget` → `POST /v1/agents/{id}/budget` (operators only; agents cannot change budgets;
+  unlimited stays unlimited). `scripts/build-subnet.sh` rebuilt the sidecar
+  (`target/subnet-vendor/debug/subnet`, 20:20:09).
+- **Workbench**: `Run.token_grant_pending` (`src/model.rs`); `HubClient::add_budget`
+  (`src/subnet/client.rs`); supervisor pending-grant application on planner spawn/reattach and
+  wrap-up cancellation when a token overrun disappears (`src/subnet/supervisor.rs`);
+  `grant_run_tokens` (`src/subnet/mod.rs`: budget arithmetic, agent selection/top-up, revive +
+  stale-intent close + `State::reset_run_control`); `POST /api/runs/:id/tokens` and
+  `parse_token_grant` (`src/server/mod.rs`); `State::reset_run_control` (`src/state.rs`);
+  `web/app.js` button/modal/event rendering and `web/style.css` styles.
+- **Docs**: README, `docs/API.md`, `docs/UI.md`, vendor README, this section.
+
+### 10.3 Bugs found while verifying (all fixed and covered by tests)
+
+1. **Revived runs were instantly cancelled.** `cancel_run_sandboxes` sets the run's transport-level
+   `cancel` flag whenever a run finishes; the flag survived into the resumed run, whose new
+   supervisor immediately took the "cancelled by operator" branch. Fixed with
+   `State::reset_run_control(run_id)` called before starting the resumed supervisor.
+2. **Grant eaten by the failure overshoot.** A failed run can have `tokens_used` above its old cap
+   (the supervisor notices a poll after the call that crossed it and wrap-up lets the turn finish).
+   Adding to the old cap only (e.g. 200 + 50,000 = 50,200 against 50,238 used) left no headroom.
+   Fixed to start from `max(cap, row usage, hub usage)` + grant; the UI preview uses
+   `max(cap, used)` + grant too.
+3. **Stale open intents blocked the resumed run.** Intents from the cancelled attempt stayed
+   `pending`/`running`; after the fresh planner finished all goals, the supervisor kept
+   re-prompting for the 2 open intents until `max rounds reached`. Fixed by closing them on revive
+   (above). This was also the source of a flaky integration test: the first failure can land in
+   the goals phase (no intents) or after workers were assigned (stale intents), depending on
+   scheduling; with the cleanup both paths complete.
+
+### 10.4 Verification
+
+- **Tests** (`RUSTC_WRAPPER= cargo test --lib --quiet`): **229 tests, 218 passed, 0 failed,
+  11 ignored** (~93 s). New: `subnet::tests::token_grant_helpers`,
+  `grant_tokens_tops_up_an_active_run` (real sidecar + mock LLM: live planner 8M → 10M, run cap
+  1M → 3M, grant note persisted, run still active), `grant_tokens_resumes_a_token_budget_failed_run`
+  (tiny cap fails → grant → fresh planner 8M + 5M = 13M, stale intents closed, run completes with
+  the oracle-confirmed finding, pending consumed), `grant_tokens_during_wrapup_cancels_the_token_budget_failure`
+  (run cap 400 overruns during monitoring → wrap-up requested → grant → wrap-up cancelled, planner
+  8M → 13M, run completes past the old cap); server `token_grant_body_parsing`,
+  `add_tokens_endpoint_validates_and_updates_vector_runs` (capped/unlimited vector runs,
+  completed/cancelled/non-token-failed/vector-token-failed rejections, 400/404 validation).
+  Token-grant tests were run 3× together to confirm the intent-flake is gone.
+- **Vendored runtime tests**: `subnet-core`
+  `budget_top_up_extends_remaining_replays_and_does_not_auto_resume`; `subnet` `tests/hub.rs`
+  `add_budget_tops_up_an_agent_and_reaches_the_node` and
+  `add_budget_is_a_noop_on_an_unlimited_budget` (SQLite: `SUBNET_TEST_DB=sqlite`). All pass.
+- **Live UI** (Playwright, `http://127.0.0.1:8787`, final binary 20:53:16): `run_6cf62cb420f0`
+  (failed corner: `planner agent … token budget exhausted`) shows **Add tokens**; the modal has
+  presets `+5M / +10M / +15M`, default amount `5` (millions), live preview (`+15,000,000` after
+  clicking +15M), subtitle "Run … stopped on its token budget. Adding tokens resumes it with a
+  fresh planner — existing goals, facts, intents, findings and assets are kept." No page/console
+  errors. The button is **absent** on `run_7feeaab89d58` (failed on tool-call budget) and
+  `run_c10b73901963` (completed). Screenshot: `/tmp/live-tokens-modal.png`.
+- **Live API / hub probes** (non-mutating): `POST hub /v1/agents/000b97cf…/budget {"tokens":0}` →
+  `400 tokens must be positive` (op present on the new sidecar); completed run → `400 … already
+  completed`; tool-call-failed run → `400 … non-token reason (tool-call budget exhausted
+  (121 > 120))`; unknown run → `404`; zero → `400`; 2B → `400` single-grant limit. The freehole run
+  `run_6cf62cb420f0` was left untouched: still `failed`, `token_budget=0`, `token_grant_pending=0`,
+  `tokens_used=6,483,335` — clicking **Add tokens** (e.g. +5M) resumes it.
+- **Isolated workbench E2E with the real LLM** (`/tmp/lp-tokens` on `127.0.0.1:18991`, real
+  `deepseek-flash`, real sidecar; removed afterwards): created an operator-mode run with
+  `token_budget=200`; it failed `token budget exhausted (24980 > 200)` (tokens_used 50,150). On the
+  run page the **Add tokens** button opened the modal; `0.1` M previewed `+100,000` / new budget
+  `150,150`; submitting returned `200 {resumed:true, token_budget:150150, budget_remaining:100000,
+  pending_grant:100000, revive_note:"resumed by operator token grant (+100k tokens); prior: token
+  budget exhausted (24980 > 200)"}`; the header switched to **RUNNING** with
+  `50,150 tokens / 150,150`; the hub showed a fresh planner `c4bdd884…` with `max_tokens=8,100,000`
+  (8M + 100k grant, pending consumed) while the old planner kept `8,000,000` and stayed cancelled.
+  The resumed run spent 126,161 tokens (past the old 50,150 cap) and then ended on the run's
+  `max_rounds=1` ("max rounds reached (1) with 1 open goal(s) and 0 open intent(s)"), after which a
+  second grant was correctly rejected with that non-token reason. Zero UI errors.
+- **Notes**: the grant does not raise `max_tool_calls`, `max_wall_secs` or `max_agents` (warnings
+  say so when they are also exhausted); `run.token_budget`/`tokens_used` remain `u32` (saturating);
+  the agent budgets in Settings/HCL are unchanged — per-run grants live on the run and its agents.
+
+### 10.5 Final live state
+
+- Server PID **1450286** (binary built **20:53:16**), sidecar PID **1450725** (hub port 43783,
+  cluster v2, built 20:20:09 with `add_budget`), running primary lab testnet **`tn_61a0b0ef1bdf`**,
+  `http://127.0.0.1:8787` healthy; the live Freenet node on **:7509 was never touched** (HTTP 200).
+- Preserved data: 20 runs, 33 confirmed findings (32 earlier + `PROV-C-01`), 13 assets, 31 vectors
+  (30 built-in + `custom.prov-c-01`), 31 skills; 56/56 agent tools. No live runs were started or
+  resumed by this work; the failed freehole run and all earlier history remain intact.

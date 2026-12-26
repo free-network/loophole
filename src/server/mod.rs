@@ -107,6 +107,7 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/cancel", post(cancel_run))
         .route("/api/runs/{id}/fork", post(fork_run))
         .route("/api/runs/{id}/steer", post(steer_run))
+        .route("/api/runs/{id}/tokens", post(add_run_tokens))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/transcript", get(run_transcript))
         .route("/api/runs/{id}/goals", get(run_goals).post(add_run_goal))
@@ -1375,6 +1376,95 @@ async fn steer_run(
     Ok(Json(RunActionResponse { run_id: id, status: run.status, message: msg }))
 }
 
+/// Parse an "Add tokens" grant body: `tokens` as a positive integer, or a string like `"5m"`
+/// (millions). `amount` is accepted as an alias.
+fn parse_token_grant(body: &Value) -> Result<u64, String> {
+    let raw = body
+        .get("tokens")
+        .or_else(|| body.get("amount"))
+        .ok_or_else(|| "missing 'tokens' (positive integer, or a string like \"5m\")".to_string())?;
+    if let Some(n) = raw.as_u64() {
+        return Ok(n);
+    }
+    if let Some(f) = raw.as_f64() {
+        if f > 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+            return Ok(f as u64);
+        }
+        return Err("'tokens' must be a positive integer (or a string like \"5m\")".into());
+    }
+    if let Some(sv) = raw.as_str() {
+        let t = sv.trim().to_ascii_lowercase();
+        if let Some(m) = t.strip_suffix('m') {
+            let v: f64 = m
+                .trim()
+                .parse()
+                .map_err(|_| "'tokens' is not a valid amount".to_string())?;
+            if v > 0.0 && v.is_finite() {
+                return Ok((v * 1_000_000.0).round() as u64);
+            }
+            return Err("tokens must be greater than 0".into());
+        }
+        if let Ok(n) = t.parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err("'tokens' must be a positive integer (or a string like \"5m\")".into())
+}
+
+/// `POST /api/runs/:id/tokens` — "Add tokens to this run".
+///
+/// Adds tokens to the run's token budget and (for autonomous runs) to the agent-tree budget:
+/// a running run is topped up in place; a run that failed on its token budget is resumed with a
+/// fresh planner carrying the grant. Other terminal runs cannot be extended.
+async fn add_run_tokens(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let tokens = parse_token_grant(&body).map_err(ApiError::bad)?;
+    if tokens == 0 {
+        return Err(ApiError::bad("tokens must be greater than 0"));
+    }
+    if tokens > crate::subnet::MAX_TOKEN_GRANT {
+        return Err(ApiError::bad(format!(
+            "a single grant is limited to {} tokens",
+            crate::subnet::MAX_TOKEN_GRANT
+        )));
+    }
+    match run.status {
+        RunStatus::Completed => {
+            return Err(ApiError::bad(format!(
+                "run {id} has already completed; there is nothing to extend"
+            )))
+        }
+        RunStatus::Cancelled => {
+            return Err(ApiError::bad(format!(
+                "run {id} was cancelled; there is nothing to extend"
+            )))
+        }
+        RunStatus::Failed => {
+            if !crate::subnet::is_token_budget_failure(&run) {
+                return Err(ApiError::bad(format!(
+                    "run {id} failed for a non-token reason ({}); adding tokens cannot resume it",
+                    run.error.clone().unwrap_or_else(|| "unknown error".into())
+                )));
+            }
+            if run.kind != RunKind::Autonomous {
+                return Err(ApiError::bad(format!(
+                    "run {id} failed and cannot be resumed by a token grant (only autonomous runs can); start a new run"
+                )));
+            }
+        }
+        _ => {}
+    }
+    let value = crate::subnet::grant_run_tokens(&state, &id, tokens).await?;
+    Ok(Json(value))
+}
+
 async fn run_goals(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
     Ok(Json(json!({
@@ -2042,5 +2132,137 @@ mod tests {
         assert_eq!(r["active_runs"][0], "run_active");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // "Add tokens to this run" endpoint
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn token_grant_body_parsing() {
+        assert_eq!(parse_token_grant(&json!({"tokens": 5_000_000})).unwrap(), 5_000_000);
+        assert_eq!(parse_token_grant(&json!({"tokens": 5})).unwrap(), 5);
+        assert_eq!(parse_token_grant(&json!({"tokens": "5m"})).unwrap(), 5_000_000);
+        assert_eq!(parse_token_grant(&json!({"tokens": "7.5M"})).unwrap(), 7_500_000);
+        assert_eq!(parse_token_grant(&json!({"amount": 1_000_000})).unwrap(), 1_000_000);
+        assert_eq!(parse_token_grant(&json!({"tokens": 2_000_000.0})).unwrap(), 2_000_000);
+        assert_eq!(parse_token_grant(&json!({"tokens": "250000"})).unwrap(), 250_000);
+        assert!(parse_token_grant(&json!({})).is_err());
+        assert!(parse_token_grant(&json!({"tokens": -5})).is_err());
+        assert!(parse_token_grant(&json!({"tokens": 1.5})).is_err());
+        assert!(parse_token_grant(&json!({"tokens": "abc"})).is_err());
+        assert!(parse_token_grant(&json!({"tokens": "0m"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn add_tokens_endpoint_validates_and_updates_vector_runs() {
+        let (state, dir) = temp_state("tokens");
+        // Active vector run with a run-level cap: the grant grows the cap (no sidecar needed).
+        let mut run = seed_run(&state, "run_tok", RunKind::Vector);
+        run.token_budget = 1_000_000;
+        run.tokens_used = 200_000;
+        state.db.save_run(&run).unwrap();
+        let out = add_run_tokens(
+            State(state.clone()),
+            Path("run_tok".into()),
+            Json(json!({"tokens": "5m"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(out["added"], 5_000_000);
+        assert_eq!(out["previous_token_budget"], 1_000_000);
+        assert_eq!(out["token_budget"], 6_000_000);
+        assert_eq!(out["budget_remaining"], 5_800_000);
+        assert_eq!(out["resumed"], false);
+        assert_eq!(out["status"], "running");
+        assert_eq!(state.db.get_run("run_tok").unwrap().unwrap().token_budget, 6_000_000);
+        // Tokens add up across calls; integer bodies work too.
+        let out = add_run_tokens(
+            State(state.clone()),
+            Path("run_tok".into()),
+            Json(json!({"tokens": 2_000_000})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(out["token_budget"], 8_000_000);
+        // An unlimited run-level budget stays unlimited (nothing to raise for a vector run).
+        let unlim = seed_run(&state, "run_unlim", RunKind::Vector);
+        assert_eq!(unlim.token_budget, 0);
+        let out = add_run_tokens(
+            State(state.clone()),
+            Path("run_unlim".into()),
+            Json(json!({"tokens": 5_000_000})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(out["token_budget"], 0);
+        assert_eq!(out["resumed"], false);
+        assert!(!out["warnings"].as_array().unwrap().is_empty());
+
+        // Zero / oversized / malformed are 400.
+        for body in [
+            json!({"tokens": 0}),
+            json!({"tokens": 2_000_000_000u64}),
+            json!({"nope": 1}),
+            json!({"tokens": "abc"}),
+        ] {
+            let err = add_run_tokens(State(state.clone()), Path("run_tok".into()), Json(body))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+        }
+        // Unknown run -> 404.
+        let err = add_run_tokens(
+            State(state.clone()),
+            Path("run_nope".into()),
+            Json(json!({"tokens": 5})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        // Completed / cancelled runs cannot be extended.
+        for (id, status, want) in [
+            ("run_done", RunStatus::Completed, "already completed"),
+            ("run_cancel", RunStatus::Cancelled, "was cancelled"),
+        ] {
+            let mut r = seed_run(&state, id, RunKind::Autonomous);
+            r.status = status;
+            state.db.save_run(&r).unwrap();
+            let err = add_run_tokens(
+                State(state.clone()),
+                Path(id.into()),
+                Json(json!({"tokens": 5_000_000})),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{}", err.message);
+            assert!(err.message.contains(want), "{}", err.message);
+        }
+        // A run that failed on a non-token limit cannot be resumed by tokens.
+        let mut r = seed_run(&state, "run_calls", RunKind::Autonomous);
+        r.status = RunStatus::Failed;
+        r.error = Some("tool-call budget exhausted (121 > 120)".into());
+        state.db.save_run(&r).unwrap();
+        let err = add_tokens_for_test(&state, "run_calls").await;
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("non-token reason"), "{}", err.message);
+        // A failed vector run that stopped on its token budget still cannot be resumed.
+        let mut r = seed_run(&state, "run_vtok", RunKind::Vector);
+        r.status = RunStatus::Failed;
+        r.error = Some("token budget exceeded (101 > 100)".into());
+        state.db.save_run(&r).unwrap();
+        let err = add_tokens_for_test(&state, "run_vtok").await;
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("only autonomous runs"), "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn add_tokens_for_test(state: &App, id: &str) -> ApiError {
+        add_run_tokens(State(state.clone()), Path(id.into()), Json(json!({"tokens": 5_000_000})))
+            .await
+            .unwrap_err()
     }
 }

@@ -3203,7 +3203,13 @@ function eventPresentation(ev) {
     return { icon: 'shield', tone: 'k-finding', title: sev ? `Finding · ${sev}` : 'Finding', text: d.title || d.id || 'recorded', href: d.id ? `#/findings/${enc(d.id)}` : '#/findings' };
   }
   if (kind === 'run') {
-    const rid = d.id || ev.run_id;
+    const rid = d.id || d.run_id || ev.run_id;
+    if (d.action === 'tokens_added') {
+      const added = Number(d.added) || 0;
+      const budget = Number(d.token_budget) || 0;
+      const extra = d.resumed ? ' · resumed' : '';
+      return { icon: 'plus', tone: 'k-run', title: 'Tokens added', text: `run ${shortId(String(rid || ''), 12)} — +${fmtNum(added)} tokens${budget ? ` (budget ${fmtNum(budget)})` : ' (unlimited)'}${extra}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+    }
     return { icon: 'activity', tone: 'k-run', title: 'Run', text: `${d.goal || rid || ''} — ${d.status || 'updated'}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
   }
   if (kind === 'testnet') {
@@ -5458,6 +5464,129 @@ function openForkModal(run) {
 }
 
 // ---------------------------------------------------------------------------
+// "Add tokens to this run" modal (presets 5M / 10M / 15M + custom amount)
+// ---------------------------------------------------------------------------
+
+function runStoppedOnTokenBudget(run) {
+  if (!run || run.status !== 'failed') return false;
+  return /token budget/i.test(`${run.error || ''}\n${run.summary || ''}`);
+}
+
+function openAddTokensModal(run, onDone) {
+  const used = Number(run.tokens_used) || 0;
+  const budget = Number(run.token_budget) || 0;
+  const tokenFailure = runStoppedOnTokenBudget(run);
+  const isAutonomous = run.kind === 'autonomous';
+  const M = 1000000;
+  const MAX_TOKENS = 1000000000; // one grant; matches the server's MAX_TOKEN_GRANT
+  const presets = [5, 10, 15];
+  let selected = 5;
+  const modal = openModal({
+    kicker: 'ADD TOKENS',
+    title: 'Add tokens to this run',
+    subtitle: tokenFailure
+      ? `Run ${shortId(run.id, 18)} stopped on its token budget. Adding tokens resumes it with a fresh planner — existing goals, facts, intents, findings and assets are kept.`
+      : `Top up the token budget of run ${shortId(run.id, 18)}. ${isAutonomous ? 'The grant applies immediately to the running planner and to the run-level budget.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}`,
+    size: 'md',
+    body: `<form id="tokens-form" class="stack-sm" novalidate>
+      <div class="token-grant-summary">
+        <div><span class="token-grant-k">Used</span><b>${fmtNum(used)}</b><span class="dim">tokens</span></div>
+        <div><span class="token-grant-k">Current budget</span><b>${budget ? fmtNum(budget) : 'unlimited'}</b>${budget ? `<span class="dim">(${fmtNum(Math.max(0, budget - used))} left)</span>` : '<span class="dim">— no run-level cap</span>'}</div>
+        <div><span class="token-grant-k">Grant</span><b id="token-grant-preview">+${fmtNum(selected * M)}</b><span class="dim">tokens</span></div>
+        <div><span class="token-grant-k">New budget</span><b id="token-grant-new">${budget ? fmtNum(Math.max(budget, used) + selected * M) : 'unlimited'}</b>${budget ? '' : '<span class="dim">(run-level stays unlimited; the agent-tree budget grows)</span>'}</div>
+      </div>
+      <div class="field">
+        <label class="field-label">Presets</label>
+        <div class="token-presets" role="group" aria-label="Preset token amounts">
+          ${presets.map((m) => `<button class="btn btn-secondary token-preset${m === selected ? ' is-active' : ''}" type="button" data-token-preset="${m}" aria-pressed="${m === selected}">+${m}M</button>`).join('')}
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="token-amount">Enter amount <span class="field-optional">millions of tokens</span></label>
+        <div class="token-amount-wrap"><input class="input" id="token-amount" type="number" min="0.01" step="0.5" value="${selected}" inputmode="decimal" autocomplete="off" aria-describedby="token-amount-hint"><span class="token-amount-suffix" aria-hidden="true">M</span></div>
+        <p class="hint" id="token-amount-hint">Pick a preset or type an amount in millions (e.g. 7.5 = 7,500,000 tokens; minimum 0.01M = 10,000). ${isAutonomous ? 'Autonomous runs: the grant extends the agent-tree token budget (the planner and the workers it spawns).' : 'Vector runs have no agent tree, so only the run-level budget changes.'}</p>
+      </div>
+      <div id="tokens-error" hidden></div>
+    </form>`,
+    footer: `<span class="foot-note">${icon('info')} ${tokenFailure ? 'The run will be resumed automatically.' : 'The run keeps running; no restart needed.'}</span><button class="btn btn-secondary" type="button" data-tokens-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="tokens-form" id="tokens-submit">${icon('plus')} Add tokens</button>`,
+    initialFocus: '#token-amount',
+    onMount: (m) => {
+      const input = m.el.querySelector('#token-amount');
+      const errBox = m.el.querySelector('#tokens-error');
+      const preview = m.el.querySelector('#token-grant-preview');
+      const newBudget = m.el.querySelector('#token-grant-new');
+      const submit = m.el.querySelector('#tokens-submit');
+      const presetBtns = Array.from(m.el.querySelectorAll('[data-token-preset]'));
+      const parseAmount = () => {
+        const raw = String(input.value || '').trim();
+        if (!raw) return { error: 'Enter an amount of tokens (in millions).' };
+        if (!/^\d+(\.\d+)?$/.test(raw)) return { error: 'Amount must be a positive number of millions (e.g. 5 or 7.5).' };
+        const millions = Number(raw);
+        if (!isFinite(millions) || millions <= 0) return { error: 'Amount must be greater than 0.' };
+        const tokens = Math.round(millions * M);
+        if (tokens <= 0) return { error: 'Amount is too small (minimum 0.01M = 10,000 tokens).' };
+        if (tokens > MAX_TOKENS) return { error: 'A single grant is limited to 1000M (1,000,000,000) tokens.' };
+        return { tokens, millions };
+      };
+      const sync = () => {
+        errBox.hidden = true;
+        const p = parseAmount();
+        presetBtns.forEach((b) => {
+          const active = !p.error && Number(b.getAttribute('data-token-preset')) === p.millions;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+        if (p.error) {
+          preview.textContent = '—';
+          newBudget.textContent = '—';
+          return;
+        }
+        preview.textContent = '+' + fmtNum(p.tokens);
+        // Same arithmetic as the server: a failed run may have overshot its old cap, so the
+        // grant adds headroom from what it already used rather than from the old cap.
+        newBudget.textContent = budget ? fmtNum(Math.max(budget, used) + p.tokens) : 'unlimited';
+      };
+      presetBtns.forEach((b) => b.addEventListener('click', () => {
+        input.value = b.getAttribute('data-token-preset') || '5';
+        sync();
+      }));
+      input.addEventListener('input', sync);
+      m.el.querySelector('[data-tokens-cancel]')?.addEventListener('click', () => m.close());
+      const showErr = (msg) => {
+        errBox.hidden = false;
+        errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not add tokens</span>${esc(msg)}</div></div>`;
+      };
+      sync();
+      m.el.querySelector('#tokens-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errBox.hidden = true;
+        const p = parseAmount();
+        if (p.error) { showErr(p.error); input.focus(); return; }
+        m.setClosable(false);
+        await withBusy(submit, 'Adding tokens…', async () => {
+          try {
+            const res = await api.post(`/api/runs/${enc(run.id)}/tokens`, { tokens: p.tokens });
+            toast({
+              type: 'success',
+              title: res && res.resumed ? 'Tokens added — run resumed' : 'Tokens added',
+              message: (res && res.message) || '',
+              timeout: 6500,
+            });
+            m.close();
+            if (typeof onDone === 'function') onDone(res);
+            refreshShell();
+          } catch (err) {
+            m.setClosable(true);
+            showErr(err.message || 'Could not add tokens to this run.');
+          }
+        });
+      });
+    },
+  });
+  return modal;
+}
+
+// ---------------------------------------------------------------------------
 // 6g. Run detail (timeline, live transcript, facts, findings, evidence, graph)
 // ---------------------------------------------------------------------------
 
@@ -5991,6 +6120,11 @@ async function pageRunDetail(view, token, runId) {
     const statusText = run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
     const btns = [];
     if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer">${icon('spark')} Steer</button>`);
+    // "Add tokens": available on active runs, and on a failed run that stopped on its token
+    // budget (it is resumed with a fresh planner carrying the grant).
+    const canAddTokens = ['queued', 'planning', 'running', 'paused'].includes(run.status)
+      || (runStoppedOnTokenBudget(run) && run.kind === 'autonomous');
+    if (canAddTokens) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="add-tokens" title="Add more tokens to this run">${icon('plus')} Add tokens</button>`);
     if (['queued', 'planning', 'running'].includes(run.status)) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
     if (run.status === 'paused') btns.push(`<button class="btn btn-sm btn-green-ghost" type="button" data-run-action="resume">${icon('play')} Resume</button>`);
     if (!local.terminal) btns.push(`<button class="btn btn-sm btn-danger-ghost" type="button" data-run-action="cancel">${icon('stop')} Cancel</button>`);
@@ -6863,6 +6997,7 @@ async function pageRunDetail(view, token, runId) {
         });
         return;
       }
+      if (action === 'add-tokens') { openAddTokensModal(run, () => { refresh(); }); return; }
       if (action === 'pause') { await doAction(btn, 'pause', 'Pausing…'); return; }
       if (action === 'resume') { await doAction(btn, 'resume', 'Resuming…'); return; }
       if (action === 'cancel') {

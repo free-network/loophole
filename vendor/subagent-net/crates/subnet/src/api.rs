@@ -356,6 +356,14 @@ pub struct ApproveArgs {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AddBudgetArgs {
+    /// The agent whose token budget to top up.
+    pub id: AgentId,
+    /// Tokens to add to its `max_tokens` budget (no effect when unlimited).
+    pub tokens: u64,
+}
+
 /// A client tool's call waiting for its answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClientCall {
@@ -640,6 +648,7 @@ op!(Pause, "pause", Operator, Some((Method::Post, "/v1/agents/{id}/pause")), Pau
 op!(Resume, "resume", Operator, Some((Method::Post, "/v1/agents/{id}/resume")), ResumeArgs, Done, "Resume a paused or failed agent.");
 op!(Cancel, "cancel", Operator, Some((Method::Post, "/v1/agents/{id}/cancel")), IdArgs, Done, "Cancel an agent and all its descendants.");
 op!(Compact, "compact", Operator, Some((Method::Post, "/v1/agents/{id}/compact")), IdArgs, Done, "Compact an agent's conversation now, whatever its size: an idle agent at once (and it stays idle), a busy one before its next model call. Nothing is lost: transcript with full shows everything.");
+op!(AddBudget, "add_budget", Operator, Some((Method::Post, "/v1/agents/{id}/budget")), AddBudgetArgs, Done, "Top up an agent's token budget by tokens (adds to its max_tokens; no effect when unlimited). Recorded in the agent's log; the agent keeps its state, and a failed agent continues after resume.");
 op!(Approve, "approve", Operator, Some((Method::Post, "/v1/agents/{id}/approve")), ApproveArgs, Done, "Approve or deny the tool call an agent is waiting on.");
 op!(Answer, "answer", Operator, Some((Method::Post, "/v1/agents/{id}/answer")), AnswerArgs, Done, "Answer a client tool's call an agent waits for: the content is the call's result, and the agent goes on.");
 op!(ApplyCluster, "apply_cluster", Admin, Some((Method::Put, "/v1/cluster")), ApplyArgs, Applied, "Validate cluster files and make them the desired state (or just diff with dry_run).");
@@ -673,6 +682,7 @@ pub fn metas() -> Vec<OpMeta> {
         OpMeta::of::<ListAgents>(),
         OpMeta::of::<GetAgent>(),
         OpMeta::of::<Compact>(),
+        OpMeta::of::<AddBudget>(),
         OpMeta::of::<WatchAgent>(),
         OpMeta::of::<Spawn>(),
         OpMeta::of::<Send>(),
@@ -781,6 +791,11 @@ pub fn registry(hub: Arc<Hub>) -> Registry<Principal> {
     r.add::<Cancel, _, _>(move |c, a| {
         let h = h.clone();
         async move { Ok(h.cancel(&c.addr, a.id).await?) }
+    });
+    let h = hub.clone();
+    r.add::<AddBudget, _, _>(move |c, a| {
+        let h = h.clone();
+        async move { Ok(h.add_budget(&c.addr, a.id, a.tokens).await?) }
     });
     let h = hub.clone();
     r.add::<Compact, _, _>(move |c, a| {

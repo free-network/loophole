@@ -37,7 +37,10 @@ pub use supervisor::{
     resume_active_runs, start_autonomous_run, steer, subnet_status,
 };
 
+use crate::model::{IntentStatus, Run, RunKind, RunStatus};
 use crate::state::AppState;
+use anyhow::{anyhow, bail, Context};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub type App = Arc<AppState>;
@@ -138,3 +141,428 @@ pub async fn restart_sidecar(state: &Arc<AppState>, force: bool) -> serde_json::
         }),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Operator token grants ("Add tokens to this run")
+// ---------------------------------------------------------------------------
+
+/// Maximum tokens accepted in a single grant request.
+pub const MAX_TOKEN_GRANT: u64 = 1_000_000_000;
+
+/// True when a failed run stopped on a token budget (run-level or an agent budget).
+/// Only such a run can be resumed by a token grant.
+pub fn is_token_budget_failure(run: &Run) -> bool {
+    if run.status != RunStatus::Failed {
+        return false;
+    }
+    let text = format!(
+        "{}\n{}",
+        run.error.as_deref().unwrap_or(""),
+        run.summary.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    text.contains("token budget")
+}
+
+/// Run-level token budget after granting `add` tokens. A capped budget grows by `add`
+/// (saturating at `u32::MAX`); an unlimited budget (`0` = no run-level cap) stays unlimited
+/// and the grant goes to the agent tree instead.
+///
+/// A run that failed on its run-level cap may already have used *more* than that cap (the
+/// supervisor notices the overrun a poll after the model call that crossed it, and wrap-up
+/// lets the planner finish a turn). Starting from `max(cap, used)` means "+N tokens" always
+/// adds N tokens of *headroom* rather than spending the grant on the overshoot.
+pub fn run_budget_after_grant(run: &Run, add: u64) -> u32 {
+    if run.token_budget == 0 {
+        0
+    } else {
+        let base = (run.token_budget as u64).max(run.tokens_used as u64);
+        base.saturating_add(add).min(u32::MAX as u64) as u32
+    }
+}
+
+fn executed_tool_calls(state: &AppState, run_id: &str) -> usize {
+    state
+        .db
+        .list_tool_calls(run_id)
+        .map(|v| {
+            v.into_iter()
+                .filter(|t| t.status != crate::model::ToolCallStatus::Denied)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn subagent_budget_max(a: &AgentSummary) -> Option<u64> {
+    a.budget.get("max_tokens").and_then(Value::as_u64)
+}
+
+fn fmt_token_amount(n: u64) -> String {
+    if n >= 1_000_000 && n % 1_000_000 == 0 {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 && n % 1_000 == 0 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Ensure this process owns a live supervisor for `run_id`. The previous supervisor may
+/// still be unwinding when a failed run is resumed (its run row is already `failed` but its
+/// `ActiveGuard` is not dropped yet); `start_autonomous_run` is idempotent per run, so retry
+/// briefly until a supervisor is attached.
+async fn ensure_supervisor_started(state: &Arc<AppState>, run_id: &str) -> anyhow::Result<()> {
+    for attempt in 0..60 {
+        supervisor::start_autonomous_run(state, run_id).await?;
+        if supervisor::is_supervised(run_id) {
+            return Ok(());
+        }
+        if attempt == 59 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    bail!("the resumed run has no live supervisor (it may have finished again immediately)")
+}
+
+/// "Add tokens to this run": top up a run's token budget — and for autonomous runs the agent
+/// tree budget — and resume a run that failed on its token budget.
+///
+/// * A capped `run.token_budget` grows by `add`; an unlimited budget (`0`) stays unlimited
+///   (the grant is then carried by the agent tree).
+/// * Active autonomous run: the live planner's budget is topped up in place (or the grant is
+///   queued for the next planner when planning hasn't produced one yet). If the planner has
+///   already failed, the run is about to fail; we wait for that and resume it.
+/// * Failed run: only when its error/summary mentions a token budget. It is resumed with a
+///   fresh planner (old failed/cancelled agents keep their spent budgets and child slots); the
+///   grant is applied to that planner by the supervisor (`token_grant_pending`).
+/// * Other terminal runs (completed/cancelled, or failed for another limit) cannot be extended.
+pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> anyhow::Result<Value> {
+    if add == 0 {
+        bail!("tokens must be greater than 0");
+    }
+    if add > MAX_TOKEN_GRANT {
+        bail!("a single grant is limited to {MAX_TOKEN_GRANT} tokens (got {add})");
+    }
+    let run = state
+        .db
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow!("unknown run {run_id}"))?;
+    match run.status {
+        RunStatus::Completed => bail!("run {run_id} has already completed; there is nothing to extend"),
+        RunStatus::Cancelled => bail!("run {run_id} was cancelled; there is nothing to extend"),
+        _ => {}
+    }
+    let was_failed = run.status == RunStatus::Failed;
+    let token_failure = is_token_budget_failure(&run);
+    if was_failed && !token_failure {
+        bail!(
+            "run {run_id} failed for a non-token reason ({}); adding tokens cannot resume it",
+            run.error.clone().unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    if was_failed && run.kind != RunKind::Autonomous {
+        bail!(
+            "run {run_id} failed and cannot be resumed by a token grant (only autonomous runs can); start a new run"
+        );
+    }
+
+    let prev_budget = run.token_budget;
+    let mut new_budget = run_budget_after_grant(&run, add);
+    let mut agent_grant: Option<Value> = None;
+    let mut pending_grant = 0u64;
+    let mut revive = was_failed;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut agents_total = 0usize;
+
+    if run.kind == RunKind::Autonomous {
+        // The sidecar is needed for agent budgets (and to resume a failed run).
+        sidecar::start(state).await?;
+        let hub = sidecar::client(state).await?;
+        let all = hub.list_agents().await?;
+        let mine: Vec<AgentSummary> = all
+            .into_iter()
+            .filter(|a| a.tenant.as_deref() == Some(run_id))
+            .collect();
+        agents_total = mine.len();
+        // The run row's token counter can lag behind the hub (e.g. a goals-phase failure is
+        // finalized before the next usage sync). Include the hub's usage in the base so a
+        // grant always adds its full amount of headroom beyond what was actually spent.
+        if run.token_budget > 0 {
+            let used_hub: u64 = mine.iter().map(|a| a.usage.total()).sum();
+            let base = (run.token_budget as u64)
+                .max(run.tokens_used as u64)
+                .max(used_hub);
+            new_budget = base.saturating_add(add).min(u32::MAX as u64) as u32;
+        }
+        if was_failed {
+            // Resume with a fresh planner: the old planner/goals are failed or cancelled and
+            // their child slots/budgets are spent; the fresh one gets clean budgets plus the
+            // pending grant (applied by the supervisor when it spawns).
+            pending_grant = add;
+        } else {
+            let live_planners: Vec<&AgentSummary> = mine
+                .iter()
+                .filter(|a| a.role() == "planner" && !a.is_terminal())
+                .collect();
+            let planner = run
+                .subnet_planner_id
+                .as_ref()
+                .and_then(|pid| live_planners.iter().find(|a| &a.id == pid).copied())
+                .or_else(|| live_planners.iter().copied().max_by_key(|a| a.seq));
+            if let Some(p) = planner {
+                if run.token_grant_pending > 0 {
+                    // A previous grant is already queued for this planner (e.g. set while it
+                    // was being spawned); queue this one too and let the supervisor apply it.
+                    pending_grant = add;
+                } else {
+                    let before = subagent_budget_max(p);
+                    hub.add_budget(&p.id, add)
+                        .await
+                        .with_context(|| format!("could not top up planner {} budget", p.id))?;
+                    let after = before.map(|b| b.saturating_add(add));
+                    agent_grant = Some(json!({
+                        "agent_id": p.id,
+                        "role": p.role(),
+                        "budget_before": before,
+                        "budget_after": after,
+                        "unlimited": before.is_none(),
+                    }));
+                    let _ = state.agent_event(
+                        &p.id,
+                        run_id,
+                        "note",
+                        &format!(
+                            "operator token grant +{} applied to planner budget",
+                            fmt_token_amount(add)
+                        ),
+                        json!({"grant": add, "budget_before": before, "budget_after": after}),
+                    );
+                    if before.is_none() {
+                        warnings.push(
+                            "the live planner's token budget is unlimited (no agent cap to raise); only the run-level budget was updated"
+                                .into(),
+                        );
+                    }
+                }
+            } else {
+                // No live planner: queue the grant for the next planner. If a planner already
+                // exists but is terminal, the supervisor is about to fail this run; wait
+                // briefly for that so we can resume it with a fresh planner right away.
+                pending_grant = add;
+                if mine.iter().any(|a| a.role() == "planner") {
+                    let mut observed = run.status;
+                    for _ in 0..40 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let Some(cur) = state.db.get_run(run_id)? else { break };
+                        observed = cur.status;
+                        if cur.status.is_terminal() {
+                            break;
+                        }
+                    }
+                    if observed == RunStatus::Failed {
+                        let cur = state.db.get_run(run_id)?.unwrap_or_else(|| run.clone());
+                        if is_token_budget_failure(&cur) {
+                            revive = true;
+                        } else {
+                            pending_grant = 0;
+                            warnings.push(format!(
+                                "the run failed while handling the grant: {}",
+                                cur.error.clone().unwrap_or_else(|| "unknown error".into())
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else if new_budget == prev_budget {
+        warnings.push(
+            "this run's token budget is unlimited and it has no agent tree; there is nothing to add".into(),
+        );
+    }
+
+    let now = crate::model::now_iso();
+    let mut revive_note: Option<String> = None;
+    if revive {
+        // Close intents left open by the cancelled attempt so the resumed run starts from a
+        // clean plan: the old workers are gone, and an open intent would otherwise keep the
+        // supervisor re-prompting (and look like work in progress to the fresh planner). The
+        // reason says what happened, so the planner can re-add the intent if still needed.
+        let stale_reason = format!(
+            "interrupted: run resumed by operator token grant (+{} tokens); the previous agents were cancelled — re-plan if still needed",
+            fmt_token_amount(add)
+        );
+        if let Ok(intents) = state.db.list_intents(run_id) {
+            for mut it in intents {
+                let new_status = match it.status {
+                    IntentStatus::Pending => Some(IntentStatus::Skipped),
+                    IntentStatus::Running => Some(IntentStatus::Failed),
+                    _ => None,
+                };
+                if let Some(st) = new_status {
+                    it.status = st;
+                    it.error = Some(stale_reason.clone());
+                    it.result_summary = Some(stale_reason.clone());
+                    it.finished_at = Some(now.clone());
+                    let _ = state.db.save_intent(&it);
+                    let _ = state.emit(
+                        "intent",
+                        Some(run_id),
+                        None,
+                        serde_json::to_value(&it).unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+        if run.max_agents > 0 && agents_total >= run.max_agents as usize {
+            warnings.push(format!(
+                "max_agents ({}) is already reached by the {} prior agent(s) of this run; the resumed planner may hit the agent cap",
+                run.max_agents, agents_total
+            ));
+        }
+        if run.max_tool_calls > 0 {
+            let calls = executed_tool_calls(state, run_id);
+            if calls >= run.max_tool_calls as usize {
+                warnings.push(format!(
+                    "the tool-call budget is also exhausted ({} / {}); the resumed run will stop again unless that budget is raised",
+                    calls, run.max_tool_calls
+                ));
+            }
+        }
+        if run.max_wall_secs > 0 {
+            if let Some(started) = run.started_at.as_deref() {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(started) {
+                    let elapsed = chrono::Utc::now()
+                        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                        .num_seconds()
+                        .max(0) as u64;
+                    if elapsed >= run.max_wall_secs {
+                        warnings.push(format!(
+                            "the wall-clock budget is also exhausted ({}s / {}s); the resumed run will stop again unless that budget is raised",
+                            elapsed, run.max_wall_secs
+                        ));
+                    }
+                }
+            }
+        }
+        let prior: String = run
+            .error
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        let note = format!(
+            "resumed by operator token grant (+{} tokens){}",
+            fmt_token_amount(add),
+            if prior.is_empty() {
+                String::new()
+            } else {
+                format!("; prior: {prior}")
+            }
+        );
+        state.update_run(run_id, |r| {
+            r.token_budget = new_budget;
+            r.token_grant_pending = r.token_grant_pending.saturating_add(pending_grant);
+            r.status = RunStatus::Running;
+            r.error = None;
+            r.finished_at = None;
+            r.summary = Some(note.clone());
+            if r.started_at.is_none() {
+                r.started_at = Some(now.clone());
+            }
+        })?;
+        revive_note = Some(note);
+        // A finished run's `cancel_run_sandboxes` left the transport-level cancel flag set;
+        // clear it so the fresh supervisor does not immediately cancel the resumed run.
+        state.reset_run_control(run_id);
+        ensure_supervisor_started(state, run_id).await?;
+    } else {
+        state.update_run(run_id, |r| {
+            r.token_budget = new_budget;
+            if pending_grant > 0 {
+                r.token_grant_pending = r.token_grant_pending.saturating_add(pending_grant);
+            }
+        })?;
+    }
+
+    let after = state.db.get_run(run_id)?.unwrap_or(run);
+    state.emit(
+        "run",
+        Some(run_id),
+        None,
+        json!({
+            "action": "tokens_added",
+            "run_id": run_id,
+            "added": add,
+            "previous_token_budget": prev_budget,
+            "token_budget": new_budget,
+            "tokens_used": after.tokens_used,
+            "agent_grant": agent_grant,
+            "pending_grant": pending_grant,
+            "resumed": revive,
+            "warnings": warnings,
+        }),
+    );
+
+    let mut message = format!("added {} tokens", fmt_token_amount(add));
+    if new_budget != prev_budget {
+        message.push_str(&format!(
+            "; run budget {} → {}",
+            fmt_token_amount(prev_budget as u64),
+            fmt_token_amount(new_budget as u64)
+        ));
+    }
+    if let Some(g) = &agent_grant {
+        if g["unlimited"] == json!(true) {
+            message.push_str("; planner budget is unlimited");
+        } else {
+            message.push_str(&format!(
+                "; planner budget {} → {}",
+                g["budget_before"]
+                    .as_u64()
+                    .map(fmt_token_amount)
+                    .unwrap_or_else(|| "unlimited".into()),
+                g["budget_after"]
+                    .as_u64()
+                    .map(fmt_token_amount)
+                    .unwrap_or_else(|| "unlimited".into())
+            ));
+        }
+    } else if pending_grant > 0 {
+        message.push_str(&format!(
+            "; {} token grant queued for the next planner",
+            fmt_token_amount(pending_grant)
+        ));
+    }
+    if revive {
+        message.push_str("; run resumed");
+    }
+    for w in &warnings {
+        message.push_str(&format!(" (note: {w})"));
+    }
+    let remaining = if new_budget == 0 {
+        Value::Null
+    } else {
+        json!((new_budget as u64).saturating_sub(after.tokens_used as u64))
+    };
+    Ok(json!({
+        "run_id": run_id,
+        "added": add,
+        "previous_token_budget": prev_budget,
+        "token_budget": new_budget,
+        "tokens_used": after.tokens_used,
+        "budget_remaining": remaining,
+        "agent_grant": agent_grant,
+        "pending_grant": pending_grant,
+        "resumed": revive,
+        "revive_note": revive_note,
+        "status": after.status.as_str(),
+        "warnings": warnings,
+        "message": message,
+    }))
+}
+

@@ -34,6 +34,13 @@ pub enum Op {
         #[serde(default)]
         tree: bool,
     },
+    /// Top up an agent's token budget: add `tokens` to its `max_tokens` (no
+    /// effect when its budget is unlimited). Recorded as an event, so it
+    /// survives reloads; a failed agent keeps working after `resume`.
+    AddBudget {
+        id: AgentId,
+        tokens: u64,
+    },
     Cancel {
         id: AgentId,
     },

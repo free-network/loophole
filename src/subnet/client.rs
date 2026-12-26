@@ -355,6 +355,18 @@ impl HubClient {
         Ok(())
     }
 
+    /// Top up an agent's token budget (`max_tokens`) by `tokens` (`POST /v1/agents/{id}/budget`).
+    /// Recorded in the agent's log; an unlimited budget stays unlimited. A failed agent keeps
+    /// its state and continues after [`Self::resume`].
+    pub async fn add_budget(&self, id: &str, tokens: u64) -> Result<()> {
+        let id = clean_id(id)?;
+        let body = serde_json::json!({ "tokens": tokens });
+        let _: Done = self
+            .request(reqwest::Method::POST, &format!("/v1/agents/{id}/budget"), Some(&body))
+            .await?;
+        Ok(())
+    }
+
     pub async fn approve(&self, id: &str, call_id: &str, approved: bool, reason: Option<&str>) -> Result<()> {
         let id = clean_id(id)?;
         let mut body = serde_json::json!({ "call_id": call_id, "approved": approved });

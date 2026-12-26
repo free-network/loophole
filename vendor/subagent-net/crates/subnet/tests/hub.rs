@@ -433,6 +433,36 @@ async fn token_reservation_limits_children() {
 }
 
 #[tokio::test]
+async fn add_budget_tops_up_an_agent_and_reaches_the_node() {
+    let hub = hub().await;
+    let mut sp = spawner(&hub, "s", vec![boss(), worker()], 4).await;
+    let root = spawn(&hub, &Addr::root(), "boss").await.unwrap();
+    expect_assign(&mut sp).await;
+    assert_eq!(transcript(&hub, root).await["budget"]["max_tokens"], 1000);
+    // An operator top-up extends max_tokens; the event reaches the live node (which
+    // applies the same fold) and the hub replica.
+    hub.op(&Addr::root(), Op::AddBudget { id: root, tokens: 500 }).await.unwrap();
+    assert_eq!(transcript(&hub, root).await["budget"]["max_tokens"], 1500);
+    let (agent, _seq, event) = expect_commit(&mut sp).await;
+    assert_eq!((agent, event), (root, Event::BudgetAdded { tokens: 500 }));
+    // Agents cannot change budgets, and a zero top-up is rejected.
+    let err = hub.op(&Addr::Agent(root), Op::AddBudget { id: root, tokens: 1 }).await.unwrap_err();
+    assert!(err.contains("may not change"), "{err}");
+    assert!(hub.op(&Addr::root(), Op::AddBudget { id: root, tokens: 0 }).await.is_err());
+}
+
+#[tokio::test]
+async fn add_budget_is_a_noop_on_an_unlimited_budget() {
+    let hub = hub().await;
+    let mut unlimited = boss();
+    unlimited.budget.0 = None;
+    let _sp = spawner(&hub, "s", vec![unlimited, worker()], 4).await;
+    let u = spawn(&hub, &Addr::root(), "boss").await.unwrap();
+    hub.op(&Addr::root(), Op::AddBudget { id: u, tokens: 500 }).await.unwrap();
+    assert_eq!(transcript(&hub, u).await["budget"]["max_tokens"], Value::Null);
+}
+
+#[tokio::test]
 async fn depth_budget_stops_grandchildren() {
     let hub = hub().await;
     let mut b = boss();

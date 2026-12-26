@@ -2521,3 +2521,429 @@ async fn restart_recovery_reattaches_when_sidecar_has_agents() {
     stop(&state_b).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// "Add tokens to this run": active-run top-up + resume after a token-budget failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn token_grant_helpers() {
+    let mut run = Run {
+        token_budget: 1_000,
+        ..Default::default()
+    };
+    assert_eq!(run_budget_after_grant(&run, 5_000_000), 5_001_000);
+    // Saturates at u32::MAX rather than wrapping.
+    run.token_budget = u32::MAX;
+    assert_eq!(run_budget_after_grant(&run, 5_000_000), u32::MAX);
+    // An unlimited run-level budget stays unlimited (the grant is carried by the agent tree).
+    run.token_budget = 0;
+    assert_eq!(run_budget_after_grant(&run, 5_000_000), 0);
+    // A run that overshot its cap gets the full grant as *headroom* from what it already used:
+    // old cap 200, used 50,238, +50,000 => 100,238 (50,000 left), not 50,200 (still over).
+    run.token_budget = 200;
+    run.tokens_used = 50_238;
+    assert_eq!(run_budget_after_grant(&run, 50_000), 100_238);
+    assert_eq!(run_budget_after_grant(&run, 5_000_000), 5_050_238);
+    // ...while a run still inside its cap keeps its unused headroom plus the grant.
+    run.token_budget = 1_000;
+    run.tokens_used = 300;
+    assert_eq!(run_budget_after_grant(&run, 5_000_000), 5_001_000);
+
+    let mut failed = Run {
+        status: RunStatus::Failed,
+        error: Some(
+            "planner agent 000b97cf failed: token budget exhausted (8049023 used or reserved for children)"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    assert!(is_token_budget_failure(&failed));
+    failed.summary = Some("limit exhausted: token budget exhausted (120 > 50)".into());
+    failed.error = None;
+    assert!(is_token_budget_failure(&failed));
+    // A non-token limit (tool calls, wall clock, max agents) is not a token-budget failure.
+    failed.error = Some("tool-call budget exhausted (121 > 120)".into());
+    failed.summary = None;
+    assert!(!is_token_budget_failure(&failed));
+    failed.error = Some("wall-clock budget exhausted (125s > 120s)".into());
+    assert!(!is_token_budget_failure(&failed));
+    // Only failed runs can be resumed; an active run that merely mentions tokens is not.
+    let mut active = failed.clone();
+    active.status = RunStatus::Running;
+    assert!(!is_token_budget_failure(&active));
+}
+
+#[tokio::test]
+async fn grant_tokens_tops_up_an_active_run() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst); // 250 ms per model call: time to top up while active
+    let (cfg, dir) = temp_config("grant-active", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(1_000_000);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait for the planner to exist and still be working.
+    let hub = sidecar::client(&state).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let planner = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        if let Some(p) = agents.iter().find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner" && !a.is_terminal()
+        }) {
+            break p.clone();
+        }
+        assert!(Instant::now() < deadline, "planner never became active");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(planner.budget["max_tokens"], 8_000_000, "default planner budget: {}", planner.budget);
+
+    let res = grant_run_tokens(&state, &run.id, 2_000_000).await.unwrap();
+    assert_eq!(res["added"], 2_000_000);
+    assert_eq!(res["previous_token_budget"], 1_000_000);
+    assert_eq!(res["token_budget"], 3_000_000);
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["pending_grant"], 0, "{res}");
+    assert_eq!(res["agent_grant"]["agent_id"], planner.id, "{res}");
+    assert_eq!(res["agent_grant"]["budget_before"], 8_000_000, "{res}");
+    assert_eq!(res["agent_grant"]["budget_after"], 10_000_000, "{res}");
+    assert!(res["warnings"].as_array().unwrap().is_empty(), "{res}");
+    // The live planner's budget grew in the sidecar, and the run row carries the new cap.
+    let after = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == planner.id)
+        .expect("planner still present");
+    assert_eq!(after.budget["max_tokens"], 10_000_000);
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_budget, 3_000_000);
+    assert_eq!(row.token_grant_pending, 0);
+    // The grant is recorded in the run's mirrored agent events and the live run feed.
+    let events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "note" && e.message.contains("token grant")),
+        "token-grant note missing from run events: {:?}",
+        events.iter().filter(|e| e.kind == "note").map(|e| e.message.clone()).collect::<Vec<_>>()
+    );
+    // Usage still syncs against the new cap (the run was not restarted/killed by the grant).
+    assert!(!state.db.get_run(&run.id).unwrap().unwrap().status.is_terminal());
+
+    // End the test quickly: cancel and wait for the supervisor to finalize.
+    supervisor::cancel(&state, &run.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            assert_eq!(cur.status, RunStatus::Cancelled, "error={:?}", cur.error);
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancel did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_tokens_resumes_a_token_budget_failed_run() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("grant-resume", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // 50 tokens: the goals agent's very first (120-token) model call exhausts the run-level cap.
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(50);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait for the token-budget failure.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let failed = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "run did not fail on its tiny token budget: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(failed.status, RunStatus::Failed, "error={:?}", failed.error);
+    assert!(
+        failed.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("token budget"),
+        "unexpected failure: {:?}",
+        failed.error
+    );
+    assert!(is_token_budget_failure(&failed));
+    assert_eq!(failed.token_budget, 50);
+
+    // "Add tokens" -> the run is resumed with a fresh planner carrying the grant. The run
+    // overshot its 50-token cap (the goals agent spent ~240); the base is max(old cap, run row
+    // usage, hub usage) so the grant adds its full 5M of headroom beyond what was spent.
+    let hub = sidecar::client(&state).await.unwrap();
+    let hub_used: u64 = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .map(|a| a.usage.total())
+        .sum();
+    assert!(hub_used > 50, "the tiny cap was overshot in the hub: {hub_used}");
+    let expected_budget = (failed.tokens_used as u64).max(50).max(hub_used) + 5_000_000;
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["added"], 5_000_000);
+    assert_eq!(res["previous_token_budget"], 50);
+    assert_eq!(res["token_budget"], expected_budget, "{res}");
+    assert!(
+        res["budget_remaining"].as_u64().unwrap() >= 5_000_000,
+        "the grant must leave at least its full 5M of headroom: {res}"
+    );
+    assert_eq!(res["resumed"], true, "{res}");
+    assert_eq!(res["pending_grant"], 5_000_000, "{res}");
+    assert_eq!(res["status"], "running", "{res}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.status, RunStatus::Running);
+    assert_eq!(row.token_budget as u64, expected_budget);
+    assert_eq!(row.token_grant_pending, 5_000_000);
+    assert!(row.error.is_none());
+    assert!(row.finished_at.is_none());
+    assert!(row.summary.as_deref().unwrap_or("").contains("resumed by operator token grant"));
+
+    // Let the resumed run finish; approve the allowlist ask like the full-loop test.
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let final_run = loop {
+        let approvals = state.db.list_approvals(&run.id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(
+                &state,
+                &run.id,
+                &a.id,
+                true,
+                Some("approved by integration test"),
+            )
+            .await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
+            let goals = state.db.list_goals(&run.id).unwrap_or_default();
+            let intents = state.db.list_intents(&run.id).unwrap_or_default();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            panic!(
+                "resumed run did not finish: status={:?} error={:?} pending={}\nagents={:#?}\ngoals={:#?}\nintents={:#?}\nlog tail:\n{tail}",
+                cur.status, cur.error, cur.token_grant_pending, agents, goals, intents
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert_eq!(final_run.token_grant_pending, 0, "pending grant was consumed");
+    assert!(final_run.tokens_used > 50, "usage went past the old cap: {}", final_run.tokens_used);
+    assert!(approved >= 1, "the resumed run reached the approval step");
+    // Intents left open by the cancelled attempt (if the first failure reached the worker
+    // phase) were closed on resume with a clear reason, so nothing stays "in progress".
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents.iter().all(|i| !matches!(i.status, IntentStatus::Pending | IntentStatus::Running)),
+        "stale open intents survived the resume: {:?}",
+        intents.iter().map(|i| (i.id.clone(), i.status, i.title.clone())).collect::<Vec<_>>()
+    );
+    let stale: Vec<_> = intents
+        .iter()
+        .filter(|i| i.error.as_deref().unwrap_or("").contains("run resumed by operator token grant"))
+        .collect();
+    for i in &stale {
+        assert!(i.finished_at.is_some(), "stale intent must be finished: {i:?}");
+        assert!(i.error.as_deref().unwrap_or("").contains("re-plan if still needed"), "{i:?}");
+    }
+
+    // The fresh planner (8M default) received the +5M grant; the old agents were not resurrected.
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents = hub.list_agents().await.unwrap();
+    let planners: Vec<&AgentSummary> = agents
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+        .collect();
+    assert!(
+        planners.iter().any(|p| p.budget["max_tokens"] == 13_000_000),
+        "fresh planner should have 8M + 5M: {:?}",
+        planners.iter().map(|p| (p.id.clone(), p.budget.clone(), p.phase.clone())).collect::<Vec<_>>()
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(
+        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
+        "the resumed run confirmed its oracle finding"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    // Long enough to observe the wrap-up request and top up before the supervisor gives up.
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "5000");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst); // 250 ms per model call: a grace window to land the grant
+    let (cfg, dir) = temp_config("grant-wrapup", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // 400 tokens: goals use 360; the planner's first 120-token call overruns and starts wrap-up.
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(400);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait until the supervisor asks the planner to wrap up because of the token budget.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+        if let Some(ev) = evs
+            .iter()
+            .find(|e| e.kind == "note" && e.message.starts_with("wrap-up requested:") && e.message.to_ascii_lowercase().contains("token budget"))
+        {
+            assert!(ev.message.contains("token budget exhausted"), "{}", ev.message);
+            break;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        assert!(
+            !cur.status.is_terminal(),
+            "run finished before wrap-up could be topped up: {:?} {:?}",
+            cur.status,
+            cur.error
+        );
+        assert!(Instant::now() < deadline, "no wrap-up request observed: {:?}", cur);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Top up while wrap-up is in its grace window: the overrun is gone, so wrap-up is cancelled
+    // and the run keeps going on the same planner (no resume needed).
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["previous_token_budget"], 400, "{res}");
+    // Headroom semantics: new budget = max(old cap, usage) + 5M. Wrap-up started at 480 used
+    // (the old cap was 400), so the grant never gets eaten by the overshoot and the full 5M is
+    // new headroom (the hub usage can tick up a little while the grant is applied).
+    let new_budget = res["token_budget"].as_u64().unwrap();
+    assert!(new_budget >= 5_000_480, "grant must start from the overrun usage: {res}");
+    assert!(new_budget <= 5_010_000, "unexpected new budget: {res}");
+    let remaining = res["budget_remaining"].as_u64().unwrap();
+    assert!(remaining >= 4_900_000 && remaining <= 5_100_000, "remaining should be ~5M: {res}");
+    assert_eq!(res["agent_grant"]["budget_before"], 8_000_000, "{res}");
+    assert_eq!(res["agent_grant"]["budget_after"], 13_000_000, "{res}");
+    assert_eq!(res["pending_grant"], 0, "{res}");
+
+    // Let it finish; approve the allowlist ask like the full-loop test.
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let final_run = loop {
+        let approvals = state.db.list_approvals(&run.id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(&state, &run.id, &a.id, true, Some("approved by integration test")).await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            let evs: Vec<String> = state
+                .db
+                .list_events(&run.id, 0, 5000)
+                .unwrap_or_default()
+                .iter()
+                .filter(|e| e.kind == "note")
+                .map(|e| e.message.clone())
+                .collect();
+            panic!(
+                "topped-up run did not finish: status={:?} error={:?} notes={evs:?}\nlog tail:\n{tail}",
+                cur.status, cur.error
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(
+        final_run.tokens_used > 400,
+        "run used tokens beyond the old cap: {}",
+        final_run.tokens_used
+    );
+    assert!(approved >= 1, "the topped-up run reached the approval step");
+    let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == "note" && e.message.contains("wrap-up cancelled")),
+        "wrap-up cancellation not recorded: {:?}",
+        evs.iter().filter(|e| e.kind == "note").map(|e| e.message.clone()).collect::<Vec<_>>()
+    );
+    assert!(
+        evs.iter().any(|e| e.kind == "note" && e.message.contains("token grant")),
+        "token grant note missing"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

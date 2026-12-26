@@ -402,6 +402,20 @@ runtime instead of the deterministic planner:
     automatically when no autonomous run is active (otherwise the change applies when it finishes,
     or use `freenet-loophole subnet restart [--force]` / `POST /api/subnet/restart`).
     `subnet status` / `GET /api/subnet/status` shows the running cluster hash, agents and active runs.
+- **Add tokens to a run.** The run detail header has an **Add tokens** button with presets
+  **+5M / +10M / +15M** and an **Enter amount** field (in millions, e.g. `7.5` → 7,500,000 tokens;
+  `POST /api/runs/:id/tokens`). The grant is added to the run-level token cap from
+  `max(token_budget, tokens_used)` (a capped `token_budget`; an unlimited cap stays unlimited) and,
+  for autonomous runs, to the
+  agent-tree token budget: a running run's planner is topped up in place (the sidecar hub gets an
+  event-sourced `add_budget`; a budget overrun that started the supervisor's wrap-up grace is
+  cancelled when the top-up lifts it), while a run that **failed on its token budget** is resumed
+  with a fresh planner carrying the grant — existing goals, facts, findings, assets and workspace
+  are kept, while open intents from the cancelled attempt are closed (`skipped`/`failed` with a
+  "re-plan if still needed" reason) because their workers are gone; the old failed/cancelled
+  agents are not reused. Completed/cancelled runs
+  and runs that failed on another limit (tool calls, wall clock, agent count) are left alone and
+  the API explains why. The new budget is shown on the run header (`tokens used / budget`).
 
 ## Interfaces
 

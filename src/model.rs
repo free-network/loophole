@@ -705,6 +705,10 @@ pub struct Run {
     /// Asset ids this run is scoped to (empty = unscoped: whole catalog).
     #[serde(default)]
     pub asset_ids: Vec<String>,
+    /// Operator token grant ("Add tokens to this run") waiting to be applied to the next
+    /// planner spawned after a resume; consumed by the supervisor. 0 = none. Not a cap.
+    #[serde(default)]
+    pub token_grant_pending: u64,
 }
 
 /// A goal/subgoal of an autonomous run (ArTeX-style goals → intents → facts/findings).

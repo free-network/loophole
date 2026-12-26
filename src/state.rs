@@ -305,6 +305,16 @@ impl AppState {
         true
     }
 
+    /// Clear the transport-level pause/cancel flags for a run. `cancel_run_sandboxes`
+    /// sets them when a run finishes (failed/cancelled), so a run that is resumed by an
+    /// operator token grant must clear them before its new supervisor starts.
+    pub fn reset_run_control(&self, run_id: &str) {
+        let c = self.control_for(run_id);
+        c.cancel.store(false, Ordering::SeqCst);
+        c.pause.store(false, Ordering::SeqCst);
+        c.wake.notify_waiters();
+    }
+
     pub fn forget_run_control(&self, run_id: &str) {
         if let Some(c) = self.controls.lock().unwrap().remove(run_id) {
             c.cancel.store(true, Ordering::SeqCst);

@@ -871,6 +871,7 @@ impl Hub {
             Op::ListTypes => j(Ok(self.list_types().await)),
             Op::Pause { id, mode, tree } => j(self.pause(caller, id, mode, tree).await),
             Op::Resume { id, tree } => j(self.resume(caller, id, tree).await),
+            Op::AddBudget { id, tokens } => j(self.add_budget(caller, id, tokens).await),
             Op::Cancel { id } => j(self.cancel(caller, id).await),
             Op::Approve { id, call_id, approved, reason } => j(self.approve(caller, id, call_id, approved, reason).await),
             Op::Fork { id, at, tree } => j(self.fork(caller, id, at, tree).await),
@@ -1268,6 +1269,23 @@ impl Hub {
     pub async fn resume(&self, caller: &Addr, id: AgentId, tree: bool) -> Result<Done, HubError> {
         let id = self.upgrade_if_resident(id).await?;
         self.control(caller, id, tree, Event::Resumed).await
+    }
+
+    /// Tops up an agent's token budget (`max_tokens`) by `tokens`. Recorded as an
+    /// event, so every replica and a reload agree; an unlimited budget (None)
+    /// stays unlimited. Agents cannot change budgets (operators can); a failed
+    /// agent keeps its state and continues when `resume` is called.
+    pub async fn add_budget(&self, caller: &Addr, id: AgentId, tokens: u64) -> Result<Done, HubError> {
+        if tokens == 0 {
+            return bad("tokens must be positive");
+        }
+        if matches!(caller, Addr::Agent(_)) {
+            return Err(HubError::Forbidden("agents may not change token budgets".into()));
+        }
+        let mut st = self.st.lock().await;
+        self.targets(&st, caller, id, false)?;
+        self.commit(&mut st, id, vec![Event::BudgetAdded { tokens }]).await?;
+        Ok(Done::OK)
     }
 
     pub async fn cancel(&self, caller: &Addr, id: AgentId) -> Result<Done, HubError> {

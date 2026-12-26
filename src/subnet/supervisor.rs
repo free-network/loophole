@@ -1807,6 +1807,48 @@ impl Sup {
         Ok(())
     }
 
+    /// Apply a pending operator token grant (the "Add tokens" flow) to an agent's budget.
+    /// `consume` clears the run's pending grant once applied: true for the planner (the
+    /// grant's target); a goals agent keeps it so the planner spawned after it receives the
+    /// grant too.
+    async fn apply_pending_grant_to(&mut self, agent_id: &str, consume: bool) {
+        let Ok(Some(run)) = self.state.db.get_run(&self.run_id) else { return };
+        let grant = run.token_grant_pending;
+        if grant == 0 {
+            return;
+        }
+        match self.hub.add_budget(agent_id, grant).await {
+            Ok(()) => {
+                if consume {
+                    let _ = self.state.update_run(&self.run_id, |r| {
+                        if r.token_grant_pending == grant {
+                            r.token_grant_pending = 0;
+                        }
+                    });
+                }
+                let _ = self.state.agent_event(
+                    agent_id,
+                    &self.run_id,
+                    "note",
+                    &format!("token grant +{grant} applied to this agent's budget"),
+                    json!({"grant": grant, "consumed": consume}),
+                );
+                tracing::info!(run = %self.run_id, agent = agent_id, grant, consume, "pending token grant applied");
+            }
+            Err(e) => {
+                tracing::warn!(run = %self.run_id, agent = agent_id, grant, error = %format!("{e:#}"), "applying pending token grant failed; will retry");
+            }
+        }
+    }
+
+    /// Apply a pending grant to the planner once it exists (covers reattach and the
+    /// goals→planner handoff).
+    async fn apply_pending_grant_to_planner(&mut self) {
+        if let Some(pid) = self.planner_id.clone() {
+            self.apply_pending_grant_to(&pid, true).await;
+        }
+    }
+
     // ---- main loop -------------------------------------------------------
 
     async fn run(&mut self) -> Result<()> {
@@ -1829,7 +1871,11 @@ impl Sup {
                     .await
                     .context("spawn goals agent")?;
                 self.record_spawned(&sp.id, &sp.ty, None, "goals")?;
+                let goals_id = sp.id.clone();
                 self.goals_id = Some(sp.id);
+                // Queued operator grant: let the goals agent benefit too, but keep the grant
+                // pending so the planner spawned after it receives it as well.
+                self.apply_pending_grant_to(&goals_id, false).await;
             } else {
                 let prompt = build_planner_prompt(&self.state, &run, &agents_goals(&self.state, &self.run_id))?;
                 let sp = self
@@ -1838,11 +1884,14 @@ impl Sup {
                     .await
                     .context("spawn planner agent")?;
                 self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
+                let planner_id = sp.id.clone();
                 self.planner_id = Some(sp.id);
+                self.apply_pending_grant_to(&planner_id, true).await;
                 self.mark_running()?;
             }
         } else if self.planner_id.is_some() {
             self.mark_running()?;
+            self.apply_pending_grant_to_planner().await;
         }
 
         let mut agents: Vec<AgentSummary>;
@@ -1964,7 +2013,9 @@ impl Sup {
                             .await
                             .context("spawn planner agent")?;
                         self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
+                        let planner_id = sp.id.clone();
                         self.planner_id = Some(sp.id);
+                        self.apply_pending_grant_to(&planner_id, true).await;
                         if let Some(mut row) = self.state.db.get_subnet_agent(&g.id)? {
                             // Remember the goals agent's report in the run summary? kept on the row.
                             row.report = row.report.or(extract_final_report(&self.hub.transcript_value(&g.id, true).await.unwrap_or(Value::Null)));
@@ -1986,7 +2037,9 @@ impl Sup {
                             .await
                             .context("spawn goals agent")?;
                         self.record_spawned(&sp.id, &sp.ty, None, "goals")?;
+                        let goals_id = sp.id.clone();
                         self.goals_id = Some(sp.id);
+                        self.apply_pending_grant_to(&goals_id, false).await;
                         tokio::time::sleep(self.poll).await;
                         continue;
                     }
@@ -2026,6 +2079,8 @@ impl Sup {
 
             self.fetch_idle_reports(&agents).await;
             let _ = self.sync_run_usage(&agents);
+            // A pending operator token grant is applied to the planner once it exists.
+            self.apply_pending_grant_to_planner().await;
 
             if planner.phase == "failed" {
                 let reason = format!(
@@ -2068,6 +2123,24 @@ impl Sup {
             // Wrap-up phase: once the grace window passes (or the tree settles)
             // cancel the tree and fail the run with the budget reason.
             if let Some(w) = self.wrapup.clone() {
+                // An operator token top-up can lift a token-budget overrun while wrap-up is in
+                // its grace window: if the overrun is gone, cancel wrap-up and keep working.
+                if w.reason.to_ascii_lowercase().contains("token budget") {
+                    let fresh = self.run_row()?;
+                    if self.budget_exceeded(&agents, &fresh).is_none() {
+                        self.wrapup = None;
+                        let _ = self.state.agent_event(
+                            &planner.id,
+                            &self.run_id,
+                            "note",
+                            "token top-up detected; wrap-up cancelled",
+                            json!({"reason": w.reason, "token_budget": fresh.token_budget}),
+                        );
+                        tracing::info!(run = %self.run_id, token_budget = fresh.token_budget, "token top-up cancelled wrap-up");
+                        tokio::time::sleep(self.poll).await;
+                        continue;
+                    }
+                }
                 let settled = all_settled || planner.is_idle();
                 if settled || w.sent_at.elapsed() >= wrapup_grace() {
                     let reason = w.reason.clone();
@@ -2874,6 +2947,8 @@ pub async fn fork(state: &Arc<AppState>, run_id: &str) -> Result<Run> {
         max_rounds: src.max_rounds,
         max_agents: src.max_agents,
         asset_ids: src.asset_ids.clone(),
+        // A fork starts without any queued operator token grant.
+        token_grant_pending: 0,
     };
     state.db.save_run(&new_run)?;
 

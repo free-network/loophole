@@ -43,6 +43,8 @@ pub enum StepKind {
     ChildReport,
     Pause,
     Resume,
+    /// The operator topped up the agent's token budget.
+    BudgetAdded,
     Cancel,
     Superseded,
     /// The node died (or was reassigned): what was in flight is gone.
@@ -314,6 +316,13 @@ impl Folder {
             Event::Resumed => {
                 (StepKind::Resume, "resume".into(), "resumed".into(), head("resumed"), digest(&["resumed"]))
             }
+            Event::BudgetAdded { tokens } => (
+                StepKind::BudgetAdded,
+                "budget_added".into(),
+                format!("token budget topped up (+{tokens})"),
+                head(&format!("+{tokens} tokens")),
+                digest(&["budget_added", &tokens.to_string()]),
+            ),
             Event::Cancelled => {
                 (StepKind::Cancel, "cancel".into(), "cancelled".into(), head("cancelled"), digest(&["cancelled"]))
             }

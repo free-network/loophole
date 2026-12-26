@@ -25,3 +25,27 @@ patches). The snapshot is copied as-is; do not pull upstream changes into it in 
 Provenance: snapshot taken 2026-12-26 from the local checkout at commit `410d98f` (dirty tree);
 the manifest hash is in `vendor/subagent-net/SNAPSHOT.sha256` (generated over the vendored
 sources). Keep this directory frozen; add separate snapshots for upgrades.
+
+## Local changes on top of the snapshot (operator token grants)
+
+One feature was added to the vendored runtime for the workbench's **"Add tokens to this run"**
+flow (the rest of the snapshot stays as taken):
+
+- `Event::BudgetAdded { tokens }` (`crates/core/src/agent.rs`): adds `tokens` to the agent's
+  `budget.max_tokens` (an unlimited budget stays unlimited). It is a normal log event, so
+  replicas, snapshots and reloads fold the same top-up; `StepKind::BudgetAdded` renders it in
+  event timelines (`crates/core/src/replay.rs`). A failed agent is not resumed by the event
+  itself — `resume` continues it with the larger budget.
+- `Op::AddBudget { id, tokens }` (`crates/core/src/proto.rs`) and the hub op
+  `add_budget` → `POST /v1/agents/{id}/budget` (`crates/subnet/src/api.rs`,
+  `crates/subnet/src/hub/mod.rs`). Operators (non-agent callers) may top up an agent; agents
+  cannot change budgets; `tokens` must be positive.
+- Tests: `agent::tests::budget_top_up_extends_remaining_replays_and_does_not_auto_resume`
+  (`subnet-core`) and `add_budget_tops_up_an_agent_and_reaches_the_node` /
+  `add_budget_is_a_noop_on_an_unlimited_budget` (`subnet` `tests/hub.rs`; run with
+  `SUBNET_TEST_DB=sqlite`).
+
+The workbench calls this from `POST /api/runs/:id/tokens` (`src/subnet/mod.rs`
+`grant_run_tokens`): an active run's planner is topped up in place; a run that failed on its
+token budget is resumed with a fresh planner carrying the grant via `Run.token_grant_pending`.
+

@@ -794,6 +794,43 @@ fn unlimited_budget_has_no_remaining() {
 }
 
 #[test]
+fn budget_top_up_extends_remaining_replays_and_does_not_auto_resume() {
+    // A top-up extends max_tokens and the remaining budget; replaying the log from
+    // the creation spec (a replica or a reload) reaches the same state.
+    let origin = Spec { budget: Budget { max_tokens: Some(100), ..Default::default() }, ..spec() };
+    let mut h = H::new(origin.clone());
+    h.ev(Event::BudgetAdded { tokens: 50 });
+    assert_eq!(h.a.spec.budget.max_tokens, Some(150));
+    assert_eq!(h.a.remaining_tokens(), Some(150));
+    let replayed = Agent::replay(h.a.id, origin, &h.log);
+    assert_eq!(replayed, h.a, "replay from the creation spec folds the top-up once");
+    // An unlimited budget has nothing to top up.
+    let mut u = H::new(spec());
+    u.ev(Event::BudgetAdded { tokens: 50 });
+    assert_eq!(u.a.spec.budget.max_tokens, None);
+    // A failed agent is not resumed by a top-up alone: resume continues it with the
+    // new budget (no immediate second budget failure).
+    let origin = Spec { budget: Budget { max_tokens: Some(10), ..Default::default() }, ..spec() };
+    let mut f = H::new(origin.clone());
+    f.user("x");
+    f.ev(Event::LlmDelta {
+        delta: Delta { usage: Some(Usage { prompt_tokens: 8, completion_tokens: 4, ..Default::default() }), ..Default::default() },
+    });
+    f.call(0, "c1", "a", "{}");
+    f.done();
+    let _ = f.result("c1", "r");
+    assert!(matches!(f.a.phase, Phase::Failed { .. }), "over budget fails the turn");
+    f.ev(Event::BudgetAdded { tokens: 1000 });
+    assert!(matches!(f.a.phase, Phase::Failed { .. }), "top-up alone does not auto-resume");
+    let fx = f.resume();
+    assert!(fx.iter().any(|e| matches!(e, Effect::CallLlm)), "resume continues with the new budget: {fx:?}");
+    assert!(!matches!(f.a.phase, Phase::Failed { .. }));
+    let replayed = Agent::replay(f.a.id, origin, &f.log);
+    assert_eq!(replayed.spec.budget.max_tokens, Some(1010));
+    assert_eq!(replayed, f.a);
+}
+
+#[test]
 fn events_roundtrip_through_json() {
     let evs = vec![
         Event::Inbox { from: Addr::Client("c".into()), content: "x".into(), reply: true },

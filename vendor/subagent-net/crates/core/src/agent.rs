@@ -297,6 +297,12 @@ pub enum Event {
         mode: PauseMode,
     },
     Resumed,
+    /// The agent's token budget was topped up: add `tokens` to its `max_tokens`
+    /// (an unlimited budget stays unlimited). An operator grant; the agent's
+    /// state and transcript are kept.
+    BudgetAdded {
+        tokens: u64,
+    },
     Cancelled,
     /// Moved to a new agent (an upgrade): it stops like a cancel, but
     /// reports nothing, since its work goes on in `by`.
@@ -1686,6 +1692,13 @@ impl Agent {
                 }
                 self.rerequest_approvals(&mut fx);
                 self.advance(&mut fx);
+            }
+            Event::BudgetAdded { tokens } => {
+                // A top-up extends the budget (never shortens it); an unlimited
+                // budget stays unlimited. Resume/advance is the caller's call.
+                if let Some(max) = self.spec.budget.max_tokens.as_mut() {
+                    *max = max.saturating_add(*tokens);
+                }
             }
             Event::Recovered => fx = self.recover(),
             Event::ToolsLoaded { names } => {

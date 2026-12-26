@@ -136,6 +136,7 @@ read-only.
 | POST | `/api/runs/:id/cancel` | — | `RunActionResponse` |
 | POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
 | POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
+| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, pending_grant, resumed, revive_note, status, warnings, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -157,6 +158,38 @@ read-only.
 | POST | `/api/agent-hooks/pre-tool` | subagent-net hook body (bearer `LOOPHOLE_AGENT_HOOK_TOKEN`) | policy `Outcome` |
 | GET | `/api/agent/tools?role=control\|tools` | bearer `LOOPHOLE_AGENT_MCP_TOKEN` | `{ role, tools }` |
 | POST | `/api/agent/tool` | `{ role, name, arguments, meta }` (bearer MCP token) | MCP tool result |
+
+**Token grants ("Add tokens to this run")** — `POST /api/runs/:id/tokens {tokens}` (UI: the
+**Add tokens** button on a run, presets +5M / +10M / +15M or a custom amount in millions; single
+grant limit 1,000,000,000 tokens):
+- A capped `run.token_budget` grows by `tokens` from `max(token_budget, tokens_used)` (saturating
+  at `u32::MAX`): an active run keeps its unused headroom plus the grant, and a run that overshot
+  its old cap when it failed gets the full grant as new headroom from what it already used.
+  An unlimited budget (`0` = no run-level cap) stays unlimited and the grant is carried by the
+  agent tree instead.
+- **Active autonomous run**: the live planner's `max_tokens` is topped up in place via the hub's
+  `POST /v1/agents/:id/budget` (`add_budget`; recorded as a `BudgetAdded` event, so it survives
+  reloads); workers spawned afterwards carve their budgets from the planner's larger remaining
+  budget. If the planner has already failed, the request waits briefly for the supervisor to mark
+  the run failed and then resumes it as below. If the run-level budget overrun had already started
+  the supervisor's wrap-up grace window, the top-up cancels wrap-up and the run continues.
+- **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
+  exhausted`, `token budget exhausted (N used or reserved for children)`). It is reset to
+  `running` (error/finished_at cleared, summary notes the grant) and a **fresh planner** is spawned
+  with `8M + tokens` (the HCL default plus the grant, applied through `run.token_grant_pending`,
+  which the supervisor consumes); existing goals, facts, findings, assets and workspace are kept.
+  Intents left `pending`/`running` by the cancelled attempt are closed on resume (`skipped`/
+  `failed`, reason `interrupted: run resumed by operator token grant … re-plan if still needed`)
+  — their workers are gone — so the fresh planner starts from a clean plan and the supervisor
+  does not keep re-prompting for stale open intents. A token grant does **not** revive runs that
+  failed on tool calls, wall clock or agent
+  count, nor failed vector runs or completed/cancelled runs — the endpoint returns `400` with the
+  reason. Warnings are returned when another hard cap (`max_tool_calls`, `max_agents`,
+  `max_wall_secs`) is also exhausted and the resumed run is likely to stop again.
+- `agent_grant` reports the directly topped-up agent (`agent_id`, `role`, `budget_before`,
+  `budget_after`, `unlimited`); `pending_grant` is the amount queued for the next planner; the
+  response also emits a `run` SSE event with `action: "tokens_added"` (shown in the event feed as
+  **Tokens added**). An active vector run only gets its run-level budget raised (no agent tree).
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`
