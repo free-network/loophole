@@ -32,7 +32,7 @@ host target); see [`docs/ADVISORIES.md`](ADVISORIES.md). Plus 7 workflow skills.
 | `radica-feed-legacy-profile` | control | FDA-R-04 `control.feed-legacy-profile` | Negative control: `enc_pub` is signed in `profile/v3`; historical `v2` rejected; stale doc comment. |
 | `freenet-host-trust` | host | FDA-H-01..H-09 (advisories, catalog-only) | Host write state machine, first-install asymmetry, StateAndDelta drop, coalescing, dedup/anti-entropy, update_validates, related state, init queue, ordering, web boundary. Documented as versioned advisories in `docs/ADVISORIES.md`; not executable findings. |
 | `freenet-contract-recon` | recon | FDA-N-01/N-03/N-04/N-05 | Contract identification, thread merge parity, update-seq control, blob immutability, web signature/version controls. |
-| `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; disk and port hygiene; never 7509. |
+| `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; resize a running network after creation (gateways/peers, instance state preserved); disk and port hygiene; never 7509. |
 | `freenet-contract-state-engineering` | workflow | — | Params/key derivations, canonical CBOR/JSON layouts, post ids, signatures, PoW, harnesses and manual updates. |
 | `freenet-vector-catalog` | workflow | — | Catalog map (30 vectors, 21 executable), classes/flags, coverage audit, how to add/change vectors and skills. |
 | `loophole-pipeline-usage` | workflow | — | Runs, intents, agents, events, deterministic/LLM planning, pause/resume/cancel/fork, budgets, reports. |

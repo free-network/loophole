@@ -10,6 +10,7 @@ use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -310,6 +311,226 @@ pub async fn import_instance(
         "imported contract instance"
     );
     Ok(instance)
+}
+
+/// Captured state of one imported instance, used to re-materialize it after a testnet resize.
+#[derive(Debug, Clone)]
+pub struct InstanceSnapshot {
+    /// Local instance record id (`inst_...`).
+    pub id: String,
+    pub name: String,
+    pub instance_id_b58: String,
+    pub artifact_id: String,
+    pub wasm: Vec<u8>,
+    pub params: Vec<u8>,
+    pub state: Vec<u8>,
+    /// `live` when read from an old node, `artifact-default` when no node served it.
+    pub state_source: String,
+    pub fetched_from_node: Option<usize>,
+}
+
+/// Capture the current state of every instance imported on `testnet_id` from the live nodes.
+///
+/// Read-only: connects to the old nodes and GETs each instance, preferring nodes recorded as
+/// hosting it. A stale record that no node serves falls back to the artifact's initial state so
+/// the instance can still be re-materialized after a resize.
+pub async fn snapshot_testnet_instances(
+    state: &Arc<AppState>,
+    testnet_id: &str,
+) -> Result<Vec<InstanceSnapshot>> {
+    let testnet = state.require_testnet(testnet_id)?;
+    let instances = state.db.list_instances_for_testnet(testnet_id)?;
+    let mut snapshots = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let artifact = resolve_artifact(state, &inst.artifact_id).with_context(|| {
+            format!(
+                "resolve artifact {} for instance {} during resize",
+                inst.artifact_id, inst.id
+            )
+        })?;
+        let (wasm, params, initial_state) =
+            load_artifact_parts(state, &artifact, Some(&inst.params_hex), None)?;
+        // Prefer nodes recorded as hosting this instance, then any other alive node.
+        let mut order: Vec<&NodeInfo> = testnet.nodes.iter().filter(|n| n.alive).collect();
+        order.sort_by_key(|n| if n.hosted.contains(&inst.id) { 0 } else { 1 });
+        let mut captured: Option<(Vec<u8>, usize)> = None;
+        let mut failures: Vec<String> = Vec::new();
+        for node in order {
+            match WsClient::connect(&node.ws_url).await {
+                Ok(mut client) => match client.get_by_instance(&inst.instance_id_b58, BIG_TIMEOUT).await {
+                    reply if reply.is_get_ok() => {
+                        if let Some(bytes) = reply.state {
+                            captured = Some((bytes, node.index));
+                            break;
+                        }
+                        failures.push(format!("node {}: GET ok but returned no state", node.index));
+                    }
+                    reply => failures.push(format!("node {}: {}", node.index, reply.error_text())),
+                },
+                Err(e) => failures.push(format!("node {}: {e:#}", node.index)),
+            }
+        }
+        let (state_bytes, state_source, fetched_from_node) = match captured {
+            Some((bytes, idx)) => (bytes, "live".to_string(), Some(idx)),
+            None => {
+                tracing::warn!(
+                    instance = %inst.id,
+                    testnet = %testnet_id,
+                    errors = %failures.join("; "),
+                    "could not read live state while snapshotting instance; using artifact initial state"
+                );
+                (initial_state, "artifact-default".to_string(), None)
+            }
+        };
+        snapshots.push(InstanceSnapshot {
+            id: inst.id,
+            name: inst.name,
+            instance_id_b58: inst.instance_id_b58,
+            artifact_id: inst.artifact_id,
+            wasm,
+            params,
+            state: state_bytes,
+            state_source,
+            fetched_from_node,
+        });
+    }
+    Ok(snapshots)
+}
+
+/// Re-materialize snapshotted instances onto a freshly built testnet.
+///
+/// Each snapshot is PUT with its captured state on every new node and verified with a GET;
+/// instance records, `NodeInfo.hosted` lists, graph edges and events are updated in place so the
+/// existing `inst_*` records (referenced by findings/evidence) stay valid.
+pub async fn rematerialize_instances(
+    state: &Arc<AppState>,
+    testnet: &Testnet,
+    snapshots: Vec<InstanceSnapshot>,
+) -> Result<Vec<Value>> {
+    let mut summary: Vec<Value> = Vec::new();
+    let mut imported_by_node: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for snap in snapshots {
+        let mut per_node: Vec<Value> = Vec::new();
+        let mut imported_nodes: Vec<usize> = Vec::new();
+        let mut hosted_nodes: Vec<usize> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut state_hash: Option<String> = None;
+        let mut state_len: Option<usize> = None;
+        for node in &testnet.nodes {
+            match WsClient::connect(&node.ws_url).await {
+                Ok(mut client) => {
+                    let put = client.put(&snap.wasm, &snap.params, &snap.state, BIG_TIMEOUT).await;
+                    let get = if put.is_put_ok() {
+                        client.get(&snap.wasm, &snap.params, BIG_TIMEOUT).await
+                    } else {
+                        Reply::default()
+                    };
+                    let hosted = put.is_put_ok() && get.is_get_ok();
+                    if put.is_put_ok() {
+                        imported_nodes.push(node.index);
+                    } else {
+                        failures.push(format!(
+                            "node {}: PUT failed: {}",
+                            node.index,
+                            put.error.clone().unwrap_or_else(|| "no PUT response".into())
+                        ));
+                    }
+                    if hosted {
+                        hosted_nodes.push(node.index);
+                    } else if put.is_put_ok() {
+                        failures.push(format!(
+                            "node {}: GET after PUT failed: {}",
+                            node.index,
+                            get.error.clone().unwrap_or_else(|| "no GET response".into())
+                        ));
+                    }
+                    if let Some(bytes) = &get.state {
+                        if state_hash.is_none() {
+                            state_hash = Some(ws::blake3_hex(bytes));
+                            state_len = Some(bytes.len());
+                        }
+                    }
+                    per_node.push(json!({
+                        "node": node.index,
+                        "ws_url": node.ws_url,
+                        "hosted": hosted,
+                        "put": reply_brief(&put),
+                        "get": reply_brief(&get),
+                    }));
+                }
+                Err(e) => {
+                    failures.push(format!("node {}: connect failed: {e:#}", node.index));
+                    per_node.push(json!({
+                        "node": node.index,
+                        "ws_url": node.ws_url,
+                        "hosted": false,
+                        "error": format!("{e:#}"),
+                    }));
+                }
+            }
+        }
+        let ok = !imported_nodes.is_empty();
+        let all_nodes_hosted = hosted_nodes.len() == testnet.nodes.len() && !testnet.nodes.is_empty();
+        if let Some(mut inst) = state.db.get_instance(&snap.id)? {
+            inst.metadata["resized_at"] = json!(now_iso());
+            inst.metadata["resize_state_source"] = json!(snap.state_source);
+            if let Some(idx) = snap.fetched_from_node {
+                inst.metadata["resize_state_from_node"] = json!(idx);
+            }
+            inst.metadata["per_node"] = json!(per_node);
+            if ok {
+                inst.imported_nodes = imported_nodes.clone();
+                inst.state_hash = state_hash.clone();
+                inst.state_len = state_len;
+                inst.metadata["hosted_nodes"] = json!(hosted_nodes);
+                inst.metadata["imported_nodes"] = json!(imported_nodes);
+                if let Some(meta) = inst.metadata.as_object_mut() {
+                    meta.remove("resize_error");
+                }
+                for idx in &hosted_nodes {
+                    imported_by_node.entry(*idx).or_default().push(inst.id.clone());
+                }
+                for idx in &imported_nodes {
+                    let nid = format!("node:{}:{}", testnet.id, idx);
+                    let _ = state.ensure_graph_node(&nid, None, "node", &format!("node-{idx}"), json!({}));
+                    let _ = state.add_graph_edge(None, &format!("instance:{}", inst.id), &nid, "hosted_on");
+                }
+                state.db.save_instance(&inst)?;
+                state.emit(
+                    "instance",
+                    None,
+                    None,
+                    json!({"action": "rematerialized", "instance": inst, "testnet_id": testnet.id}),
+                );
+            } else {
+                // Nothing could be imported on the new nodes: reflect reality and keep the
+                // failure detail on the instance for diagnostics.
+                inst.imported_nodes = Vec::new();
+                inst.metadata["resize_error"] = json!(failures.join("; "));
+                state.db.save_instance(&inst)?;
+            }
+        }
+        summary.push(json!({
+            "instance_id": snap.id,
+            "name": snap.name,
+            "ok": ok,
+            "all_nodes_hosted": all_nodes_hosted,
+            "imported_nodes": imported_nodes,
+            "hosted_nodes": hosted_nodes,
+            "state_source": snap.state_source,
+            "state_hash": state_hash,
+            "state_len": state_len,
+            "failures": failures,
+        }));
+    }
+    // Refresh the hosted lists on the new testnet record.
+    if let Some(mut tn) = state.db.get_testnet(&testnet.id)? {
+        for n in &mut tn.nodes {
+            n.hosted = imported_by_node.get(&n.index).cloned().unwrap_or_default();
+        }
+        state.db.save_testnet(&tn)?;
+    }
+    Ok(summary)
 }
 
 /// GET the current state of an imported instance from a selected node (default node 0).

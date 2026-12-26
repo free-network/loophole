@@ -719,6 +719,16 @@ pub struct StartTestnetRequest {
     pub binary: Option<String>,
 }
 
+/// Change the size of an existing testnet. The testnet record (id, name) is kept; the network is
+/// re-provisioned with the requested gateways/peers and imported instances are re-materialized.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResizeTestnetRequest {
+    #[serde(default)]
+    pub gateways: Option<usize>,
+    #[serde(default)]
+    pub peers: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ImportContractRequest {
     pub artifact_id: String,

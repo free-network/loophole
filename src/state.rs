@@ -6,7 +6,7 @@ use crate::db::Db;
 use crate::model::*;
 use anyhow::{anyhow, Context, Result};
 use freenet_test_network::TestNetwork;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -56,6 +56,9 @@ pub struct AppState {
     seq: AtomicU64,
     pub started_at: Instant,
     pub testnets: TokioMutex<HashMap<String, LiveTestnet>>,
+    /// Testnet ids currently being re-provisioned by a resize; stop/resize requests for them are
+    /// rejected while the resize is in flight.
+    pub resizing: Mutex<HashSet<String>>,
     pub controls: Mutex<HashMap<String, Arc<RunControl>>>,
     pub http: reqwest::Client,
     /// Guards one-time bootstrap (preset artifacts + demo findings).
@@ -78,6 +81,7 @@ impl AppState {
             seq: AtomicU64::new(0),
             started_at: Instant::now(),
             testnets: TokioMutex::new(HashMap::new()),
+            resizing: Mutex::new(HashSet::new()),
             controls: Mutex::new(HashMap::new()),
             http,
             bootstrap_lock: TokioMutex::new(()),

@@ -1440,6 +1440,13 @@ a.cov-card:hover { border-color: var(--cyan-border); background: var(--surface-f
 .tn-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; font-family: var(--font-mono); font-size: 10px; color: var(--muted); letter-spacing: 0.01em; }
 .tn-meta .sep { color: var(--dim); }
 .tn-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rs-preview { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: color-mix(in srgb, var(--surface-base) 55%, transparent); font-size: 12px; color: var(--text-2); line-height: 1.45; }
+.rs-preview .ic { width: 14px; height: 14px; color: var(--muted); flex: none; }
+.rs-preview strong { color: var(--text); font-weight: 650; }
+.rs-preview.is-changed { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.rs-preview.is-changed .ic { color: var(--cyan-2); }
+.rs-preview.is-invalid { border-color: var(--red-border); background: color-mix(in srgb, var(--red) 7%, transparent); color: var(--red-2); }
+.rs-preview.is-invalid .ic { color: var(--red-2); }
 .tn-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-bottom: 14px; }
 .tn-stat { padding: 9px 11px; border-radius: 10px; background: color-mix(in srgb, var(--surface-base) 55%, transparent); border: 1px solid var(--line); min-width: 0; }
 .tn-stat-label { font-family: var(--font-mono); font-size: 8.5px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--dim); margin-bottom: 4px; }

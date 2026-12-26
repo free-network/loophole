@@ -1871,6 +1871,8 @@ function eventPresentation(ev) {
     const action = String(d.action || t.status || 'updated');
     let text;
     if (action === 'running') text = `${t.name || t.id || 'testnet'} — running${d.alive_nodes != null ? ` · ${d.alive_nodes} node(s) alive` : ''}`;
+    else if (action === 'resizing') text = `${t.name || t.id || 'testnet'} — resizing from ${asObject(d.from).gateways ?? '?'} gateway(s) / ${asObject(d.from).peers ?? '?'} peer(s) to ${asObject(d.to).gateways ?? t.gateways} / ${asObject(d.to).peers ?? t.peers}`;
+    else if (action === 'resized') text = `${t.name || t.id || 'testnet'} — resized to ${t.gateways} gateway(s) / ${t.peers} peer(s)`;
     else if (action === 'failed') text = `${t.name || t.id || 'testnet'} — failed${t.error ? ': ' + String(t.error).slice(0, 90) : ''}`;
     else if (action === 'instance_imported') text = `${t.name || t.id || 'testnet'} — instance imported${d.instance && d.instance.name ? ': ' + d.instance.name : ''}`;
     else text = `${t.name || t.id || 'testnet'} — ${action}`;
@@ -2054,10 +2056,18 @@ function maybeToastForEvent(ev) {
     const tid = t.id || ev.run_id;
     const status = t.status || d.action;
     if (!tid || !status) return;
-    const key = `tn:${tid}:${status}`;
+    // `resized` shares status=running with the generic `running` event; give it its own key so
+    // the resize toast is not swallowed by the already-notified running event.
+    const actionTag = d.action === 'resized' || d.action === 'resizing' ? `:${d.action}` : '';
+    const key = `tn:${tid}:${status}${actionTag}`;
     if (state.sse.notified.has(key)) return;
     state.sse.notified.add(key);
     if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+    if (d.action === 'resized') {
+      const count = safeArray(t.nodes).length;
+      toast({ type: 'success', title: 'Testnet resized', message: `${t.name || tid} — ${t.gateways} gateway${Number(t.gateways) === 1 ? '' : 's'} + ${t.peers} peer${Number(t.peers) === 1 ? '' : 's'} · ${count} node${count === 1 ? '' : 's'} live`, href: '#/testnet', timeout: 6500 });
+      return;
+    }
     if (status === 'running' && d.action !== 'instance_imported') {
       const count = safeArray(t.nodes).length || (d.alive_nodes != null ? Number(d.alive_nodes) : 0) || (Number(t.gateways) || 0) + (Number(t.peers) || 0);
       toast({ type: 'success', title: 'Testnet online', message: `${t.name || tid} — ${count} node${count === 1 ? '' : 's'} ready`, href: '#/testnet', timeout: 5000 });
@@ -2648,6 +2658,7 @@ async function pageTestnet(view, token) {
         <div class="tn-title"><div class="tn-icon">${icon('network')}</div><div><div class="tn-name">${esc(t.name || 'testnet')} ${testnetStatusPill(t.status)}</div><div class="tn-meta"><span>${esc(t.id)}</span><span class="sep">·</span><span>${esc(t.gateways)} gateway${t.gateways === 1 ? '' : 's'} / ${esc(t.peers)} peer${t.peers === 1 ? '' : 's'}</span><span class="sep">·</span><span>created ${esc(timeAgo(t.created_at))}</span></div></div></div>
         <div class="tn-actions">
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="import" data-tn-id="${esc(t.id)}">${icon('upload')} Import contract</button>
+          ${t.status === 'running' ? `<button class="btn btn-sm btn-secondary" type="button" data-tn-action="resize" data-tn-id="${esc(t.id)}">${icon('sliders')} Resize</button>` : ''}
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="smoke" data-tn-id="${esc(t.id)}">${icon('wifi')} Smoke test</button>
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="logs" data-tn-id="${esc(t.id)}">${icon('terminal')} Logs</button>
           <button class="btn btn-sm ${isActive ? 'btn-danger-ghost' : 'btn-secondary'}" type="button" data-tn-action="stop" data-tn-id="${esc(t.id)}">${icon(isActive ? 'stop' : 'trash')} ${isActive ? 'Stop' : 'Remove'}</button>
@@ -2788,6 +2799,91 @@ async function pageTestnet(view, token) {
     });
   }
 
+  // ---- resize (post-creation network size change) ----
+  function openResizeModal(tn) {
+    const nodes = safeArray(tn.nodes);
+    const currentGateways = Number(tn.gateways) || 1;
+    const currentPeers = Number(tn.peers) || 0;
+    const currentNodes = nodes.length || currentGateways + currentPeers;
+    const running = tn.status === 'running';
+    const instances = data.instances.filter((i) => i.testnet_id === tn.id);
+    const totalWords = (g, p) => `${g} gateway${g === 1 ? '' : 's'} + ${p} peer${p === 1 ? '' : 's'} = ${g + p} node${g + p === 1 ? '' : 's'}`;
+    openModal({
+      kicker: 'RESIZE TESTNET',
+      title: `Resize "${tn.name || tn.id}"`,
+      subtitle: `Currently ${totalWords(currentGateways, currentPeers)} on loopback`,
+      size: 'md',
+      body: `<form id="resize-form" class="stack-sm" novalidate>
+        <div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">Resizing re-provisions this network</span>Every current node process is stopped and replaced with a fresh topology (new run root and WebSocket ports). ${instances.length ? `The <strong>${instances.length}</strong> imported instance${instances.length === 1 ? '' : 's'} will be re-materialized with the state captured from the current nodes.` : 'There are no imported instances to re-materialize.'} Findings, evidence and run history stay in the workspace; the testnet ID, name and binary are kept.</div></div>
+        ${running ? '' : `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Testnet is not running</span>Only a running testnet can be resized. Spawn a new network with the size you want instead.</div></div>`}
+        <div class="form-grid">
+          <div class="field"><label class="field-label" for="rs-gateways">Gateways</label><input class="input" id="rs-gateways" name="gateways" type="number" min="1" max="5" step="1" value="${currentGateways}" autocomplete="off"><div class="hint">1–5. A second gateway needs at least one peer to connect them.</div></div>
+          <div class="field"><label class="field-label" for="rs-peers">Peers</label><input class="input" id="rs-peers" name="peers" type="number" min="0" max="12" step="1" value="${currentPeers}" autocomplete="off"><div class="hint">0–12. Peers dial every gateway and add replicas.</div></div>
+          <div class="span-2" id="rs-preview"></div>
+          <div class="span-2" id="rs-error" hidden></div>
+        </div>
+        <div class="hint">${icon('info')} A running Freenet testnet's topology is fixed at boot, so a size change restarts the network with the new topology. Node indices restart from #0; old node data dirs remain under the previous run root.</div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Resizing can take a few seconds while nodes boot.</span><button class="btn btn-secondary" type="button" data-rs-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="resize-form" id="rs-submit">${icon('sliders')} Resize network</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#resize-form');
+        const errBox = m.el.querySelector('#rs-error');
+        const preview = m.el.querySelector('#rs-preview');
+        const gEl = m.el.querySelector('#rs-gateways');
+        const pEl = m.el.querySelector('#rs-peers');
+        const submitBtn = m.el.querySelector('#rs-submit');
+        const read = () => ({ g: Number(gEl.value), p: Number(pEl.value) });
+        const valid = (g, p) => Number.isFinite(g) && Number.isInteger(g) && g >= 1 && g <= 5 && Number.isFinite(p) && Number.isInteger(p) && p >= 0 && p <= 12;
+        const topologyOk = (g, p) => !(g > 1 && p === 0);
+        const updatePreview = () => {
+          const { g, p } = read();
+          if (!valid(g, p)) {
+            preview.innerHTML = `<div class="rs-preview is-invalid">${icon('alert')} <span>Gateways must be a whole number 1–5 and peers 0–12.</span></div>`;
+            submitBtn.disabled = true;
+            return;
+          }
+          if (!topologyOk(g, p)) {
+            preview.innerHTML = `<div class="rs-preview is-invalid">${icon('alert')} <span>A network with ${g} gateways needs at least one peer to connect the gateways.</span></div>`;
+            submitBtn.disabled = true;
+            return;
+          }
+          const changed = g !== currentGateways || p !== currentPeers;
+          const total = g + p;
+          preview.innerHTML = `<div class="rs-preview ${changed ? 'is-changed' : ''}">${icon('network')} <span>New size: <strong>${g} gateway${g === 1 ? '' : 's'} + ${p} peer${p === 1 ? '' : 's'}</strong> = ${total} node${total === 1 ? '' : 's'}${changed ? ` <span class="muted">(was ${currentNodes} node${currentNodes === 1 ? '' : 's'})</span>` : ' <span class="muted">— unchanged</span>'}</span></div>`;
+          submitBtn.disabled = !changed || !running;
+        };
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Resize failed</span>${esc(msg)}</div></div>`; };
+        gEl.addEventListener('input', updatePreview);
+        pEl.addEventListener('input', updatePreview);
+        updatePreview();
+        m.el.querySelector('[data-rs-cancel]').addEventListener('click', () => m.close());
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          const { g, p } = read();
+          if (!valid(g, p)) { showErr('Gateways must be a whole number 1–5 and peers 0–12.'); return; }
+          if (!topologyOk(g, p)) { showErr('A network with more than one gateway needs at least one peer to connect the gateways.'); return; }
+          if (g === currentGateways && p === currentPeers) { showErr('Choose a different size — the testnet is already that size.'); return; }
+          m.setClosable(false);
+          await withBusy(submitBtn, 'Resizing network…', async () => {
+            try {
+              const updated = await api.post(`/api/testnets/${enc(tn.id)}/resize`, { gateways: g, peers: p });
+              const count = safeArray(updated && updated.nodes).length || (g + p);
+              toast({ type: 'success', title: 'Testnet resized', message: `${updated.name || tn.id} — ${g} gateway${g === 1 ? '' : 's'} + ${p} peer${p === 1 ? '' : 's'} · ${count} node${count === 1 ? '' : 's'} ready`, timeout: 6500 });
+              m.close();
+              await load();
+              refreshShell();
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Resize failed');
+              await load();
+            }
+          });
+        });
+      },
+    });
+  }
+
   // ---- smoke test ----
   async function runSmokeTest(tn) {
     const modal = openModal({
@@ -2917,6 +3013,7 @@ async function pageTestnet(view, token) {
     const binary = q('#tn-binary').value.trim();
     if (!Number.isFinite(gateways) || gateways < 1 || gateways > 5 || !Number.isInteger(gateways)) { showStartError('Gateways must be a whole number between 1 and 5.'); return; }
     if (!Number.isFinite(peers) || peers < 0 || peers > 12 || !Number.isInteger(peers)) { showStartError('Peers must be a whole number between 0 and 12.'); return; }
+    if (gateways > 1 && peers === 0) { showStartError('A network with more than one gateway needs at least one peer to connect the gateways.'); return; }
     const body = { gateways, peers };
     if (name) body.name = name;
     if (binary) body.binary = binary;
@@ -2944,6 +3041,7 @@ async function pageTestnet(view, token) {
     if (btn.hasAttribute('data-tn-logs')) { openLogsDrawer(tn, Number(btn.getAttribute('data-tn-node')) || 0); return; }
     const action = btn.getAttribute('data-tn-action');
     if (action === 'import') openImportModal(tn.id);
+    else if (action === 'resize') openResizeModal(tn);
     else if (action === 'smoke') runSmokeTest(tn);
     else if (action === 'logs') openLogsDrawer(tn, 0);
     else if (action === 'stop') stopTestnet(tn, btn);

@@ -4,7 +4,7 @@ description: "Invoke this skill when starting, verifying, importing into, or tea
 category: workflow
 tags: [testnet, harness, freenet, import, operations, isolation, disk]
 vector_ids: []
-version: "1.0.0"
+version: "1.1.0"
 updated_at: 2026-12-26
 ---
 
@@ -18,6 +18,7 @@ network node. Start here before any attack skill.
 
 - You need a clean 1-gateway + 2-peer network to prove or retest a vector.
 - You must import a Calliope or Radica artifact and verify every node hosts it.
+- You need to change an existing testnet's size (add/remove peers or reshape gateways) after creation.
 - A testnet is stuck in `starting`/`failed`, a node is dead, or an import response looks wrong.
 - You are about to run a destructive vector and need to confirm isolation, disk headroom and node counts.
 
@@ -68,6 +69,50 @@ curl -s -X POST $BASE/api/testnets/$TN/smoke | jq
 `GET /api/testnets/<id>/logs?node=<index>&lines=200` (response `{node, path, lines, tail}`) and node status
 before attacking.
 
+## Resize after creation
+
+A Freenet test network's topology is fixed when its node processes launch, so the workbench
+resizes by **re-provisioning the same `Testnet` record** (id, name, binary and `created_at` kept)
+with the requested size:
+
+```bash
+# add a peer to a running testnet (missing fields keep their current value)
+curl -s -X PATCH $BASE/api/testnets/$TN -H 'content-type: application/json' -d '{"peers":3}'
+# alias + CLI
+curl -s -X POST $BASE/api/testnets/$TN/resize -H 'content-type: application/json' -d '{"gateways":2,"peers":2}'
+LOOPHOLE_URL=$BASE freenet-loophole testnet resize $TN --peers 3
+```
+
+What happens: the server snapshots the current state of every imported instance from the old nodes
+(GET, preferring nodes recorded as hosting it; stale records fall back to the artifact initial
+state), stops the old processes, builds a fresh network with the new gateway/peer counts (new
+`run_root` and ports, node indices restart at `#0`), and re-materializes each instance with the
+captured state via PUT + GET on **every** new node. `inst_*` ids and `state_hash`/`state_len` are
+preserved; records gain `resized_at`, `resize_state_source`/`resize_state_from_node` metadata and
+fresh `per_node`/`hosted_nodes`/`imported_nodes`. Runs, findings and evidence are untouched. The
+response is the updated `Testnet` (already `running`); the UI Resize modal shows a live size preview
+and never submits an unchanged or invalid topology.
+
+Rules and failure modes:
+
+- Only a **running** testnet can be resized. Starting/stopped/failed → `409`; unknown id → `404`;
+  no-op, out-of-range or invalid topology → `400`.
+- `gateways` 1–8 (UI 1–5), `peers` 0–16 (UI 0–12). **A network with more than one gateway needs at
+  least one peer** to connect the gateways (the builder gives gateways no peer list; with 0 peers
+  they never connect). This is enforced for creation too.
+- An **active run** targeting the testnet blocks resize (`409`); let it finish or cancel it.
+- A testnet already being resized rejects concurrent resize/stop (`409`); the guard is released
+  when the request finishes.
+- Provisioning retries once automatically with fresh ports if the build fails; a node that exits
+  during startup fails fast with the node id and the logs in `peer.log`/`data/testnets/` instead of
+  burning the connectivity timeout.
+- If the rebuild itself fails, the record is marked `failed` and the old nodes are already gone;
+  spawn a new testnet. A stopped/failed testnet cannot be resized.
+
+Verify after resize: `GET /api/testnets/$TN` shows the new size and node roles, `POST .../smoke`
+returns `ok: true` with every imported instance hosted on all nodes, and `GET /api/instances` shows
+`imported_nodes` covering the new node indices plus the resize metadata.
+
 ## Import and inspect contracts
 
 `POST /api/testnets/<id>/import` takes `ImportContractRequest`:
@@ -97,7 +142,12 @@ detect divergence. Manual writes use `POST /api/instances/<id>/manual-update` wi
 
 - `running` + smoke `ok: true` + every node `hosted` containing the imported instance = ready.
 - `status: failed` (with `error`): usually a missing/bad binary, port collision, or connectivity timeout.
-  Check `which freenet` / `FREENET_BIN`, the node logs, and free ports before retrying.
+  Check `which freenet` / `FREENET_BIN`, the node logs, and free ports before retrying. Provisioning
+  retries once automatically; a node that exits during startup (e.g. "Port ... already in use") now
+  fails fast with its node id.
+- Resize failing with `409`: the testnet is starting/stopped, an active run targets it, or another
+  resize/stop is in flight. Resize failing with `500`: the fresh network could not be built — inspect
+  the testnet's `error`, logs and `data/testnets/`, then spawn a new network.
 - Import failing on a node: inspect that node's logs and `GET /api/instances`; do not proceed with a
   partial import for a divergence vector, because "missing on one node" is not the finding.
 - A dead node after start must be recorded and the testnet replaced; never reinterpret a transport

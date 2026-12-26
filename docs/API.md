@@ -31,6 +31,8 @@ data: {"seq":17,"kind":"agent_event","run_id":"run_...","agent_id":"agent_...","
 | GET | `/api/testnets` | — | `Testnet[]` |
 | POST | `/api/testnets` | `StartTestnetRequest` | `Testnet` (status `starting`; poll until `running`/`failed`) |
 | GET | `/api/testnets/:id` | — | `Testnet` |
+| PATCH | `/api/testnets/:id` | `ResizeTestnetRequest` (`{gateways?, peers?}`) | `Testnet` — synchronous resize of a running testnet |
+| POST | `/api/testnets/:id/resize` | same as `PATCH` | alias of `PATCH /api/testnets/:id` |
 | DELETE | `/api/testnets/:id` | — | `{ ok: true, stopped: true }` |
 | GET | `/api/testnets/:id/logs?node=<index>&lines=<n>` | — | `{ node, path, lines: string[], tail: string }` |
 | POST | `/api/testnets/:id/smoke` | — | `{ ok, nodes: [{index, ws_url, connected, hosted: string[]}], detail }` |
@@ -40,7 +42,40 @@ data: {"seq":17,"kind":"agent_event","run_id":"run_...","agent_id":"agent_...","
 Starting a testnet spawns `freenet network` processes via `freenet-test-network`: one gateway
 plus `peers` regular peers, all loopback, isolated data dirs. Import connects to **every** node
 over WebSocket, PUTs the contract WASM + params + initial state, then GETs it back to verify
-hosting.
+hosting. `gateways` is limited to 1–8 and `peers` to 0–16; a network with more than one gateway
+needs at least one peer to connect the gateways (a `POST /api/testnets` request with
+`gateways > 1, peers = 0` is rejected with `400`).
+
+### Changing network size after creation
+
+`PATCH /api/testnets/:id` (or `POST /api/testnets/:id/resize`) changes the size of a **running**
+testnet. The vendored test network's gateway/peer topology is fixed when its node processes are
+launched, so the server re-provisions the network under the same `Testnet` record:
+
+- The testnet keeps its `id`, `name`, `binary` and `created_at`; `gateways`/`peers` change and
+  `nodes`/`run_root`/`started_at` are replaced with the fresh topology (node indices restart at
+  `#0`). A missing field keeps its current value.
+- Before stopping the old nodes, the server GETs the current state of every imported instance
+  (preferring a node recorded as hosting it). Records that no node serves fall back to the
+  artifact's initial state (`resize_state_source: "artifact-default"`).
+- After the new network is up, each instance is PUT with the captured state on **every** new node
+  and verified with GET. Existing `inst_*` records keep their ids and `state_hash`/`state_len`, and
+  gain `resized_at`, `resize_state_source`, `resize_state_from_node` (when live) and refreshed
+  `per_node`/`hosted_nodes`/`imported_nodes` metadata. `NodeInfo.hosted`, graph edges and events
+  (`testnet` `resizing`/`resized`, `instance` `rematerialized`) are updated.
+- Runs, findings and evidence are untouched; a run active on the testnet blocks the resize.
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Resized and already `running`; response body is the updated `Testnet` |
+| `400` | No fields, same size, out-of-range value, or invalid topology |
+| `404` | Unknown testnet |
+| `409` | Testnet is not running (starting/stopped/failed), is already being resized, or an active run targets it |
+| `500` | The fresh network could not be provisioned; the record is marked `failed` |
+
+Provisioning retries once with fresh ports on a startup failure (a node that exits during startup,
+e.g. a port collision, fails fast instead of waiting for the connectivity timeout). A stopped or
+failed testnet cannot be resized — spawn a new network instead.
 
 ## Contracts / instances
 

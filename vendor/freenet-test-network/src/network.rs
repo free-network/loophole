@@ -103,6 +103,20 @@ impl TestNetwork {
         );
 
         loop {
+            // A node that already exited (e.g. its WS port collided) can never reach connectivity;
+            // fail fast with a useful error instead of waiting for the full timeout.
+            let all_peers: Vec<&TestPeer> = self.gateways.iter().chain(self.peers.iter()).collect();
+            let dead: Vec<String> = all_peers
+                .iter()
+                .filter(|p| !p.is_running())
+                .map(|p| p.id().to_string())
+                .collect();
+            if !dead.is_empty() {
+                return Err(Error::PeerStartupFailed(format!(
+                    "node process exited during startup: {} (see peer.log for the cause, e.g. a port conflict)",
+                    dead.join(", ")
+                )));
+            }
             if start.elapsed() > timeout {
                 // Log final detailed status on failure
                 let status = self.check_connectivity_detailed().await;

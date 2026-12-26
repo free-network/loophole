@@ -101,7 +101,10 @@ data/reports/          generated markdown / JSON / CSV reports
 
 - **Multi-node test network.** `freenet-test-network` starts a loopback gateway + N peers.
   Contracts are imported on **every** node with a real `Put` and verified with `Get`; the node
-  cards show WS URLs, ports, data dirs, hosted instances and logs.
+  cards show WS URLs, ports, data dirs, hosted instances and logs. A running testnet can be
+  **resized after creation** (`PATCH /api/testnets/:id`, `testnet resize`, or the **Resize**
+  button): the old nodes are stopped, a fresh topology starts with the requested gateways/peers,
+  and imported instances are re-materialized with the state captured from the old nodes.
 - **Real-WASM attack catalog.** 30 vectors (21 executable in this build) across backdating, stale state, signature spoofing,
   order execution, authorization, availability, host trust and negative controls. Attacks run
   against real contracts on real nodes and against the pinned vulnerable Radica client snapshot —
@@ -228,6 +231,8 @@ an oracle and an evidence checklist. See `docs/SKILLS.md` for the playbooks.
 ```bash
 # start a live testnet and UI
 freenet-loophole serve --testnet --peers 2
+# resize a running testnet after creation (peers only, or --gateways too)
+freenet-loophole testnet resize <testnet-id> --peers 3
 # run one vector through the agent pipeline
 freenet-loophole vector run calliope.thread-cap-eviction --testnet <testnet-id>
 # start a full audit run

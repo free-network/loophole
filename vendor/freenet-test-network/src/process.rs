@@ -31,7 +31,10 @@ impl PeerProcess for LocalProcess {
             let pid = process.id();
             let mut system = sysinfo::System::new();
             system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            system.process(sysinfo::Pid::from_u32(pid as u32)).is_some()
+            system
+                .process(sysinfo::Pid::from_u32(pid as u32))
+                .map(|p| p.status() != sysinfo::ProcessStatus::Zombie)
+                .unwrap_or(false)
         } else {
             false
         }

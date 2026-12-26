@@ -132,6 +132,14 @@ enum TestnetCmd {
         #[arg(long)]
         binary: Option<String>,
     },
+    /// Change the size of a running testnet (re-provisions nodes, re-materializes instances).
+    Resize {
+        id: String,
+        #[arg(long)]
+        gateways: Option<usize>,
+        #[arg(long)]
+        peers: Option<usize>,
+    },
     List,
     Get {
         id: String,
@@ -456,6 +464,22 @@ async fn main() -> Result<()> {
                 }
                 TestnetCmd::List => print_json(&get_json(&client, &format!("{base}/api/testnets")).await?),
                 TestnetCmd::Get { id } => print_json(&get_json(&client, &format!("{base}/api/testnets/{id}")).await?),
+                TestnetCmd::Resize { id, gateways, peers } => {
+                    let mut body = serde_json::Map::new();
+                    if let Some(g) = gateways {
+                        body.insert("gateways".into(), json!(g));
+                    }
+                    if let Some(p) = peers {
+                        body.insert("peers".into(), json!(p));
+                    }
+                    let v = post_json(
+                        &client,
+                        &format!("{base}/api/testnets/{id}/resize"),
+                        &Value::Object(body),
+                    )
+                    .await?;
+                    print_json(&v);
+                }
                 TestnetCmd::Stop { id } => print_json(&delete_json(&client, &format!("{base}/api/testnets/{id}")).await?),
                 TestnetCmd::Smoke { id } => print_json(&post_json(&client, &format!("{base}/api/testnets/{id}/smoke"), &json!({})).await?),
                 TestnetCmd::Logs { id, node, lines } => print_json(&get_json(&client, &format!("{base}/api/testnets/{id}/logs?node={node}&lines={lines}")).await?),

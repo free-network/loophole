@@ -79,7 +79,8 @@ pub fn router(state: App) -> Router {
         .route("/api/events", get(sse_events))
         // --- testnets
         .route("/api/testnets", get(list_testnets).post(start_testnet))
-        .route("/api/testnets/{id}", get(get_testnet).delete(delete_testnet))
+        .route("/api/testnets/{id}", get(get_testnet).delete(delete_testnet).patch(resize_testnet))
+        .route("/api/testnets/{id}/resize", post(resize_testnet))
         .route("/api/testnets/{id}/logs", get(node_logs))
         .route("/api/testnets/{id}/smoke", post(smoke_test))
         .route("/api/testnets/{id}/import", post(import_contract))
@@ -448,7 +449,12 @@ async fn start_testnet(
     State(state): State<App>,
     Json(req): Json<StartTestnetRequest>,
 ) -> Result<Json<Testnet>, ApiError> {
-    Ok(Json(freenet::start_testnet(&state, req).await?))
+    // Errors before the background build starts are request/validation problems (e.g. a
+    // multi-gateway network with no peer to connect the gateways).
+    freenet::start_testnet(&state, req)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))
 }
 
 async fn get_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Testnet>, ApiError> {
@@ -457,6 +463,29 @@ async fn get_testnet(State(state): State<App>, Path(id): Path<String>) -> Result
         .get_testnet(&id)?
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("unknown testnet {id}")))
+}
+
+/// Change the size of a running testnet post-creation. Accepts `PATCH /api/testnets/:id` or
+/// `POST /api/testnets/:id/resize` with `{gateways?, peers?}`.
+async fn resize_testnet(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<ResizeTestnetRequest>,
+) -> Result<Json<Testnet>, ApiError> {
+    match freenet::resize_testnet(&state, &id, req).await {
+        Ok(t) => Ok(Json(t)),
+        Err(e) => Err(match e {
+            freenet::testnet::ResizeError::NotFound(id) => {
+                ApiError::not_found(format!("unknown testnet {id}"))
+            }
+            freenet::testnet::ResizeError::Invalid(m) => ApiError::bad(m),
+            freenet::testnet::ResizeError::Conflict(m) => ApiError {
+                status: StatusCode::CONFLICT,
+                message: m,
+            },
+            freenet::testnet::ResizeError::Internal(e) => ApiError::from(e),
+        }),
+    }
 }
 
 async fn delete_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

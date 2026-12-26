@@ -39,7 +39,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
 | `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target, vector codes, steps, started), create-run modal |
 | `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, SSE, actions | Header (goal/status/tags/progress/targets), 6 counters, intent timeline, findings, evidence, live agents + transcript (SSE + polling fallback), facts, mini exploration graph, pause/resume/cancel/fork/report actions |
-| `#/testnet` | **Test network** | `GET/POST /api/testnets`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
+| `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
 | `#/contracts` | **Contracts & artifacts** | `GET/POST /api/contracts`, `GET /api/instances`, `GET /api/testnets`, `GET /api/contracts/:id/wasm` | Artifact cards (kind/source/hashes/params/WASM/default state), "WASM & state" modal with raw JSON + download, register modal (preset / WASM path / base64 + params/state), instances table, "Import to testnet" deep link |
 | `#/vectors` | **Attack Lab** | `GET /api/vectors`, `POST /api/vectors/:id/run`, `POST /api/runs`, `GET /api/testnets`, `GET /api/instances` | Class chips, search, status filter (all/implemented/proven/unproven), vector cards with severity, class, targets, implemented/proven/state-write chips, expandable description/preconditions/steps/tags/references, per-vector run modal (testnet, instance, node, params JSON), resulting proven/finding/observations inline + persistent banner, "Run all compatible" sweep modal, playbook links |
 | `#/findings` | **Findings** | `GET /api/findings` | Search, severity chips, class + triage-status selects, card/table toggle (persisted), severity stripes, evidence/confidence metadata |
@@ -485,17 +485,24 @@ Exercised in headless Chromium (Playwright) against the real release server:
   `prefers-color-scheme` (verified with dark and light emulation).
 - **Interactions** — overview command copy + toast, global search (`/` + query, grouped
   results), new-run modal (vector picker, forms), finding detail (severity tint, timeline,
-  evidence gallery), evidence viewer modal (preview/raw/hex), testnet logs drawer, skills grid
-  and skill detail.
+  evidence gallery), evidence viewer modal (preview/raw/hex), testnet resize modal (live size
+  preview, invalid/unchanged submit disabled, topology hint) and logs drawer, skills grid and
+  skill detail.
 - **Mobile** — 390×844: no horizontal overflow (`scrollWidth == innerWidth`), off-canvas
   navigation with scrim, stacked overview, 2-col KPI rail, mobile topbar with theme toggle,
   bottom-sheet modals.
-- **Server tests** — `cargo test --lib`: 60 passed, 0 failed, 3 ignored; `node --check web/app.js`;
+- **Server tests** — `cargo test --lib`: 62 passed, 0 failed, 4 ignored; `node --check web/app.js`;
   release build embeds the UI (`include_str!`).
 - **Re-verified 2026-12-26 (executable findings):** with the 21-finding demo state, all pages were
   re-checked in both themes (zero console/page errors, no horizontal overflow), the findings page
   shows 21 of 21 findings with no host rows, the attack lab lists 30 catalog vectors (21 implemented;
   host entries catalog-only/planned), and the screenshots in `docs/screenshots/` were refreshed.
+- **Re-verified 2026-12-26 (resize):** the Test network Resize modal was checked in dark and light
+  themes and at 390×844 (fits viewport, submit reachable, zero console/page errors); the unchanged
+  and invalid-topology states disable submit, the preview updates before submitting, and a UI-driven
+  resize re-provisioned the network to the new node count with imported instances still hosted
+  (`smoke ok`). An ignored integration test (`freenet::testnet::tests::resize_roundtrip`) covers
+  grow, multi-gateway reshape, shrink, state-hash preservation and post-stop rejection.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.

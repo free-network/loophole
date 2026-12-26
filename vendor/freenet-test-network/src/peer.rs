@@ -79,9 +79,27 @@ impl TestPeer {
     }
 }
 
-/// Get a free port by binding to port 0 and letting the OS assign one
+/// Get a free port by binding to port 0 and letting the OS assign one.
+///
+/// UDP and TCP port spaces are separate: the transport listener uses UDP while the node's
+/// WebSocket API binds TCP on both loopback families. A port that is free on UDP can already be
+/// held by a TCP listener or a lingering TIME_WAIT socket, which makes the node exit during
+/// startup ("Port ... is already in use"). Hold the UDP socket and verify the candidate can be
+/// bound on TCP too before returning it; retry with a fresh ephemeral port on collision.
 pub(crate) fn get_free_port() -> Result<u16> {
-    // Use UDP to mirror the freenet transport listener and avoid conflicts with UDP-only bindings.
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    Ok(socket.local_addr()?.port())
+    use std::net::TcpListener;
+    for _ in 0..64 {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let port = socket.local_addr()?.port();
+        let tcp_v4 = TcpListener::bind(("127.0.0.1", port));
+        let tcp_v6 = TcpListener::bind(("::1", port));
+        if tcp_v4.is_ok() && tcp_v6.is_ok() {
+            drop((tcp_v4, tcp_v6));
+            drop(socket);
+            return Ok(port);
+        }
+    }
+    Err(crate::Error::PortAllocationFailed(
+        "could not find a port free on both UDP and TCP".to_string(),
+    ))
 }
