@@ -2824,6 +2824,143 @@ async fn grant_tokens_tops_up_the_live_goals_agent_and_the_planner() {
 }
 
 #[tokio::test]
+async fn grant_tokens_resumes_agents_that_failed_on_token_budget() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("grant-resume-agents", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Tiny per-type budgets so a goals agent and a worker both fail on token exhaustion
+    // before they can finish. They are spawned as roots of the run (no supervisor here).
+    state.db.set_setting("agent_goals_token_budget", "100").unwrap();
+    state.db.set_setting("agent_worker_token_budget", "100").unwrap();
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+    let hub = sidecar::client(&state).await.unwrap();
+
+    let run = crate::pipeline::create_run(&state, autonomous_request("Resume token-limited agents")).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Running;
+        r.started_at = Some(now_iso());
+    });
+    let goals = hub
+        .spawn("goals", "Decompose the run goal into goals and constraints.", Some(&run.id))
+        .await
+        .unwrap();
+    let worker = hub
+        .spawn("worker", "Intent intent_resume (oracle): run the oracle vector and report.", Some(&run.id))
+        .await
+        .unwrap();
+
+    // Wait until both have failed specifically on their token budget (their node runners
+    // stay alive; no supervisor is running this test).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut last_agents: Vec<AgentSummary> = Vec::new();
+    let (g0, w0) = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        last_agents = agents.clone();
+        let g = agents.iter().find(|a| a.id == goals.id).cloned();
+        let w = agents.iter().find(|a| a.id == worker.id).cloned();
+        let failed = |a: &AgentSummary| {
+            a.phase == "failed"
+                && a.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("token budget")
+        };
+        if let (Some(g), Some(w)) = (g, w) {
+            if failed(&g) && failed(&w) {
+                break (g, w);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "goals and worker never failed on their 100-token budgets: {last_agents:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(g0.budget["max_tokens"], 100, "goals budget: {g0:#?}");
+    assert_eq!(w0.budget["max_tokens"], 100, "worker budget: {w0:#?}");
+    assert!(
+        g0.node.is_some() && w0.node.is_some(),
+        "failed agents keep their node runners: {g0:#?} {w0:#?}"
+    );
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["added"], grant);
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["pending_grant"], grant, "also queued for a future planner: {res}");
+    assert!(res["agent_grant"].is_null(), "no live planner/goals to top up: {res}");
+    assert_eq!(res["resumed_agent_count"], 2, "{res}");
+    assert_eq!(res["resumed_agents"].as_array().unwrap().len(), 2, "{res}");
+    let resumed = res["resumed_agents"].as_array().unwrap();
+    let roles: Vec<&str> = resumed.iter().filter_map(|a| a["role"].as_str()).collect();
+    assert!(roles.contains(&"goals") && roles.contains(&"worker"), "{res}");
+    for a in resumed {
+        assert_eq!(a["budget_before"], 100, "{a}");
+        assert_eq!(a["budget_after"], 100 + grant, "{a}");
+        assert!(
+            a["error_before"].as_str().unwrap_or("").contains("token budget"),
+            "{a}"
+        );
+    }
+    let msg = res["message"].as_str().unwrap_or("");
+    assert!(msg.contains("2 token-limited agents"), "{msg}");
+    assert!(msg.contains("goals") && msg.contains("worker"), "{msg}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_budget, 9_000_000 + grant as u32);
+    assert_eq!(row.token_grant_pending, grant);
+
+    // Both agents are resumed in place with the new budget and continue from where they
+    // failed (they finish their scripted turns and leave `failed`).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (g1, w1) = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        let g = agents.iter().find(|a| a.id == goals.id).cloned();
+        let w = agents.iter().find(|a| a.id == worker.id).cloned();
+        let ok = |a: &AgentSummary| a.phase != "failed" && a.budget["max_tokens"] == 100 + grant;
+        if let (Some(g), Some(w)) = (g, w) {
+            if ok(&g) && ok(&w) {
+                break (g, w);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both token-limited agents should be running again with the grant"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(g1.phase, "failed", "{g1:#?}");
+    assert_ne!(w1.phase, "failed", "{w1:#?}");
+    let events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    for id in [&goals.id, &worker.id] {
+        assert!(
+            events.iter().any(|e| {
+                e.agent_id.as_str() == id.as_str()
+                    && e.kind == "note"
+                    && e.message.contains("resuming after token-budget failure")
+            }),
+            "resume note missing for {id}"
+        );
+    }
+
+    // No supervisor runs in this test; stop the sidecar and clean up.
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn grant_tokens_resumes_a_token_budget_failed_run() {
     if !have_subnet() || !have_python3() {
         skip("subnet binary or python3 missing");

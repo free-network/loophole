@@ -5613,7 +5613,7 @@ function openAddTokensModal(run, onDone) {
     title: 'Add tokens to this run',
     subtitle: tokenFailure
       ? `Run ${shortId(run.id, 18)} stopped on its token budget. Adding tokens resumes it with a fresh planner — existing goals, facts, intents, findings and assets are kept.`
-      : `Top up the token budget of run ${shortId(run.id, 18)}. ${isAutonomous ? 'The grant applies immediately to the running planner and to the run-level budget.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}`,
+      : `Top up the token budget of run ${shortId(run.id, 18)}. ${isAutonomous ? 'The grant applies immediately to the running planner and to the run-level budget; agents in the run that failed only on their token budget are topped up and resumed.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}`,
     size: 'md',
     body: `<form id="tokens-form" class="stack-sm" novalidate>
       <div class="token-grant-summary">
@@ -5631,7 +5631,7 @@ function openAddTokensModal(run, onDone) {
       <div class="field">
         <label class="field-label" for="token-amount">Enter amount <span class="field-optional">millions of tokens</span></label>
         <div class="token-amount-wrap"><input class="input" id="token-amount" type="number" min="0.01" step="0.5" value="${selected}" inputmode="decimal" autocomplete="off" aria-describedby="token-amount-hint"><span class="token-amount-suffix" aria-hidden="true">M</span></div>
-        <p class="hint" id="token-amount-hint">Pick a preset or type an amount in millions (e.g. 7.5 = 7,500,000 tokens; minimum 0.01M = 10,000). ${isAutonomous ? 'Autonomous runs: the grant extends the agent-tree token budget (the planner and the workers it spawns).' : 'Vector runs have no agent tree, so only the run-level budget changes.'}</p>
+        <p class="hint" id="token-amount-hint">Pick a preset or type an amount in millions (e.g. 7.5 = 7,500,000 tokens; minimum 0.01M = 10,000). ${isAutonomous ? 'Autonomous runs: the grant extends the agent-tree token budget (the planner and the workers it spawns) and resumes agents that failed only on their token budget.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}</p>
       </div>
       <div id="tokens-error" hidden></div>
     </form>`,

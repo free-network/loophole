@@ -443,6 +443,11 @@ runtime instead of the deterministic planner:
     `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`).
     Unlimited runs keep going until every goal is closed, a failure occurs, or the operator
     cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
+    **Add tokens** on an active autonomous run (`POST /api/runs/:id/tokens`) also tops up and
+    resumes any worker/reverse/goals agents in that run that failed only from token-budget
+    exhaustion (same grant amount each; their state/transcript is kept; the run token budget
+    stays the hard cap). The response lists them in `resumed_agents`; a failed run still resumes
+    with a fresh planner tree.
   - Target testnets are identified in prompts/context/UI by **cluster name + id** (e.g.
     `primary` / `tn_…`), never just the id.
   - Changing LLM or agent budget settings regenerates the cluster HCL; the sidecar is restarted

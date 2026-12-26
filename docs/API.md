@@ -137,7 +137,7 @@ read-only.
 | POST | `/api/runs/:id/cancel` | — | `RunActionResponse` |
 | POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
 | POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
-| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, pending_grant, resumed, revive_note, status, warnings, message }` |
+| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, revive_note, status, warnings, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -175,6 +175,17 @@ grant limit 1,000,000,000 tokens):
   planner has already failed, the request waits briefly for the supervisor to mark
   the run failed and then resumes it as below. If the run-level budget overrun had already started
   the supervisor's wrap-up grace window, the top-up cancels wrap-up and the run continues.
+- **Token-limited agents are resumed too:** on an active autonomous run, every goals, worker or
+  reverse agent in that run whose failure is a token-budget exhaustion (phase `failed`, error
+  containing `token budget`/`budget exhausted`) is topped up by `tokens` and resumed in place
+  via `add_budget` + `resume`; its conversation/state is kept, so it continues from where it
+  failed. The response lists them in `resumed_agents` (`agent_id`, `role`, `budget_before`,
+  `budget_after`, `error_before`) with `resumed_agent_count`, and the message ends with
+  `resumed N token-limited agent(s) (roles)`. Each agent gets the same `tokens` amount as the
+  planner top-up; the run-level `token_budget` remains the hard cap (the planner's existing
+  child reservations are not recomputed). Agents that failed for another reason are left alone;
+  outdated agents that are unscheduled are skipped with a warning. A failed run (`was_failed`)
+  still resumes with a fresh planner tree and does **not** resume agents of the dead tree.
 - **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
   exhausted`, `token budget exhausted (N used or reserved for children)`). It is reset to
   `running` (error/finished_at cleared, summary notes the grant) and a **fresh planner** is spawned
@@ -190,7 +201,8 @@ grant limit 1,000,000,000 tokens):
   tool-call or subagent-spawn cap; legacy `max_tool_calls`/`max_agents` values on old runs are
   ignored.)
 - `agent_grant` reports the directly topped-up agent (`agent_id`, `role`, `budget_before`,
-  `budget_after`, `unlimited`); `pending_grant` is the amount queued for the next planner; the
+  `budget_after`, `unlimited`); `resumed_agents` lists the token-limited agents resumed in
+  place (see above); `pending_grant` is the amount queued for the next planner; the
   response also emits a `run` SSE event with `action: "tokens_added"` (shown in the event feed as
   **Tokens added**). An active vector run only gets its run-level budget raised (no agent tree).
 

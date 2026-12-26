@@ -260,6 +260,7 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     let prev_budget = run.token_budget;
     let mut new_budget = run_budget_after_grant(&run, add);
     let mut agent_grant: Option<Value> = None;
+    let mut resumed_agents: Vec<Value> = Vec::new();
     let mut pending_grant = 0u64;
     let mut revive = was_failed;
     let mut warnings: Vec<String> = Vec::new();
@@ -401,6 +402,97 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                 }
             }
         }
+        // Active run: a grant is also the operator saying "continue" to agents in this run
+        // that stopped only because their own token budget ran out (workers, reverse, goals).
+        // Top each up by the grant and resume it in place from where it failed. The planner
+        // and goals top-up above is unchanged; a failed run (was_failed/revive) still resumes
+        // with a fresh planner tree, so agents of the dead tree are left alone.
+        let planner_dying = !mine.iter().any(|a| a.role() == "planner" && !a.is_terminal())
+            && mine.iter().any(|a| a.role() == "planner");
+        if !was_failed && !revive && !planner_dying {
+            let still_active = state
+                .db
+                .get_run(run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| !r.status.is_terminal());
+            if still_active {
+                match hub.list_agents().await {
+                    Ok(all) => {
+                        let failed: Vec<AgentSummary> = all
+                            .into_iter()
+                            .filter(|a| a.tenant.as_deref() == Some(run_id))
+                            .filter(|a| a.role() != "planner" && a.phase == "failed")
+                            .filter(|a| {
+                                let e = a.error.as_deref().unwrap_or("").to_ascii_lowercase();
+                                e.contains("token budget") || e.contains("budget exhausted")
+                            })
+                            .collect();
+                        for a in failed {
+                            if a.outdated && a.node.is_none() {
+                                warnings.push(format!(
+                                    "failed {} agent {} is outdated and unscheduled; it cannot be resumed (start a fresh run or upgrade it)",
+                                    a.role(),
+                                    a.id
+                                ));
+                                continue;
+                            }
+                            let before = subagent_budget_max(&a);
+                            if before.is_none() {
+                                warnings.push(format!(
+                                    "failed {} agent {} has an unlimited token budget; resuming without a top-up",
+                                    a.role(),
+                                    a.id
+                                ));
+                            } else if let Err(e) = hub.add_budget(&a.id, add).await {
+                                warnings.push(format!(
+                                    "could not top up failed {} agent {}: {e:#}; it was not resumed",
+                                    a.role(),
+                                    a.id
+                                ));
+                                continue;
+                            }
+                            match hub.resume(&a.id, false).await {
+                                Ok(()) => {
+                                    let after = before.map(|b| b.saturating_add(add));
+                                    let _ = state.agent_event(
+                                        &a.id,
+                                        run_id,
+                                        "note",
+                                        &format!(
+                                            "operator token grant +{} applied to {} budget; resuming after token-budget failure",
+                                            fmt_token_amount(add),
+                                            a.role()
+                                        ),
+                                        json!({
+                                            "grant": add,
+                                            "budget_before": before,
+                                            "budget_after": after,
+                                            "resumed": true,
+                                        }),
+                                    );
+                                    resumed_agents.push(json!({
+                                        "agent_id": a.id,
+                                        "role": a.role(),
+                                        "budget_before": before,
+                                        "budget_after": after,
+                                        "error_before": a.error,
+                                    }));
+                                }
+                                Err(e) => warnings.push(format!(
+                                    "could not resume failed {} agent {}: {e:#}",
+                                    a.role(),
+                                    a.id
+                                )),
+                            }
+                        }
+                    }
+                    Err(e) => warnings.push(format!(
+                        "could not list agents to resume token-limited failures: {e:#}"
+                    )),
+                }
+            }
+        }
     } else if new_budget == prev_budget {
         warnings.push(
             "this run's token budget is unlimited and it has no agent tree; there is nothing to add".into(),
@@ -511,6 +603,8 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             "token_budget": new_budget,
             "tokens_used": after.tokens_used,
             "agent_grant": agent_grant,
+            "resumed_agents": resumed_agents,
+            "resumed_agent_count": resumed_agents.len(),
             "pending_grant": pending_grant,
             "resumed": revive,
             "warnings": warnings,
@@ -549,6 +643,18 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             fmt_token_amount(pending_grant)
         ));
     }
+    if !resumed_agents.is_empty() {
+        let roles: Vec<String> = resumed_agents
+            .iter()
+            .filter_map(|a| a["role"].as_str().map(ToString::to_string))
+            .collect();
+        message.push_str(&format!(
+            "; resumed {} token-limited agent{} ({})",
+            resumed_agents.len(),
+            if resumed_agents.len() == 1 { "" } else { "s" },
+            roles.join(", ")
+        ));
+    }
     if revive {
         message.push_str("; run resumed");
     }
@@ -568,6 +674,8 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         "tokens_used": after.tokens_used,
         "budget_remaining": remaining,
         "agent_grant": agent_grant,
+        "resumed_agents": resumed_agents,
+        "resumed_agent_count": resumed_agents.len(),
         "pending_grant": pending_grant,
         "resumed": revive,
         "revive_note": revive_note,

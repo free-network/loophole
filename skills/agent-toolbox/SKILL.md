@@ -166,6 +166,9 @@ are enforced by the supervisor; `0` means unlimited, and there is no subagent-sp
 cap. `tools.run_context` reports the run-level budgets; when a budget is finite, keep commands
 focused, record partial progress as facts, and make sure the current intent is completed (or
 reported as blocked with what remains) before the budget runs out.
+If your budget runs out, the operator can **Add tokens** to the run: on an active run the grant
+tops up the planner and also resumes goals/worker/reverse agents that failed only on their token
+budget, so keep your partial state in `/workspace` and your transcript coherent.
 
 ## Safety and rules
 

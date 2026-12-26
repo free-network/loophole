@@ -1174,3 +1174,70 @@ live sidecar was hot-updated through its admin API:
   children; the supervisor only aligns the planner tree, never overrides a finite operator
   per-type cap; an unlimited run budget does not lift a finite planner type budget (set the
   planner budget to Unlimited if no tree cap is wanted; the run budget still caps spend).
+
+## 16. Follow-up (same day): Add tokens resumes agents that failed on token limits
+
+### 16.1 Behaviour
+
+`POST /api/runs/:id/tokens` ("Add tokens") on an **active autonomous run** now also revives
+agents in that run that stopped only because their own token budget ran out:
+
+- After the existing planner / goals-phase top-up, `grant_run_tokens` lists the run's agents and
+  selects every **goals, worker or reverse** agent with `phase == "failed"` whose error mentions
+  `token budget` / `budget exhausted` (the planner is excluded; a failed planner is handled by
+  the existing failed-run revive). For each selected agent it records `budget_before`, calls
+  `hub.add_budget(id, tokens)` and then `hub.resume(id, tree=false)`; the agent keeps its
+  conversation/state and continues from where it failed. Each resumed agent gets the **same
+  `tokens` amount** as the grant (like the planner/goals top-up).
+- A run-level `note` event is recorded per agent (`operator token grant +X applied to <role>
+  budget; resuming after token-budget failure`), and a hub `resumed` event appears in the
+  transcript. The response gains `resumed_agents` (`agent_id`, `role`, `budget_before`,
+  `budget_after`, `error_before`) and `resumed_agent_count`, and the message ends with
+  `; resumed N token-limited agent(s) (roles…)`; the SSE `tokens_added` event carries the same
+  fields. The Add tokens modal copy now says agents that failed only on their token budget are
+  topped up and resumed (the toast shows the server message).
+- Boundaries: the run's `token_budget` remains the hard cap (the planner's existing child
+  reservations are not recomputed for the extra budgets); agents that failed for a non-token
+  reason are untouched; an `outdated` agent with no node is skipped with a warning; a **failed**
+  run (`was_failed`) still resumes with a fresh planner tree and does not resume agents of the
+  dead tree; an active goals-phase grant still tops up a live goals agent and queues the grant
+  for the future planner as before. A second grant with no token-failed agents resumes nobody.
+- Files: `src/subnet/mod.rs` (`grant_run_tokens`), `src/subnet/tests.rs`, `web/app.js`,
+  `README.md`, `docs/{API,UI}.md`, `skills/agent-toolbox/SKILL.md`.
+
+### 16.2 Verification
+
+- **New test** `subnet::tests::grant_tokens_resumes_agents_that_failed_on_token_budget`
+  (temporary data dir + real sidecar + mock LLM; tiny 100-token goals/worker type budgets; a
+  run row in `running` with a goals agent and a worker spawned as roots so no supervisor is
+  involved): both agents fail with `token budget exhausted (120 used or reserved for children)`
+  with their node runners alive; `grant_run_tokens(..., +5_000_000)` returns
+  `resumed_agent_count = 2`, `resumed_agents` = goals + worker with `budget_before = 100`,
+  `budget_after = 5_000_100`, `pending_grant = 5_000_000`, run budget 9M → 14M and message
+  `… resumed 2 token-limited agents (goals, worker)`; both agents leave `failed` and run with
+  the new budget; both resume notes are in the event log. (The test also confirmed a budget of
+  250 only makes the worker fail — a goals agent that completes its final text can go `idle`
+  over budget — hence the 100-token budget so both fail after the first LLM call.)
+- **Full suite:** `RUSTC_WRAPPER= cargo test --lib --quiet` → **253 tests, 242 passed,
+  0 failed, 11 ignored**; release binary rebuilt (`target/release/freenet-loophole` at
+  **22:40:23**). Existing grant tests (`grant_tokens_tops_up_an_active_run`,
+  `grant_tokens_resumes_a_token_budget_failed_run`,
+  `grant_tokens_tops_up_the_live_goals_agent_and_the_planner`,
+  `grant_tokens_during_wrapup_cancels_the_token_budget_failure`) still pass.
+- **Live mitigation on the active freetunes run (old binary, no restart):** the new code is not
+  running yet, so the same operation was applied manually through the sidecar admin API to the
+  two token-failed agents of `run_1b1c5133745a`:
+  - Before: goals `70d36d29…` failed at 155,308/150k; reverse `a4c37cb6…` failed at
+    5,765,772/5,721,172; its intent "Client/web-layer threat model audit of freetunes" was still
+    `running`; the operator had pushed the run budget to 54M (planner 53M).
+  - `POST /v1/agents/{id}/budget` + `resume`: goals +2M (150k → 2.15M), reverse +8M
+    (5.72M → 13.72M); planner `f4fcb0a2…` +1M (53M → 54M, aligned to the run budget).
+  - Result: both left `failed` (goals `thinking` → `idle` at 246,365 used; reverse `thinking`,
+    continuing its audit, back up to 5.97M used by 22:38); the resumed goals agent completed its
+    work and added **3 constraints** (5 → 8) with **no duplicate goals** (7 before/after); the
+    run kept running (12.0M/54M at 22:38, both intents running) and the planner received the
+    resumed reverse's work. The old goals agent was `outdated` relative to hot cluster v3 but
+    still had a live node runner, so the in-place resume worked.
+  - Because the live server still runs the pre-change binary, future Add tokens clicks will not
+    auto-resume agents until the new binary is deployed (after the active run finishes, per
+    §15.4); the manual admin calls above were the equivalent for this run.
