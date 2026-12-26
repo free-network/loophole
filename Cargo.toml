@@ -1,0 +1,46 @@
+[package]
+name = "freenet-artex"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Offensive security pipeline for Freenet contracts: multi-node testnet, exploit vectors, agent orchestration, evidence graph and web UI."
+default-run = "freenet-artex"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "json", "tokio", "http1"] }
+base64 = "0.22"
+blake3 = "1"
+bs58 = "0.5"
+chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "2"
+freenet-stdlib = { version = "0.12.4", features = ["net", "contract"] }
+freenet-test-network = "0.1.25"
+futures = "0.3"
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.27.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 4
+strip = true

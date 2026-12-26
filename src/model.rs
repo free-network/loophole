@@ -1,0 +1,817 @@
+//! Shared API/domain types for freenet-artex.
+//!
+//! The data model follows two ideas borrowed from subagent-net and ARTeX:
+//! * every run is an event-sourced agent execution (`Run` -> `Agent` -> `AgentEvent`), and
+//! * every offensive result is an evidence-backed graph (`Intent` -> `Fact`/`Finding` -> `Evidence`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+pub fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}_{}", &raw[..12])
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+macro_rules! string_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $($variant),+
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s { $($text => Ok(Self::$variant),)+ other => Err(format!("unknown {}: {other}", stringify!($name))) }
+            }
+        }
+    };
+}
+
+string_enum!(Severity {
+    Critical => "critical",
+    High => "high",
+    Medium => "medium",
+    Low => "low",
+    Info => "info",
+});
+
+impl Severity {
+    pub fn rank(&self) -> u8 {
+        match self {
+            Severity::Critical => 5,
+            Severity::High => 4,
+            Severity::Medium => 3,
+            Severity::Low => 2,
+            Severity::Info => 1,
+        }
+    }
+}
+
+string_enum!(VectorClass {
+    Backdating => "backdating",
+    StaleState => "stale_state",
+    SignatureSpoofing => "signature_spoofing",
+    OrderExecution => "order_execution",
+    Authorization => "authorization",
+    Availability => "availability",
+    DataIntegrity => "data_integrity",
+    HostTrust => "host_trust",
+    Control => "control",
+});
+
+impl VectorClass {
+    pub fn label(&self) -> &'static str {
+        match self {
+            VectorClass::Backdating => "Backdating",
+            VectorClass::StaleState => "Stale state",
+            VectorClass::SignatureSpoofing => "Signature spoofing",
+            VectorClass::OrderExecution => "Order execution",
+            VectorClass::Authorization => "Authorization",
+            VectorClass::Availability => "Availability / DoS",
+            VectorClass::DataIntegrity => "Data integrity",
+            VectorClass::HostTrust => "Host trust boundary",
+            VectorClass::Control => "Negative control",
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            VectorClass::Backdating => "B",
+            VectorClass::StaleState => "S",
+            VectorClass::SignatureSpoofing => "G",
+            VectorClass::OrderExecution => "O",
+            VectorClass::Authorization => "A",
+            VectorClass::Availability => "D",
+            VectorClass::DataIntegrity => "I",
+            VectorClass::HostTrust => "H",
+            VectorClass::Control => "N",
+        }
+    }
+}
+
+string_enum!(RunStatus {
+    Queued => "queued",
+    Planning => "planning",
+    Running => "running",
+    Paused => "paused",
+    Completed => "completed",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+impl RunStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled)
+    }
+}
+
+string_enum!(AgentStatus {
+    Idle => "idle",
+    Running => "running",
+    Paused => "paused",
+    Completed => "completed",
+    Failed => "failed",
+    Cancelled => "cancelled",
+});
+
+string_enum!(IntentStatus {
+    Pending => "pending",
+    Running => "running",
+    Done => "done",
+    Failed => "failed",
+    Skipped => "skipped",
+});
+
+string_enum!(TestnetStatus {
+    Starting => "starting",
+    Running => "running",
+    Stopped => "stopped",
+    Failed => "failed",
+});
+
+string_enum!(FindingStatus {
+    Open => "open",
+    Confirmed => "confirmed",
+    Fixed => "fixed",
+    FalsePositive => "false_positive",
+});
+
+string_enum!(EvidenceKind {
+    Request => "request",
+    Response => "response",
+    StateBefore => "state_before",
+    StateAfter => "state_after",
+    Wasm => "wasm",
+    Log => "log",
+    Note => "note",
+    Artifact => "artifact",
+});
+
+string_enum!(Confidence {
+    High => "high",
+    Medium => "medium",
+    Low => "low",
+});
+
+string_enum!(Autonomy {
+    Full => "full",
+    DestructiveOnly => "destructive_only",
+    Ask => "ask",
+});
+
+// ---------------------------------------------------------------------------
+// Test network / contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeInfo {
+    pub index: usize,
+    pub role: String,
+    pub id: String,
+    pub ws_url: String,
+    pub network_port: u16,
+    pub data_dir: String,
+    pub log_path: String,
+    pub alive: bool,
+    /// Contract instance ids observed as hosted on this node after an import/query.
+    #[serde(default)]
+    pub hosted: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Testnet {
+    pub id: String,
+    pub name: String,
+    pub status: TestnetStatus,
+    pub gateways: usize,
+    pub peers: usize,
+    pub binary: String,
+    pub run_root: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<NodeInfo>,
+}
+
+impl Testnet {
+    pub fn all_ws_urls(&self) -> Vec<String> {
+        self.nodes.iter().map(|n| n.ws_url.clone()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ContractArtifact {
+    pub id: String,
+    pub name: String,
+    /// Logical contract family: calliope_board, calliope_thread, calliope_web,
+    /// freepic_blob, radica_feed, radica_log, radica_media, lab, ...
+    pub kind: String,
+    pub description: String,
+    /// Absolute or data-dir-relative path to the raw WASM module.
+    pub wasm_path: String,
+    pub wasm_sha256: String,
+    pub wasm_len: usize,
+    pub code_hash_hex: String,
+    pub code_hash_b58: String,
+    /// Raw parameters as hex; parameters are opaque bytes to the host.
+    pub params_hex: String,
+    pub params_len: usize,
+    pub instance_id_b58: String,
+    pub instance_id_hex: String,
+    /// Hex-encoded default initial state (empty string means zero bytes).
+    #[serde(default)]
+    pub default_state_hex: String,
+    /// Path to the default initial state bytes, when one is stored on disk.
+    #[serde(default)]
+    pub default_state_path: String,
+    #[serde(default)]
+    pub default_state_len: usize,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ContractInstance {
+    pub id: String,
+    pub artifact_id: String,
+    pub testnet_id: String,
+    pub name: String,
+    pub kind: String,
+    pub instance_id_b58: String,
+    pub code_hash_hex: String,
+    pub params_hex: String,
+    #[serde(default)]
+    pub imported_nodes: Vec<usize>,
+    #[serde(default)]
+    pub state_hash: Option<String>,
+    #[serde(default)]
+    pub state_len: Option<usize>,
+    pub created_at: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+// ---------------------------------------------------------------------------
+// Vector catalog
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VectorDef {
+    pub id: String,
+    /// Human-facing finding code, e.g. FDA-C-001.
+    pub code: String,
+    pub name: String,
+    #[serde(rename = "class")]
+    pub class: VectorClass,
+    pub severity: Severity,
+    pub summary: String,
+    pub description: String,
+    /// Contract kinds this vector targets ("any", "host", ...).
+    pub targets: Vec<String>,
+    pub preconditions: Vec<String>,
+    pub steps: Vec<String>,
+    pub skill: String,
+    pub tags: Vec<String>,
+    pub implemented: bool,
+    /// Requires a destructive action / full-state write. The autonomy policy can gate it.
+    pub destructive: bool,
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VectorView {
+    #[serde(flatten)]
+    pub def: VectorDef,
+    pub proven: bool,
+    pub findings: usize,
+    pub runs: usize,
+    #[serde(default)]
+    pub last_run: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Runs, agents, intents, events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Run {
+    pub id: String,
+    pub goal: String,
+    pub status: RunStatus,
+    pub planner: String,
+    pub target_testnet_id: Option<String>,
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
+    pub vector_ids: Vec<String>,
+    pub autonomy: Autonomy,
+    pub max_steps: u32,
+    pub steps_used: u32,
+    pub token_budget: u32,
+    pub tokens_used: u32,
+    pub worker_count: u32,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Intent {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub vector_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub status: IntentStatus,
+    pub priority: i32,
+    pub sequence: u32,
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Agent {
+    pub id: String,
+    pub run_id: String,
+    /// "planner" or "worker".
+    pub role: String,
+    pub name: String,
+    pub status: AgentStatus,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub current_intent_id: Option<String>,
+    #[serde(default)]
+    pub parent_agent_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub event_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentEvent {
+    pub id: i64,
+    pub agent_id: String,
+    pub run_id: String,
+    pub seq: i64,
+    /// spawned, inbox, plan, tool_call, tool_result, llm_delta, llm_done, fact,
+    /// finding, pause_requested, resumed, note, completed, failed, cancelled
+    pub kind: String,
+    pub message: String,
+    #[serde(default)]
+    pub data: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Fact {
+    pub id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Finding {
+    pub id: String,
+    #[serde(default)]
+    pub vector_id: Option<String>,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    pub title: String,
+    pub severity: Severity,
+    #[serde(rename = "class")]
+    pub class: VectorClass,
+    pub confidence: Confidence,
+    pub status: FindingStatus,
+    pub target: String,
+    pub summary: String,
+    pub root_cause: String,
+    #[serde(default)]
+    pub exploit_steps: Vec<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub remediation: String,
+    #[serde(default)]
+    pub details: Value,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Evidence {
+    pub id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub intent_id: Option<String>,
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    pub kind: EvidenceKind,
+    pub label: String,
+    pub content_type: String,
+    pub sha256: String,
+    pub size: usize,
+    /// Relative path under the data dir's evidence directory.
+    pub path: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+// ---------------------------------------------------------------------------
+// Graph
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GraphNode {
+    pub id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// goal, intent, fact, finding, testnet, node, contract, instance, vector, evidence
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub data: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GraphEdge {
+    pub id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub created_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// Skills, reports, settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillInfo {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub vector_ids: Vec<String>,
+    pub path: String,
+    pub version: String,
+    #[serde(default)]
+    pub body: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReportInfo {
+    pub id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub title: String,
+    pub format: String,
+    pub filename: String,
+    pub path: String,
+    pub sha256: String,
+    pub size: usize,
+    pub created_at: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Attack engine contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AttackContext {
+    pub run_id: Option<String>,
+    pub intent_id: Option<String>,
+    pub testnet_id: String,
+    pub instance_id: String,
+    #[serde(default)]
+    pub node_index: Option<usize>,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EvidenceDraft {
+    pub kind: EvidenceKind,
+    pub label: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AttackResult {
+    pub vector_id: String,
+    pub proven: bool,
+    pub confidence: Confidence,
+    pub severity: Severity,
+    pub title: String,
+    pub summary: String,
+    pub root_cause: String,
+    #[serde(default)]
+    pub exploit_steps: Vec<String>,
+    #[serde(default)]
+    pub observations: Vec<String>,
+    #[serde(default)]
+    pub remediation: String,
+    pub target: String,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<EvidenceDraft>,
+    #[serde(default)]
+    pub details: Value,
+}
+
+// ---------------------------------------------------------------------------
+// API views
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServerEvent {
+    pub seq: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub data: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Dashboard {
+    pub health: Health,
+    pub counts: DashboardCounts,
+    pub severity: Vec<SeverityCount>,
+    pub classes: Vec<ClassCount>,
+    pub recent_runs: Vec<Run>,
+    pub recent_findings: Vec<Finding>,
+    pub testnets: Vec<Testnet>,
+    pub vector_coverage: Vec<VectorCoverage>,
+    pub recent_events: Vec<ServerEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Health {
+    pub ok: bool,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub llm_configured: bool,
+    pub llm_model: Option<String>,
+    pub active_testnets: usize,
+    pub freenet_binary: String,
+    pub data_dir: String,
+    pub autonomy: Autonomy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DashboardCounts {
+    pub testnets: usize,
+    pub running_testnets: usize,
+    pub contracts: usize,
+    pub instances: usize,
+    pub vectors: usize,
+    pub implemented_vectors: usize,
+    pub proven_vectors: usize,
+    pub runs: usize,
+    pub active_runs: usize,
+    pub findings: usize,
+    pub confirmed_findings: usize,
+    pub critical_findings: usize,
+    pub evidence: usize,
+    pub skills: usize,
+    pub reports: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SeverityCount {
+    pub severity: Severity,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClassCount {
+    pub class: VectorClass,
+    pub label: String,
+    pub vectors: usize,
+    pub proven: usize,
+    pub findings: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VectorCoverage {
+    pub class: VectorClass,
+    pub label: String,
+    pub total: usize,
+    pub proven: usize,
+    pub implemented: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RunDetail {
+    pub run: Run,
+    #[serde(default)]
+    pub intents: Vec<Intent>,
+    #[serde(default)]
+    pub agents: Vec<Agent>,
+    #[serde(default)]
+    pub facts: Vec<Fact>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub events: Vec<AgentEvent>,
+}
+
+// ---------------------------------------------------------------------------
+// Request payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StartTestnetRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub gateways: Option<usize>,
+    #[serde(default)]
+    pub peers: Option<usize>,
+    #[serde(default)]
+    pub binary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ImportContractRequest {
+    pub artifact_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Hex parameters override. When absent the artifact's default params are used.
+    /// Lab vectors use this to create controlled instances of a real contract WASM.
+    #[serde(default)]
+    pub params_hex: Option<String>,
+    /// Hex initial state; when absent use the artifact default.
+    #[serde(default)]
+    pub state_hex: Option<String>,
+    /// Import on every node (default true).
+    #[serde(default = "default_true")]
+    pub all_nodes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegisterContractRequest {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    /// One of: wasm_path, wasm_base64, preset.
+    #[serde(default)]
+    pub wasm_path: Option<String>,
+    #[serde(default)]
+    pub wasm_base64: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Hex parameters; optional for presets.
+    #[serde(default)]
+    pub params_hex: Option<String>,
+    /// Hex initial state; optional.
+    #[serde(default)]
+    pub state_hex: Option<String>,
+    #[serde(default)]
+    pub default_state_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CreateRunRequest {
+    pub goal: String,
+    #[serde(default)]
+    pub target_testnet_id: Option<String>,
+    #[serde(default)]
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
+    pub vector_ids: Vec<String>,
+    /// "auto" | "deterministic" | "llm"
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub autonomy: Option<Autonomy>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub worker_count: Option<u32>,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RunActionResponse {
+    pub run_id: String,
+    pub status: RunStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AttackRequest {
+    #[serde(default)]
+    pub testnet_id: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub node_index: Option<usize>,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ManualUpdateRequest {
+    pub kind: String,
+    pub data_hex: String,
+    #[serde(default)]
+    pub node_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GraphView {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}

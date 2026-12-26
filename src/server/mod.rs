@@ -1,0 +1,1140 @@
+//! Axum HTTP server: REST API, SSE live events, MCP JSON-RPC, embedded SPA.
+//!
+//! Everything the browser sees is served from this process. The API contract is
+//! documented in `docs/API.md`.
+
+use crate::model::*;
+use crate::state::AppState;
+use crate::{attacks, freenet, pipeline, report, skills, ui};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use futures::Stream;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+type App = Arc<AppState>;
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("{e:#}"),
+        }
+    }
+}
+
+impl From<String> for ApiError {
+    fn from(e: String) -> Self {
+        Self::bad(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+pub fn router(state: App) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(style))
+        .route("/app.js", get(app_js))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        // --- health / dashboard / settings
+        .route("/api/health", get(health))
+        .route("/api/dashboard", get(dashboard))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/events", get(sse_events))
+        // --- testnets
+        .route("/api/testnets", get(list_testnets).post(start_testnet))
+        .route("/api/testnets/{id}", get(get_testnet).delete(delete_testnet))
+        .route("/api/testnets/{id}/logs", get(node_logs))
+        .route("/api/testnets/{id}/smoke", post(smoke_test))
+        .route("/api/testnets/{id}/import", post(import_contract))
+        .route("/api/testnets/{id}/instances", get(testnet_instances))
+        // --- contracts / instances
+        .route("/api/contracts", get(list_contracts).post(register_contract))
+        .route("/api/contracts/{id}", get(get_contract))
+        .route("/api/contracts/{id}/wasm", get(contract_wasm))
+        .route("/api/instances", get(list_instances))
+        .route("/api/instances/{id}", get(get_instance).delete(delete_instance))
+        .route("/api/instances/{id}/state", get(instance_state))
+        .route("/api/instances/{id}/manual-update", post(instance_manual_update))
+        // --- vectors
+        .route("/api/vectors", get(list_vectors))
+        .route("/api/vectors/{id}", get(get_vector))
+        .route("/api/vectors/{id}/run", post(run_vector))
+        .route("/api/vectors/{id}/runs", get(vector_runs))
+        // --- runs
+        .route("/api/runs", get(list_runs).post(create_run))
+        .route("/api/runs/{id}", get(get_run))
+        .route("/api/runs/{id}/pause", post(pause_run))
+        .route("/api/runs/{id}/resume", post(resume_run))
+        .route("/api/runs/{id}/cancel", post(cancel_run))
+        .route("/api/runs/{id}/fork", post(fork_run))
+        .route("/api/runs/{id}/events", get(run_events))
+        .route("/api/runs/{id}/transcript", get(run_transcript))
+        // --- graph
+        .route("/api/graph", get(get_graph))
+        // --- findings / evidence
+        .route("/api/findings", get(list_findings).post(create_finding))
+        .route("/api/findings/{id}", get(get_finding).patch(patch_finding))
+        .route("/api/evidence", get(list_evidence))
+        .route("/api/evidence/{id}", get(get_evidence))
+        .route("/api/evidence/{id}/raw", get(evidence_raw))
+        // --- skills / reports
+        .route("/api/skills", get(list_skills))
+        .route("/api/skills/reload", post(reload_skills))
+        .route("/api/skills/{id}", get(get_skill))
+        .route("/api/reports", get(list_reports).post(generate_report))
+        .route("/api/reports/{id}", get(get_report))
+        .route("/api/reports/{id}/download", get(download_report))
+        // --- MCP
+        .route("/mcp", get(mcp_info).post(mcp_rpc))
+        .fallback(fallback)
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Static UI
+// ---------------------------------------------------------------------------
+
+async fn index() -> Html<&'static str> {
+    Html(ui::INDEX_HTML)
+}
+
+async fn style() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        ui::STYLE_CSS,
+    )
+        .into_response()
+}
+
+async fn app_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        ui::APP_JS,
+    )
+        .into_response()
+}
+
+async fn fallback(uri: axum::http::Uri) -> Response {
+    if uri.path().starts_with("/api/") || uri.path() == "/mcp" {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no route for {}", uri.path()) })),
+        )
+            .into_response()
+    } else {
+        Html(ui::INDEX_HTML).into_response()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health, settings, dashboard
+// ---------------------------------------------------------------------------
+
+fn health_view(state: &AppState) -> Health {
+    let s = state.settings();
+    let running = state
+        .db
+        .list_testnets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.status == TestnetStatus::Running)
+        .count();
+    Health {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        llm_configured: !s.llm_api_key.trim().is_empty(),
+        llm_model: Some(s.llm_model),
+        active_testnets: running,
+        freenet_binary: state.config.resolve_binary(Some(&s.freenet_binary)),
+        data_dir: state.config.data_dir.to_string_lossy().to_string(),
+        autonomy: s.autonomy,
+    }
+}
+
+async fn health(State(state): State<App>) -> Json<Health> {
+    Json(health_view(&state))
+}
+
+fn settings_view(state: &AppState) -> Value {
+    let s = state.settings();
+    let masked = if s.llm_api_key.is_empty() {
+        String::new()
+    } else {
+        "********".to_string()
+    };
+    json!({
+        "settings": {
+            "llm_base_url": s.llm_base_url,
+            "llm_model": s.llm_model,
+            "llm_api_key": masked,
+            "llm_configured": !s.llm_api_key.is_empty(),
+            "autonomy": s.autonomy,
+            "default_gateways": s.default_gateways,
+            "default_peers": s.default_peers,
+            "default_workers": s.default_workers,
+            "default_max_steps": s.default_max_steps,
+            "default_token_budget": s.default_token_budget,
+            "freenet_binary": s.freenet_binary,
+            "data_dir": state.config.data_dir.to_string_lossy(),
+            "skills_dir": state.config.skills_dir.to_string_lossy(),
+            "assets_dir": state.config.assets_dir.to_string_lossy(),
+        },
+        "raw": state.db.all_settings().unwrap_or_default(),
+    })
+}
+
+async fn get_settings(State(state): State<App>) -> Json<Value> {
+    Json(settings_view(&state))
+}
+
+async fn put_settings(
+    State(state): State<App>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad("expected a JSON object"))?;
+    if let (Some(k), Some(v)) = (obj.get("key").and_then(|v| v.as_str()), obj.get("value")) {
+        let val = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        state.db.set_setting(k, &val)?;
+    } else {
+        for (k, v) in obj {
+            if k == "settings" || k == "raw" || k == "ok" {
+                continue;
+            }
+            let val = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            if k == "llm_api_key" && (val == "********" || val.is_empty()) {
+                continue;
+            }
+            if k == "autonomy" {
+                val.parse::<Autonomy>()
+                    .map_err(|e| ApiError::bad(e))?;
+            }
+            state.db.set_setting(k, &val)?;
+        }
+    }
+    if obj.get("key").is_none() {
+        // Do not preserve the old llm_api_key if the caller supplied a non-empty value;
+        // put_settings above skips masked/empty.
+    }
+    Ok(Json(settings_view(&state)))
+}
+
+async fn dashboard(State(state): State<App>) -> Result<Json<Dashboard>, ApiError> {
+    let testnets = state.db.list_testnets()?;
+    let artifacts = state.db.list_artifacts()?;
+    let instances = state.db.list_instances()?;
+    let runs = state.db.list_runs(50)?;
+    let findings = state.db.list_findings()?;
+    let evidence = state.db.list_evidence()?;
+    let reports = state.db.list_reports()?;
+    let skill_list = skills::list_skills(&state);
+    let vectors = attacks::list_vectors(&state).unwrap_or_default();
+
+    let running_testnets = testnets
+        .iter()
+        .filter(|t| t.status == TestnetStatus::Running)
+        .count();
+    let active_runs = runs
+        .iter()
+        .filter(|r| matches!(r.status, RunStatus::Queued | RunStatus::Planning | RunStatus::Running | RunStatus::Paused))
+        .count();
+    let proven_vectors = vectors.iter().filter(|v| v.proven).count();
+    let implemented_vectors = vectors.iter().filter(|v| v.def.implemented).count();
+    let confirmed_findings = findings
+        .iter()
+        .filter(|f| f.status == FindingStatus::Confirmed)
+        .count();
+    let critical_findings = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .count();
+
+    let counts = DashboardCounts {
+        testnets: testnets.len(),
+        running_testnets,
+        contracts: artifacts.len(),
+        instances: instances.len(),
+        vectors: vectors.len(),
+        implemented_vectors,
+        proven_vectors,
+        runs: runs.len(),
+        active_runs,
+        findings: findings.len(),
+        confirmed_findings,
+        critical_findings,
+        evidence: evidence.len(),
+        skills: skill_list.len(),
+        reports: reports.len(),
+    };
+
+    // Severity distribution.
+    let mut sev: Vec<SeverityCount> = Vec::new();
+    for s in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+        let count = findings.iter().filter(|f| f.severity == s).count();
+        if count > 0 || s != Severity::Info {
+            sev.push(SeverityCount { severity: s, count });
+        }
+    }
+
+    // Class coverage.
+    let mut classes: Vec<ClassCount> = Vec::new();
+    let all_classes = [
+        VectorClass::Backdating,
+        VectorClass::StaleState,
+        VectorClass::SignatureSpoofing,
+        VectorClass::OrderExecution,
+        VectorClass::Authorization,
+        VectorClass::Availability,
+        VectorClass::DataIntegrity,
+        VectorClass::HostTrust,
+        VectorClass::Control,
+    ];
+    for c in all_classes {
+        let vs: Vec<&VectorView> = vectors.iter().filter(|v| v.def.class == c).collect();
+        let class_findings = findings.iter().filter(|f| f.class == c).count();
+        if vs.is_empty() && class_findings == 0 {
+            continue;
+        }
+        classes.push(ClassCount {
+            class: c,
+            label: c.label().to_string(),
+            vectors: vs.len(),
+            proven: vs.iter().filter(|v| v.proven).count(),
+            findings: class_findings,
+        });
+    }
+
+    let vector_coverage: Vec<VectorCoverage> = classes
+        .iter()
+        .map(|c| VectorCoverage {
+            class: c.class,
+            label: c.label.clone(),
+            total: c.vectors,
+            proven: c.proven,
+            implemented: vectors
+                .iter()
+                .filter(|v| v.def.class == c.class && v.def.implemented)
+                .count(),
+        })
+        .collect();
+
+    let mut recent_findings = findings.clone();
+    recent_findings.sort_by(|a, b| {
+        b.severity
+            .rank()
+            .cmp(&a.severity.rank())
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    recent_findings.truncate(8);
+
+    let mut recent_events: Vec<ServerEvent> = state
+        .db
+        .list_recent_events(40)?
+        .into_iter()
+        .map(|e| ServerEvent {
+            seq: e.id as u64,
+            kind: "agent_event".to_string(),
+            run_id: Some(e.run_id.clone()),
+            agent_id: Some(e.agent_id.clone()),
+            data: json!({
+                "id": e.id, "seq": e.seq, "kind": e.kind, "message": e.message,
+                "data": e.data, "created_at": e.created_at, "run_id": e.run_id,
+                "agent_id": e.agent_id
+            }),
+            created_at: e.created_at,
+        })
+        .collect();
+    recent_events.sort_by_key(|e| e.seq);
+
+    let health = health_view(&state);
+    Ok(Json(Dashboard {
+        health,
+        counts,
+        severity: sev,
+        classes,
+        recent_runs: runs.into_iter().take(8).collect(),
+        recent_findings,
+        testnets,
+        vector_coverage,
+        recent_events,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// SSE
+// ---------------------------------------------------------------------------
+
+async fn sse_events(
+    State(state): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    let filter = q.get("run_id").cloned().filter(|s| !s.is_empty());
+    let stream = futures::stream::unfold((rx, filter), |(mut rx, filter)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(f) = &filter {
+                        if ev.run_id.as_deref() != Some(f.as_str()) {
+                            continue;
+                        }
+                    }
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                    let sse = Event::default().event(ev.kind.clone()).data(data);
+                    return Some((Ok::<_, Infallible>(sse), (rx, filter)));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+}
+
+// ---------------------------------------------------------------------------
+// Testnets / contracts
+// ---------------------------------------------------------------------------
+
+async fn list_testnets(State(state): State<App>) -> Result<Json<Vec<Testnet>>, ApiError> {
+    Ok(Json(state.db.list_testnets()?))
+}
+
+async fn start_testnet(
+    State(state): State<App>,
+    Json(req): Json<StartTestnetRequest>,
+) -> Result<Json<Testnet>, ApiError> {
+    Ok(Json(freenet::start_testnet(&state, req).await?))
+}
+
+async fn get_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Testnet>, ApiError> {
+    state
+        .db
+        .get_testnet(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown testnet {id}")))
+}
+
+async fn delete_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    freenet::stop_testnet(&state, &id).await?;
+    state.db.delete_testnet(&id)?;
+    Ok(Json(json!({ "ok": true, "stopped": true })))
+}
+
+async fn node_logs(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let node = q.get("node").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let lines = q.get("lines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+    Ok(Json(freenet::list_node_logs(&state, &id, node, lines).await?))
+}
+
+async fn smoke_test(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(freenet::smoke_test(&state, &id).await?))
+}
+
+async fn import_contract(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<ImportContractRequest>,
+) -> Result<Json<ContractInstance>, ApiError> {
+    Ok(Json(freenet::import_instance(&state, &id, req).await?))
+}
+
+async fn testnet_instances(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Vec<ContractInstance>>, ApiError> {
+    Ok(Json(state.db.list_instances_for_testnet(&id)?))
+}
+
+async fn list_contracts(State(state): State<App>) -> Result<Json<Vec<ContractArtifact>>, ApiError> {
+    Ok(Json(state.db.list_artifacts()?))
+}
+
+async fn get_contract(State(state): State<App>, Path(id): Path<String>) -> Result<Json<ContractArtifact>, ApiError> {
+    state
+        .db
+        .get_artifact(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown artifact {id}")))
+}
+
+async fn register_contract(
+    State(state): State<App>,
+    Json(req): Json<RegisterContractRequest>,
+) -> Result<Json<ContractArtifact>, ApiError> {
+    Ok(Json(freenet::register_contract(&state, req).await?))
+}
+
+async fn contract_wasm(State(state): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let a = state
+        .db
+        .get_artifact(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown artifact {id}")))?;
+    let bytes = std::fs::read(&a.wasm_path)
+        .map_err(|e| ApiError::bad(format!("read {}: {e}", a.wasm_path)))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/wasm"));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("inline; filename=\"{}.wasm\"", a.id)).unwrap_or(HeaderValue::from_static("inline")),
+    );
+    Ok((headers, bytes).into_response())
+}
+
+async fn list_instances(State(state): State<App>) -> Result<Json<Vec<ContractInstance>>, ApiError> {
+    Ok(Json(state.db.list_instances()?))
+}
+
+async fn get_instance(State(state): State<App>, Path(id): Path<String>) -> Result<Json<ContractInstance>, ApiError> {
+    state
+        .db
+        .get_instance(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown instance {id}")))
+}
+
+async fn delete_instance(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.db.delete_instance(&id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn instance_state(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let node = q.get("node").and_then(|s| s.parse::<usize>().ok());
+    Ok(Json(freenet::get_instance_state(&state, &id, node).await?))
+}
+
+async fn instance_manual_update(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<ManualUpdateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(freenet::manual_update(&state, &id, req).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Vectors
+// ---------------------------------------------------------------------------
+
+async fn list_vectors(State(state): State<App>) -> Result<Json<Vec<VectorView>>, ApiError> {
+    Ok(Json(attacks::list_vectors(&state)?))
+}
+
+async fn get_vector(State(state): State<App>, Path(id): Path<String>) -> Result<Json<VectorView>, ApiError> {
+    attacks::get_vector(&state, &id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown vector {id}")))
+}
+
+async fn run_vector(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<AttackRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let detail = pipeline::run_single_vector(&state, &id, req).await?;
+    let finding = detail.findings.first().cloned();
+    let result = finding
+        .as_ref()
+        .and_then(|f| f.details.get("result").cloned())
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "run": detail.run,
+        "intents": detail.intents,
+        "agents": detail.agents,
+        "facts": detail.facts,
+        "findings": detail.findings,
+        "events": detail.events,
+        "finding": finding,
+        "result": result,
+    })))
+}
+
+async fn vector_runs(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Vec<Run>>, ApiError> {
+    let runs: Vec<Run> = state
+        .db
+        .list_runs(200)?
+        .into_iter()
+        .filter(|r| r.vector_ids.iter().any(|v| v == &id))
+        .collect();
+    Ok(Json(runs))
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------
+
+async fn list_runs(
+    State(state): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Run>>, ApiError> {
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
+    Ok(Json(state.db.list_runs(limit)?))
+}
+
+async fn create_run(State(state): State<App>, Json(req): Json<CreateRunRequest>) -> Result<Json<Run>, ApiError> {
+    let run = pipeline::create_run(&state, req)?;
+    let run_id = run.id.clone();
+    let st = state.clone();
+    pipeline::start_run(st, run_id).await?;
+    Ok(Json(run))
+}
+
+async fn get_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunDetail>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let detail = RunDetail {
+        intents: state.db.list_intents(&id)?,
+        agents: state.db.list_agents(&id)?,
+        facts: state.db.list_facts(&id)?,
+        findings: state.db.list_findings_for_run(&id)?,
+        events: state.db.list_events(&id, 0, 2000)?,
+        run,
+    };
+    Ok(Json(detail))
+}
+
+async fn pause_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunActionResponse>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.status.is_terminal() {
+        return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
+    }
+    state.pause_run(&id);
+    let updated = state.update_run(&id, |r| {
+        if !r.status.is_terminal() {
+            r.status = RunStatus::Paused;
+        }
+    })?;
+    let status = updated.map(|r| r.status).unwrap_or(RunStatus::Paused);
+    Ok(Json(RunActionResponse { run_id: id, status, message: "pause requested".into() }))
+}
+
+async fn resume_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunActionResponse>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.status.is_terminal() {
+        return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
+    }
+    state.resume_run(&id);
+    let updated = state.update_run(&id, |r| {
+        if r.status == RunStatus::Paused {
+            r.status = RunStatus::Running;
+        }
+    })?;
+    let status = updated.map(|r| r.status).unwrap_or(RunStatus::Running);
+    Ok(Json(RunActionResponse { run_id: id, status, message: "resumed".into() }))
+}
+
+async fn cancel_run(State(state): State<App>, Path(id): Path<String>) -> Result<Json<RunActionResponse>, ApiError> {
+    let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.status.is_terminal() {
+        return Ok(Json(RunActionResponse { run_id: id, status: run.status, message: "run already finished".into() }));
+    }
+    state.cancel_run(&id);
+    let updated = state.update_run(&id, |r| {
+        r.status = RunStatus::Cancelled;
+        r.finished_at = Some(now_iso());
+        r.summary = Some("cancelled by operator".into());
+    })?;
+    let status = updated.map(|r| r.status).unwrap_or(RunStatus::Cancelled);
+    Ok(Json(RunActionResponse { run_id: id, status, message: "cancelled".into() }))
+}
+
+async fn fork_run(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Run>, ApiError> {
+    Ok(Json(pipeline::fork_run(&state, &id, body).await?))
+}
+
+async fn run_events(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<AgentEvent>>, ApiError> {
+    let after = q.get("after").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(2000);
+    Ok(Json(state.db.list_events(&id, after, limit)?))
+}
+
+async fn run_transcript(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let mut agents = Vec::new();
+    for agent in state.db.list_agents(&id)? {
+        let events = state.db.list_agent_events(&agent.id, -1, 2000)?;
+        agents.push(json!({ "agent": agent, "events": events }));
+    }
+    Ok(Json(json!({ "run": run, "agents": agents })))
+}
+
+async fn get_graph(
+    State(state): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<GraphView>, ApiError> {
+    let run_id = q.get("run_id").map(String::as_str).filter(|s| !s.is_empty());
+    Ok(Json(state.db.list_graph(run_id)?))
+}
+
+// ---------------------------------------------------------------------------
+// Findings / evidence
+// ---------------------------------------------------------------------------
+
+async fn list_findings(
+    State(state): State<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<Finding>>, ApiError> {
+    let mut findings = state.db.list_findings()?;
+    if let Some(v) = q.get("severity").filter(|s| !s.is_empty()) {
+        findings.retain(|f| f.severity.as_str() == v);
+    }
+    if let Some(v) = q.get("class").filter(|s| !s.is_empty()) {
+        findings.retain(|f| f.class.as_str() == v);
+    }
+    if let Some(v) = q.get("status").filter(|s| !s.is_empty()) {
+        findings.retain(|f| f.status.as_str() == v);
+    }
+    if let Some(v) = q.get("run_id").filter(|s| !s.is_empty()) {
+        findings.retain(|f| f.run_id.as_deref() == Some(v.as_str()));
+    }
+    if let Some(v) = q.get("vector_id").filter(|s| !s.is_empty()) {
+        findings.retain(|f| f.vector_id.as_deref() == Some(v.as_str()));
+    }
+    if let Some(v) = q.get("q").filter(|s| !s.is_empty()) {
+        let needle = v.to_lowercase();
+        findings.retain(|f| {
+            f.title.to_lowercase().contains(&needle)
+                || f.summary.to_lowercase().contains(&needle)
+                || f.root_cause.to_lowercase().contains(&needle)
+                || f.code.to_lowercase().contains(&needle)
+        });
+    }
+    findings.sort_by(|a, b| {
+        b.severity
+            .rank()
+            .cmp(&a.severity.rank())
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    Ok(Json(findings))
+}
+
+async fn create_finding(State(state): State<App>, Json(mut f): Json<Finding>) -> Result<Json<Finding>, ApiError> {
+    if f.id.trim().is_empty() {
+        f.id = new_id("finding");
+    }
+    if f.title.trim().is_empty() {
+        return Err(ApiError::bad("finding title is required"));
+    }
+    let now = now_iso();
+    if f.created_at.is_empty() {
+        f.created_at = now.clone();
+    }
+    f.updated_at = now;
+    state.db.save_finding(&f)?;
+    state.emit("finding", f.run_id.as_deref(), None, serde_json::to_value(&f).unwrap_or(Value::Null));
+    Ok(Json(f))
+}
+
+async fn get_finding(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let finding = state
+        .db
+        .get_finding(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown finding {id}")))?;
+    let evidence = state.db.evidence_for_finding(&id)?;
+    Ok(Json(json!({ "finding": finding, "evidence": evidence })))
+}
+
+async fn patch_finding(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Finding>, ApiError> {
+    let mut finding = state
+        .db
+        .get_finding(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown finding {id}")))?;
+    if let Some(v) = body.get("status").and_then(|v| v.as_str()) {
+        finding.status = v.parse::<FindingStatus>().map_err(ApiError::bad)?;
+    }
+    if let Some(v) = body.get("severity").and_then(|v| v.as_str()) {
+        finding.severity = v.parse::<Severity>().map_err(ApiError::bad)?;
+    }
+    if let Some(v) = body.get("summary").and_then(|v| v.as_str()) {
+        finding.summary = v.to_string();
+    }
+    if let Some(v) = body.get("remediation").and_then(|v| v.as_str()) {
+        finding.remediation = v.to_string();
+    }
+    if let Some(v) = body.get("title").and_then(|v| v.as_str()) {
+        finding.title = v.to_string();
+    }
+    if let Some(v) = body.get("root_cause").and_then(|v| v.as_str()) {
+        finding.root_cause = v.to_string();
+    }
+    if let Some(v) = body.get("confidence").and_then(|v| v.as_str()) {
+        finding.confidence = v.parse::<Confidence>().map_err(ApiError::bad)?;
+    }
+    finding.updated_at = now_iso();
+    state.db.save_finding(&finding)?;
+    state.emit("finding", finding.run_id.as_deref(), None, serde_json::to_value(&finding).unwrap_or(Value::Null));
+    Ok(Json(finding))
+}
+
+async fn list_evidence(State(state): State<App>) -> Result<Json<Vec<Evidence>>, ApiError> {
+    Ok(Json(state.db.list_evidence()?))
+}
+
+async fn get_evidence(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Evidence>, ApiError> {
+    state
+        .db
+        .get_evidence(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown evidence {id}")))
+}
+
+async fn evidence_raw(State(state): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let ev = state
+        .db
+        .get_evidence(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown evidence {id}")))?;
+    let bytes = state.read_evidence(&ev)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&ev.content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("inline; filename=\"{}.bin\"", ev.id)).unwrap_or(HeaderValue::from_static("inline")),
+    );
+    Ok((headers, bytes).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Skills / reports
+// ---------------------------------------------------------------------------
+
+async fn list_skills(State(state): State<App>) -> Json<Vec<SkillInfo>> {
+    Json(skills::list_skills(&state))
+}
+
+async fn get_skill(State(state): State<App>, Path(id): Path<String>) -> Result<Json<SkillInfo>, ApiError> {
+    skills::get_skill(&state, &id)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown skill {id}")))
+}
+
+async fn reload_skills(State(state): State<App>) -> Json<Value> {
+    let loaded = skills::load_skills(&state.config.skills_dir);
+    Json(json!({ "ok": true, "count": loaded.len() }))
+}
+
+async fn list_reports(State(state): State<App>) -> Result<Json<Vec<ReportInfo>>, ApiError> {
+    Ok(Json(state.db.list_reports()?))
+}
+
+async fn generate_report(
+    State(state): State<App>,
+    Json(body): Json<Value>,
+) -> Result<Json<ReportInfo>, ApiError> {
+    let run_id = body.get("run_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let title = body.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let format = body.get("format").and_then(|v| v.as_str()).unwrap_or("md");
+    Ok(Json(report::generate_report(&state, run_id, title, format)?))
+}
+
+async fn get_report(State(state): State<App>, Path(id): Path<String>) -> Result<Json<ReportInfo>, ApiError> {
+    state
+        .db
+        .get_report(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown report {id}")))
+}
+
+async fn download_report(State(state): State<App>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let rep = state
+        .db
+        .get_report(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown report {id}")))?;
+    let bytes = std::fs::read(&rep.path).map_err(|e| ApiError::bad(format!("read report: {e}")))?;
+    let ctype = match rep.format.as_str() {
+        "json" => "application/json",
+        "csv" => "text/csv; charset=utf-8",
+        _ => "text/markdown; charset=utf-8",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", rep.filename)).unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    Ok((headers, bytes).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// MCP (minimal Streamable HTTP JSON-RPC)
+// ---------------------------------------------------------------------------
+
+fn mcp_tools() -> Value {
+    json!([
+        {
+            "name": "list_vectors",
+            "description": "List the Freenet attack-vector catalog with class, severity, targets and proven status.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_findings",
+            "description": "List evidence-backed findings, optionally filtered by severity/class/status/run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "severity": { "type": "string" },
+                    "class": { "type": "string" },
+                    "status": { "type": "string" },
+                    "run_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_finding",
+            "description": "Get one finding with its evidence metadata.",
+            "inputSchema": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } }
+        },
+        {
+            "name": "start_run",
+            "description": "Start an agentic run: goal -> planner -> intents -> workers -> evidence -> findings.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": { "type": "string" },
+                    "target_testnet_id": { "type": "string" },
+                    "target_instance_id": { "type": "string" },
+                    "vector_ids": { "type": "array", "items": { "type": "string" } },
+                    "planner": { "type": "string" },
+                    "worker_count": { "type": "integer" },
+                    "max_steps": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "run_status",
+            "description": "Get a run, its intents, agents, facts and findings.",
+            "inputSchema": { "type": "object", "required": ["run_id"], "properties": { "run_id": { "type": "string" } } }
+        },
+        {
+            "name": "run_vector",
+            "description": "Execute a single attack vector against a running testnet/instance and return the resulting run.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["vector_id"],
+                "properties": {
+                    "vector_id": { "type": "string" },
+                    "testnet_id": { "type": "string" },
+                    "instance_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "export_report",
+            "description": "Generate a markdown, JSON or CSV report of findings (optionally for one run).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "format": { "type": "string", "enum": ["md", "json", "csv"] }
+                }
+            }
+        }
+    ])
+}
+
+async fn mcp_info() -> Json<Value> {
+    Json(json!({
+        "name": "freenet-artex",
+        "version": env!("CARGO_PKG_VERSION"),
+        "transport": "streamable-http",
+        "tools": mcp_tools().as_array().map(|a| a.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>()).unwrap_or_default(),
+    }))
+}
+
+async fn mcp_rpc(State(state): State<App>, Json(req): Json<Value>) -> Response {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if id.is_null() {
+        // JSON-RPC notification (e.g. notifications/initialized).
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let result: Result<Value, String> = match method {
+        "initialize" => {
+            let proto = params
+                .get("protocolVersion")
+                .and_then(|p| p.as_str())
+                .unwrap_or("2025-03-26");
+            Ok(json!({
+                "protocolVersion": proto,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "freenet-artex", "version": env!("CARGO_PKG_VERSION") }
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": mcp_tools() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match mcp_call(&state, name, args).await {
+                Ok(v) => Ok(json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()) }],
+                    "isError": false
+                })),
+                Err(e) => Ok(json!({
+                    "content": [{ "type": "text", "text": e }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err(format!("unknown method {other}")),
+    };
+
+    match result {
+        Ok(r) => Json(json!({ "jsonrpc": "2.0", "id": id, "result": r })).into_response(),
+        Err(e) => Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } })).into_response(),
+    }
+}
+
+async fn mcp_call(state: &App, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "list_vectors" => {
+            let v = attacks::list_vectors(state).map_err(|e| e.to_string())?;
+            Ok(json!({ "vectors": v }))
+        }
+        "list_findings" => {
+            let mut findings = state.db.list_findings().map_err(|e| e.to_string())?;
+            for (key, field) in [("severity", "severity"), ("class", "class"), ("status", "status"), ("run_id", "run_id")] {
+                if let Some(v) = args.get(key).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    findings.retain(|f| match field {
+                        "severity" => f.severity.as_str() == v,
+                        "class" => f.class.as_str() == v,
+                        "status" => f.status.as_str() == v,
+                        "run_id" => f.run_id.as_deref() == Some(v),
+                        _ => true,
+                    });
+                }
+            }
+            Ok(json!({ "findings": findings }))
+        }
+        "get_finding" => {
+            let id = args.get("id").and_then(|v| v.as_str()).ok_or("id is required")?;
+            let f = state.db.get_finding(id).map_err(|e| e.to_string())?.ok_or("finding not found")?;
+            let ev = state.db.evidence_for_finding(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "finding": f, "evidence": ev }))
+        }
+        "start_run" => {
+            let req: CreateRunRequest = serde_json::from_value(args).map_err(|e| format!("invalid start_run arguments: {e}"))?;
+            let run = pipeline::create_run(state, req).map_err(|e| e.to_string())?;
+            let run_id = run.id.clone();
+            pipeline::start_run(state.clone(), run_id).await.map_err(|e| e.to_string())?;
+            Ok(json!({ "run": run }))
+        }
+        "run_status" => {
+            let id = args.get("run_id").and_then(|v| v.as_str()).ok_or("run_id is required")?;
+            let run = state.db.get_run(id).map_err(|e| e.to_string())?.ok_or("run not found")?;
+            let intents = state.db.list_intents(id).map_err(|e| e.to_string())?;
+            let findings = state.db.list_findings_for_run(id).map_err(|e| e.to_string())?;
+            let agents = state.db.list_agents(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "run": run, "intents": intents, "findings": findings, "agents": agents }))
+        }
+        "run_vector" => {
+            let vector_id = args.get("vector_id").and_then(|v| v.as_str()).ok_or("vector_id is required")?;
+            let req: AttackRequest = serde_json::from_value(args).map_err(|e| format!("invalid run_vector arguments: {e}"))?;
+            let detail = pipeline::run_single_vector(state, vector_id, req).await.map_err(|e| e.to_string())?;
+            Ok(json!({ "run": detail.run, "findings": detail.findings, "facts": detail.facts }))
+        }
+        "export_report" => {
+            let run_id = args.get("run_id").and_then(|v| v.as_str());
+            let title = args.get("title").and_then(|v| v.as_str());
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("md");
+            let rep = report::generate_report(state, run_id, title, format).map_err(|e| e.to_string())?;
+            Ok(json!({ "report": rep }))
+        }
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serve
+// ---------------------------------------------------------------------------
+
+pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+    let local = listener.local_addr()?;
+    println!("freenet-artex listening on http://{local}");
+    println!("  UI:  http://{local}/");
+    println!("  API: http://{local}/api/health");
+    println!("  MCP: http://{local}/mcp");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("\nshutting down…");
+        })
+        .await?;
+    Ok(())
+}

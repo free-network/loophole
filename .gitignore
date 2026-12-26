@@ -8,3 +8,7 @@
 .env
 .DS_Store
 node_modules/
+**/.cargo-target/
+research/**/work/
+research/**/node*/
+*.dis
