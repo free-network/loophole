@@ -264,6 +264,37 @@ function fmtDuration(totalSecs) {
   if (h < 24) return `${h}h ${m % 60}m`;
   return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
+// Wall-clock durations for budgets: drop the zero trailing unit so 3600s renders as
+// "1h", 28800s as "8h" and 38175s as "10h 36m" (budget copy stays readable next to
+// the raw second counts reported by the server).
+function fmtWallSecs(totalSecs) {
+  const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
+}
+// Same elapsed semantics as the supervisor: whole seconds from run.started_at to now
+// (pause time and time spent stopped after a failure both count toward wall clock).
+function wallElapsedSecs(run) {
+  const started = parseDate(run && run.started_at);
+  if (!started) return 0;
+  const secs = Math.floor((Date.now() - started.getTime()) / 1000);
+  return Number.isFinite(secs) && secs > 0 ? secs : 0;
+}
+// Wall clock used for the run progress line: active runs keep counting to now; finished
+// runs stop at finished_at (the cap no longer applies once the run has ended, so a
+// completed run must not drift into "wall budget exhausted" as time passes).
+function wallUsedSecs(run) {
+  const started = parseDate(run && run.started_at);
+  if (!started) return 0;
+  const ended = parseDate(run && run.finished_at);
+  const secs = Math.floor(((ended || new Date()).getTime() - started.getTime()) / 1000);
+  return Number.isFinite(secs) && secs > 0 ? secs : 0;
+}
 function formatUptime(secs) {
   const s = Math.max(0, Math.floor(Number(secs) || 0));
   if (s < 60) return `${s}s`;
@@ -3322,6 +3353,12 @@ function eventPresentation(ev) {
       const extra = d.resumed ? ' · resumed' : '';
       return { icon: 'plus', tone: 'k-run', title: 'Tokens added', text: `run ${shortId(String(rid || ''), 12)} — +${fmtNum(added)} tokens${budget ? ` (budget ${fmtNum(budget)})` : ' (unlimited)'}${extra}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
     }
+    if (d.action === 'wall_extended') {
+      const added = Math.max(0, Math.floor(Number(d.added_secs) || 0));
+      const maxWall = Math.max(0, Math.floor(Number(d.max_wall_secs) || 0));
+      const extra = d.resumed ? ' · resumed' : '';
+      return { icon: 'clock', tone: 'k-run', title: 'Wall clock extended', text: `run ${shortId(String(rid || ''), 12)} — +${fmtWallSecs(added)}${maxWall ? ` (max wall ${fmtWallSecs(maxWall)})` : ''}${extra}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+    }
     return { icon: 'activity', tone: 'k-run', title: 'Run', text: `${d.goal || rid || ''} — ${d.status || 'updated'}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
   }
   if (kind === 'testnet') {
@@ -5348,9 +5385,9 @@ function openCreateRunModal(opts = {}) {
           <div class="run-form-section-title" style="margin-top:12px">${icon('sliders')} Run budgets <span class="dim" style="font-weight:400;font-size:10.5px">— 0 = unlimited; defaults come from Settings → Autonomous agent budgets</span></div>
           <p class="hint" style="margin:2px 0 9px">There is no subagent-spawn or tool-call cap: the planner can spawn as many workers and make as many tool calls as its token budget allows. Workers inherit from the planner tree (up to half of its remaining budget per spawn), and the planner tree is aligned to the run token budget; work is bounded by the token budget, max wall seconds and max re-prompts.</p>
           <div class="form-grid cols-3">
-            <div class="field"><label class="field-label" for="run-token-budget">Token budget</label><input class="input" id="run-token-budget" type="number" min="0" step="1000" value="${esc(String(bTokens))}"><p class="hint">Prompt + completion tokens across all agents (0 = unlimited).</p></div>
-            <div class="field"><label class="field-label" for="run-max-wall">Max wall seconds</label><input class="input" id="run-max-wall" type="number" min="0" step="30" value="${esc(String(bWall))}"><p class="hint">Wall-clock cap, pause time included (0 = unlimited).</p></div>
-            <div class="field"><label class="field-label" for="run-max-rounds">Max re-prompts</label><input class="input" id="run-max-rounds" type="number" min="0" step="1" value="${esc(String(bRounds))}"><p class="hint">Planner continue rounds when goals remain open (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-token-budget">Token budget</label><div class="field-input-row"><input class="input" id="run-token-budget" type="number" min="0" max="20000000" step="1000" value="${esc(String(bTokens))}"><button class="btn btn-xs btn-secondary input-max-btn" type="button" data-run-max="20000000" data-run-max-target="#run-token-budget" aria-label="Set Token budget to maximum 20,000,000" title="Maximum allowed at creation: 20,000,000 tokens (20M)">Max</button></div><p class="hint">Prompt + completion tokens across all agents (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-wall">Max wall seconds</label><div class="field-input-row"><input class="input" id="run-max-wall" type="number" min="0" max="28800" step="30" value="${esc(String(bWall))}"><button class="btn btn-xs btn-secondary input-max-btn" type="button" data-run-max="28800" data-run-max-target="#run-max-wall" aria-label="Set Max wall seconds to maximum 28,800 (8h)" title="Maximum allowed at creation: 28,800 seconds (8h)">Max</button></div><p class="hint">Wall-clock cap, pause time included (0 = unlimited).</p></div>
+            <div class="field"><label class="field-label" for="run-max-rounds">Max re-prompts</label><div class="field-input-row"><input class="input" id="run-max-rounds" type="number" min="0" max="50" step="1" value="${esc(String(bRounds))}"><button class="btn btn-xs btn-secondary input-max-btn" type="button" data-run-max="50" data-run-max-target="#run-max-rounds" aria-label="Set Max re-prompts to maximum 50" title="Maximum allowed at creation: 50 re-prompts">Max</button></div><p class="hint">Planner continue rounds when goals remain open (0 = unlimited).</p></div>
           </div>
         </div>
         <div class="field">
@@ -5389,8 +5426,8 @@ function openCreateRunModal(opts = {}) {
           <p class="hint" style="margin-top:5px">${llmReady ? 'LLM is configured — auto uses it when a goal needs custom intents, and always falls back to deterministic planning.' : 'No LLM API key configured — auto and deterministic use the built-in planner. Add a key in Settings for LLM planning.'}</p>
         </div>
         <div class="form-grid cols-3">
-          <div class="field" id="run-workers-field"><label class="field-label" for="run-workers">Worker agents</label><input class="input" id="run-workers" type="number" min="1" max="16" step="1" value="${esc(String(defaultWorkers))}"><p class="hint">Vector pipeline only: 1–16 parallel worker agents. Autonomous runs have no subagent-spawn cap (no worker field is sent).</p></div>
-          <div class="field"><label class="field-label" for="run-max-steps">Max steps</label><input class="input" id="run-max-steps" type="number" min="1" max="512" step="1" value="64"><p class="hint">Budget cap before the run stops.</p></div>
+          <div class="field" id="run-workers-field"><label class="field-label" for="run-workers">Worker agents</label><div class="field-input-row"><input class="input" id="run-workers" type="number" min="1" max="16" step="1" value="${esc(String(defaultWorkers))}"><button class="btn btn-xs btn-secondary input-max-btn" type="button" data-run-max="16" data-run-max-target="#run-workers" aria-label="Set Worker agents to maximum 16" title="Maximum allowed at creation: 16 worker agents">Max</button></div><p class="hint">Vector pipeline only: 1–16 parallel worker agents. Autonomous runs have no subagent-spawn cap (no worker field is sent).</p></div>
+          <div class="field"><label class="field-label" for="run-max-steps">Max steps</label><div class="field-input-row"><input class="input" id="run-max-steps" type="number" min="1" max="512" step="1" value="64"><button class="btn btn-xs btn-secondary input-max-btn" type="button" data-run-max="512" data-run-max-target="#run-max-steps" aria-label="Set Max steps to maximum 512" title="Maximum allowed at creation: 512 steps">Max</button></div><p class="hint">Budget cap before the run stops.</p></div>
           <div class="field"><label class="field-label" for="run-autonomy">Autonomy</label><select class="select" id="run-autonomy"><option value="full">Full — act autonomously</option><option value="destructive_only">Destructive only — gate state writes</option><option value="ask">Ask first — confirm before acting</option></select><p class="hint">Policy hint passed to the run.</p></div>
         </div>
         <div id="run-error" hidden style="margin-top:11px"></div>
@@ -5447,6 +5484,24 @@ function openCreateRunModal(opts = {}) {
           listEl.querySelectorAll('.vector-pick').forEach((lbl) => { lbl.style.display = !n || (lbl.getAttribute('data-pick-search') || '').includes(n) ? '' : 'none'; });
         });
         cancelBtn.addEventListener('click', () => m.close());
+
+        // "Max" shortcuts: set a creation-time cap to the largest value the form validation
+        // (and server clamps) accept. `data-run-max` is the single source for the value, so
+        // the button can never push an input past what submit accepts; clicking also clears
+        // any stale launch error and returns focus to the field.
+        m.el.querySelectorAll('[data-run-max-target]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = btn.getAttribute('data-run-max-target') || '';
+            const input = target ? m.el.querySelector(target) : null;
+            if (!input) return;
+            input.value = btn.getAttribute('data-run-max') || '';
+            errBox.hidden = true;
+            errBox.innerHTML = '';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            input.focus();
+          });
+        });
 
         const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not launch run</span>${esc(msg)}</div></div>`; };
         formEl.addEventListener('submit', async (e) => {
@@ -5711,6 +5766,151 @@ function openAddTokensModal(run, onDone) {
           } catch (err) {
             m.setClosable(true);
             showErr(err.message || 'Could not add tokens to this run.');
+          }
+        });
+      });
+    },
+  });
+  return modal;
+}
+
+// ---------------------------------------------------------------------------
+// "Extend wall clock" modal (presets +1h / +2h / +4h + custom hours)
+// ---------------------------------------------------------------------------
+
+function runStoppedOnWallClock(run) {
+  if (!run || run.status !== 'failed') return false;
+  return /wall[-\s]?clock/i.test(`${run.error || ''}\n${run.summary || ''}`);
+}
+
+function openExtendWallModal(run, onDone) {
+  const maxWall = Math.max(0, Math.floor(Number(run.max_wall_secs) || 0));
+  const elapsed = wallElapsedSecs(run);
+  const wallFailure = runStoppedOnWallClock(run);
+  const presets = [1, 2, 4];
+  let selected = 1; // hours
+  // Same arithmetic as the server: a run that already overran its old cap gets the
+  // extension as headroom from now (max(old cap, elapsed) + added), not from the old cap.
+  const previewMax = (hours) => {
+    const base = maxWall ? Math.max(maxWall, elapsed) : elapsed;
+    return base + Math.round(hours * 3600);
+  };
+  const modal = openModal({
+    kicker: 'EXTEND WALL CLOCK',
+    title: 'Extend wall clock',
+    subtitle: wallFailure
+      ? `Run ${shortId(run.id, 18)} stopped on its wall-clock budget. Extending resumes it with a fresh planner — existing goals, facts, intents, findings and assets are kept.`
+      : `Extend the wall-clock budget of run ${shortId(run.id, 18)}. The run keeps running; no restart needed.`,
+    size: 'md',
+    body: `<form id="wall-form" class="stack-sm" novalidate>
+      <div class="token-grant-summary wall-grant-summary">
+        <div><span class="token-grant-k">Elapsed</span><b id="wall-elapsed">${esc(fmtWallSecs(elapsed))}</b><span class="dim">(${fmtNum(elapsed)}s wall clock since start)</span></div>
+        <div><span class="token-grant-k">Current max wall</span><b id="wall-current-max">${maxWall ? esc(fmtWallSecs(maxWall)) : 'unlimited'}</b>${maxWall ? `<span class="dim">(${fmtNum(maxWall)}s)</span>` : '<span class="dim">— no cap</span>'}</div>
+        <div><span class="token-grant-k">Extension</span><b id="wall-extension-preview">+${esc(fmtWallSecs(selected * 3600))}</b><span class="dim">wall clock</span></div>
+        <div><span class="token-grant-k">New max wall</span><b id="wall-new-max">${esc(fmtWallSecs(previewMax(selected)))}</b><span class="dim" id="wall-new-max-note"></span></div>
+      </div>
+      <p class="hint wall-arith-hint" id="wall-arith-hint"></p>
+      <div class="field">
+        <label class="field-label">Presets</label>
+        <div class="token-presets" role="group" aria-label="Preset wall-clock extensions">
+          ${presets.map((h) => `<button class="btn btn-secondary token-preset${h === selected ? ' is-active' : ''}" type="button" data-wall-preset="${h}" aria-pressed="${h === selected}">+${h}h</button>`).join('')}
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="wall-hours">Enter extension <span class="field-optional">hours</span></label>
+        <div class="token-amount-wrap"><input class="input" id="wall-hours" type="number" min="0.01" max="168" step="0.25" value="${selected}" inputmode="decimal" autocomplete="off" aria-describedby="wall-hours-hint wall-arith-hint"><span class="token-amount-suffix" aria-hidden="true">h</span></div>
+        <p class="hint" id="wall-hours-hint">Pick a preset or type an extension in hours (e.g. 1.5 = 1h 30m; up to 168 hours = 7 days, rounded to whole seconds). ${wallFailure ? 'The run resumes automatically with a fresh planner; existing goals, facts, intents, findings and assets are kept.' : 'The run keeps running; no restart needed.'}</p>
+      </div>
+      <div id="wall-error" hidden></div>
+    </form>`,
+    footer: `<span class="foot-note">${icon('info')} ${wallFailure ? 'The run will be resumed automatically.' : 'The run keeps running; no restart needed.'}</span><button class="btn btn-secondary" type="button" data-wall-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="wall-form" id="wall-submit">${icon('clock')} Extend wall clock</button>`,
+    initialFocus: '#wall-hours',
+    onMount: (m) => {
+      const input = m.el.querySelector('#wall-hours');
+      const errBox = m.el.querySelector('#wall-error');
+      const preview = m.el.querySelector('#wall-extension-preview');
+      const newMax = m.el.querySelector('#wall-new-max');
+      const newMaxNote = m.el.querySelector('#wall-new-max-note');
+      const hint = m.el.querySelector('#wall-arith-hint');
+      const submit = m.el.querySelector('#wall-submit');
+      const presetBtns = Array.from(m.el.querySelectorAll('[data-wall-preset]'));
+      const MAX_HOURS = 168; // one extension; 7 days
+      const parseHours = () => {
+        const raw = String(input.value || '').trim();
+        if (!raw) return { error: 'Enter an extension in hours (e.g. 1 or 1.5).' };
+        if (!/^\d+(\.\d+)?$/.test(raw)) return { error: 'Extension must be a positive number of hours (e.g. 1 or 1.5).' };
+        const hours = Number(raw);
+        if (!isFinite(hours) || hours <= 0) return { error: 'Extension must be greater than 0.' };
+        if (hours > MAX_HOURS) return { error: 'A single extension is limited to 168 hours (7 days).' };
+        const seconds = Math.round(hours * 3600);
+        if (seconds < 1) return { error: 'Extension is too small (minimum 1 second).' };
+        return { hours, seconds };
+      };
+      const sync = () => {
+        errBox.hidden = true;
+        const p = parseHours();
+        presetBtns.forEach((b) => {
+          const active = !p.error && Number(b.getAttribute('data-wall-preset')) === p.hours;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+        if (p.error) {
+          preview.textContent = '—';
+          newMax.textContent = '—';
+          newMaxNote.textContent = '';
+          hint.hidden = true;
+          hint.textContent = '';
+          return;
+        }
+        const base = maxWall ? Math.max(maxWall, elapsed) : elapsed;
+        preview.textContent = '+' + fmtWallSecs(p.seconds);
+        newMax.textContent = fmtWallSecs(base + p.seconds);
+        if (maxWall && elapsed > maxWall) newMaxNote.textContent = `(${fmtWallSecs(elapsed)} elapsed + ${fmtWallSecs(p.seconds)})`;
+        else if (maxWall) newMaxNote.textContent = `(${fmtWallSecs(maxWall)} max + ${fmtWallSecs(p.seconds)})`;
+        else newMaxNote.textContent = '';
+        hint.hidden = false;
+        if (maxWall && elapsed > maxWall) {
+          hint.textContent = `This run already overran its old ${fmtWallSecs(maxWall)} cap (${fmtWallSecs(elapsed)} elapsed): the extension adds headroom from now, so the new max is ${fmtWallSecs(elapsed)} + ${fmtWallSecs(p.seconds)} = ${fmtWallSecs(elapsed + p.seconds)}.`;
+        } else if (maxWall) {
+          hint.textContent = `New max = current max (${fmtWallSecs(maxWall)}) + extension (${fmtWallSecs(p.seconds)}) = ${fmtWallSecs(maxWall + p.seconds)}.`;
+        } else {
+          hint.hidden = true;
+          hint.textContent = '';
+        }
+      };
+      presetBtns.forEach((b) => b.addEventListener('click', () => {
+        input.value = b.getAttribute('data-wall-preset') || '1';
+        sync();
+      }));
+      input.addEventListener('input', sync);
+      m.el.querySelector('[data-wall-cancel]')?.addEventListener('click', () => m.close());
+      const showErr = (msg) => {
+        errBox.hidden = false;
+        errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Could not extend wall clock</span>${esc(msg)}</div></div>`;
+      };
+      sync();
+      m.el.querySelector('#wall-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errBox.hidden = true;
+        const p = parseHours();
+        if (p.error) { showErr(p.error); input.focus(); return; }
+        m.setClosable(false);
+        await withBusy(submit, 'Extending…', async () => {
+          try {
+            const res = await api.post(`/api/runs/${enc(run.id)}/wall`, { seconds: p.seconds });
+            toast({
+              type: 'success',
+              title: res && res.resumed ? 'Wall clock extended — run resumed' : 'Wall clock extended',
+              message: (res && res.message) || '',
+              timeout: 6500,
+            });
+            m.close();
+            if (typeof onDone === 'function') onDone(res);
+            refreshShell();
+          } catch (err) {
+            m.setClosable(true);
+            showErr(err.message || 'Could not extend the wall clock for this run.');
+            input.focus();
           }
         });
       });
@@ -6261,6 +6461,14 @@ async function pageRunDetail(view, token, runId) {
     const canAddTokens = ['queued', 'planning', 'running', 'paused'].includes(run.status)
       || (runStoppedOnTokenBudget(run) && run.kind === 'autonomous');
     if (canAddTokens) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="add-tokens" title="Add more tokens to this run">${icon('plus')} Add tokens</button>`);
+    // "Extend wall": available on active autonomous runs with a finite wall budget, and on
+    // a failed run that stopped on its wall-clock budget (it resumes with a fresh planner).
+    const maxWallSecs = Math.max(0, Math.floor(Number(run.max_wall_secs) || 0));
+    const wallElapsed = wallUsedSecs(run);
+    const wallFailure = runStoppedOnWallClock(run);
+    const canExtendWall = run.kind === 'autonomous' && maxWallSecs > 0
+      && (wallFailure || ['queued', 'planning', 'running', 'paused'].includes(run.status));
+    if (canExtendWall) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="extend-wall" title="Extend the wall-clock budget of this run">${icon('clock')} Extend wall</button>`);
     if (['queued', 'planning', 'running'].includes(run.status)) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
     if (run.status === 'paused') btns.push(`<button class="btn btn-sm btn-green-ghost" type="button" data-run-action="resume">${icon('play')} Resume</button>`);
     if (!local.terminal) btns.push(`<button class="btn btn-sm btn-danger-ghost" type="button" data-run-action="cancel">${icon('stop')} Cancel</button>`);
@@ -6276,10 +6484,13 @@ async function pageRunDetail(view, token, runId) {
       <div class="run-actions">${btns.join('')}</div>
     </div>
     <div class="run-progress-row">
-      <div class="meter-wrap"><div class="meter"><span style="width:${pct}%"></span></div><div class="run-progress-meta"><span><b>${done}</b> / ${total || '—'} intents done</span><span><b>${steps}</b> / ${maxSteps || '—'} steps</span><span>${run.tokens_used ? `${fmtNum(run.tokens_used)} tokens${run.token_budget ? ' / ' + fmtNum(run.token_budget) : ''}` : 'no token use'}</span><span>${esc(statusText)}</span></div></div>
+      <div class="meter-wrap"><div class="meter"><span style="width:${pct}%"></span></div><div class="run-progress-meta"><span><b>${done}</b> / ${total || '—'} intents done</span><span><b>${steps}</b> / ${maxSteps || '—'} steps</span><span>${run.tokens_used ? `${fmtNum(run.tokens_used)} tokens${run.token_budget ? ' / ' + fmtNum(run.token_budget) : ''}` : 'no token use'}</span>${maxWallSecs > 0 ? (() => {
+        const over = wallElapsed > maxWallSecs;
+        return `<span class="run-wall-meta${over ? ' is-over' : ''}" data-run-wall title="Wall clock: ${esc(fmtWallSecs(wallElapsed))} elapsed of ${esc(fmtWallSecs(maxWallSecs))} max (${fmtNum(wallElapsed)}s / ${fmtNum(maxWallSecs)}s)">wall ${esc(fmtWallSecs(wallElapsed))} / ${esc(fmtWallSecs(maxWallSecs))} · ${over ? 'wall budget exhausted' : `${esc(fmtWallSecs(maxWallSecs - wallElapsed))} left`}</span>`;
+      })() : ''}<span>${esc(statusText)}</span></div></div>
       <div class="run-target">${run.target_testnet_id ? (() => { const tn = testnetClusterRef(local.testnets, run.target_testnet_id); return `<a class="target-chip" href="#/testnet" title="Target testnet cluster: ${esc(tn.title)}">${icon('network')} ${esc(tn.chip)}</a>`; })() : `<span class="target-chip" title="No explicit target — the first running testnet cluster is used automatically">${icon('network')} auto testnet cluster</span>`}${run.target_instance_id ? `<span class="target-chip" title="Target instance ${esc(run.target_instance_id)}">${icon('box')} ${esc(shortId(run.target_instance_id, 14))}</span>` : ''}<span class="target-chip" title="${esc(fmtDateTime(run.created_at, true))}">${icon('clock')} started ${esc(timeAgo(run.started_at || run.created_at))}</span></div>
     </div>
-    ${run.error ? `<div class="alert alert-error run-note">${icon('alert')}<div class="alert-body"><span class="alert-title">Run error</span>${esc(run.error)}</div></div>` : ''}
+    ${run.error ? `<div class="alert alert-error run-note">${icon('alert')}<div class="alert-body"><span class="alert-title">Run error</span>${esc(run.error)}${wallFailure && canExtendWall ? `<div class="run-note-actions"><button class="btn btn-xs btn-primary" type="button" data-run-action="extend-wall" title="Extend this run's wall-clock budget">${icon('clock')} Extend wall clock</button></div>` : ''}</div></div>` : ''}
     ${run.summary ? `<div class="run-summary"><b>Run summary</b>${esc(run.summary)}</div>` : ''}`;
   }
 
@@ -7249,6 +7460,7 @@ async function pageRunDetail(view, token, runId) {
         return;
       }
       if (action === 'add-tokens') { openAddTokensModal(run, () => { refresh(); }); return; }
+      if (action === 'extend-wall') { openExtendWallModal(run, () => { refresh(); }); return; }
       if (action === 'pause') { await doAction(btn, 'pause', 'Pausing…'); return; }
       if (action === 'resume') { await doAction(btn, 'resume', 'Resuming…'); return; }
       if (action === 'cancel') {

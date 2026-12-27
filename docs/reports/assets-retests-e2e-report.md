@@ -1608,3 +1608,176 @@ Verified on the NixOS workstation (Nix 2.36, flakes enabled; `flake.lock` pins n
 - **Untracked/left alone:** the agent-authored `skills/freehole-target-playbook/` stays
   uncommitted for operator review (its index intent-to-add entries were reset so it is not part
   of the commit), consistent with §15.4/§16.
+
+## 18. Follow-up (same day): extend the wall clock when a run hits its wall-clock limit; "Max" buttons in the run-creation form
+
+User requests: "`wall-clock budget exhausted (38175s > 28800s)` — add a button to extend it when
+the error comes" and "also when creating a run add 'max' buttons that set the value to its
+maximum as allowed at creation".
+
+### 18.1 The problem
+
+`run_d85d4081b3ec` (freetunes) started 2026-12-26T22:36:41Z with a 28,800 s (8 h) wall clock.
+After its first token-budget failure it was resumed with a fresh planner at 09:12:54Z on
+2026-12-27 (+15M tokens), but the supervisor's wall check ran immediately afterwards with
+`elapsed = 38,175 s > 28,800 s` and failed it at 09:13:00Z:
+`wall-clock budget exhausted (38175s > 28800s)`. The run page showed the error (and a working
+**Add tokens** button), but there was no way to raise the wall clock — a token grant is rejected
+for non-token failures with "the wall-clock budget is also exhausted … the resumed run will stop
+again unless that budget is raised". `run_3424bfdbf24b` (FH) had failed the same way at its 1 h
+wall (`3602s > 3600s`). Separately, the **New agent run** form required typing budget values by
+hand with no shortcut to the creation maxima.
+
+### 18.2 Backend: `POST /api/runs/:id/wall` + `grant_run_wall`
+
+- `src/subnet/mod.rs`: `MAX_WALL_GRANT_SECS` (7 days per request), `MAX_WALL_SECS_TOTAL`
+  (366 days), `is_wall_clock_failure` (failed run whose `error`/`summary` mentions wall
+  clock), `run_wall_elapsed_secs` (elapsed from `run.started_at`, same accounting as the
+  supervisor), `run_wall_after_grant` = `max(max_wall_secs, elapsed) + added` (capped), and
+  `grant_run_wall(state, run_id, add_secs)`.
+- **Semantics:** the new cap is `max(old cap, elapsed at request time) + added` — an extension
+  always adds its full amount as **new headroom from now** (a run that already overran its old
+  cap gets elapsed + extension, e.g. 28,800 s cap, 38,175 s elapsed, +1 h → 41,775 s), mirroring
+  "+N tokens" starting from `max(cap, used)`. `started_at` is **not** reset, so the wall clock
+  keeps counting from the original start and the extension is not a fresh window.
+- **Failed-on-wall run:** validated (`is_wall_clock_failure`, autonomous only); stale open
+  intents (`pending`/`running`) are closed (`skipped`/`failed`, reason `interrupted: run resumed
+  by operator wall-clock extension (+1h) … re-plan if still needed`); the run is reset to
+  `running` (error/`finished_at` cleared; summary `resumed by operator wall-clock extension
+  (+1h); prior: …`), control flags reset and a **fresh planner** is started (`ensure_supervisor_started`);
+  existing goals/facts/findings/assets/workspace are kept. Response `resumed: true`.
+- **Active run** (queued/planning/running/paused): the budget is raised in place (`resumed:
+  false`); the supervisor re-reads the run row every poll. If the run failed concurrently and
+  the failure is the wall clock, it is revived as above. A wall-clock wrap-up in its grace
+  window is cancelled once the overrun is gone: `src/subnet/supervisor.rs` now also re-checks
+  `budget_exceeded` for `wall-clock` reasons (previously only token top-ups cancelled wrap-up)
+  and records `wall-clock extension detected; wrap-up cancelled`.
+- **Rejections (`400`, clear reason; `404` unknown run):** invalid/zero/over-limit amounts;
+  completed/cancelled runs; failures for a non-wall-clock reason (e.g. token budget); failed
+  vector runs; runs with an unlimited wall budget (`max_wall_secs == 0`).
+- `src/server/mod.rs`: route `/api/runs/{id}/wall`, `parse_wall_grant` (`seconds` integer,
+  duration strings like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` positive number), handler
+  `extend_run_wall`; emits the `run` SSE event `{action:"wall_extended", added_secs,
+  previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed,
+  closed_intents, warnings}`.
+- The token-grant docs/warning now point to **Extend wall clock** for wall-clock failures
+  (`docs/API.md` → "Wall-clock extensions", `README.md`).
+
+### 18.3 UI: button where the error appears + modal
+
+- `web/app.js`: `runStoppedOnWallClock`, `wallElapsedSecs`, `fmtWallSecs`, `openExtendWallModal`.
+  - A failed wall-clock autonomous run shows **Extend wall clock** inside the run error banner
+    (`run-note` alert) — right where `wall-clock budget exhausted (Ns > Ms)` is displayed — and
+    an **Extend wall** button in the run header; active autonomous runs with a finite wall
+    budget also get the header button. Hidden for completed/cancelled, non-wall failures,
+    non-autonomous/vector runs and unlimited wall budgets (the add-tokens button is unchanged
+    and still appears for token failures).
+  - Modal (`EXTEND WALL CLOCK`): **Elapsed** (from `started_at`), **Current max wall**,
+    **Extension**, **New max wall** with the same `max(old, elapsed) + added` arithmetic shown
+    as a hint when the run overran its old cap; presets **+1h / +2h / +4h** and a custom
+    **hours** field (0 < h ≤ 168, rounded to whole seconds); inline `#wall-error` on `400`;
+    `POST /api/runs/:id/wall {seconds}`; success toast `Wall clock extended — run resumed`
+    (`resumed`) or `Wall clock extended`, modal closes and the run refreshes.
+  - The run progress row shows a wall entry (`wall 10h 56m / 14h 55m · 3h 59m left` /
+    `· wall budget exhausted`), and a `wall_extended` SSE event renders as **Wall clock
+    extended** in the feed.
+- `web/style.css`: `.wall-grant-summary`, `.wall-arith-hint`, `.run-wall-meta` (+ `.is-over`),
+  `.run-note-actions`. `docs/UI.md`: **Extending the wall clock** section, page map, SSE table,
+  component inventory, verification notes.
+
+### 18.4 UI: "Max" buttons in the New agent run form
+
+The **New agent run** modal now has a **Max** button beside each numeric creation limit; it sets
+the input to the largest value the form validation accepts at creation, clears any stale launch
+error, fires `input`/`change` and focuses the input. Inputs also got matching `max` attributes.
+
+| Field | Input | Max (allowed at creation) |
+| --- | --- | --- |
+| Token budget | `#run-token-budget` (`data-run-max-target`) | **20,000,000** tokens |
+| Max wall seconds | `#run-max-wall` | **28,800** s (8 h) |
+| Max re-prompts | `#run-max-rounds` | **50** |
+| Worker agents (vector mode) | `#run-workers` | **16** |
+| Max steps (vector mode; visible in both) | `#run-max-steps` | **512** |
+
+The values match the existing client validation and server clamps (`create_run`:
+`token_budget ≤ 100M`, `max_wall_secs` clamp 30..28,800, `max_rounds` 1..50, `worker_count`
+1..16, `max_steps` ≤ 1000; the form's own maxima are 20M / 28,800 / 50 / 16 / 512). `0 =
+unlimited` fields keep `0` as a valid value, but the Max button sets the finite maximum.
+`web/style.css`: `.field-input-row`, `.input-max-btn`. `docs/UI.md`: **Create-run "Max"
+shortcuts** subsection; `README.md` mentions the maxima.
+
+### 18.5 Verification
+
+- **Rust tests:** new `subnet::tests::wall_grant_helpers`, `server::tests::wall_grant_parsing`,
+  `subnet::tests::grant_wall_rejects_runs_it_cannot_resume`,
+  `subnet::tests::grant_wall_extends_an_active_run_in_place`, and
+  `subnet::tests::grant_wall_resumes_a_wall_clock_failed_run` (real sidecar + mock LLM: a run
+  with a 1 s wall fails on the wall clock; `grant_run_wall(3600)` resumes it with a fresh
+  planner, sets `max_wall_secs = elapsed + 3600` keeping `started_at`, closes stale intents,
+  and the run completes with a confirmed finding).
+  - `cargo test --lib -- wall` → **5 passed** (25.44 s); `cargo test --lib -- grant_tokens` →
+    **5 passed** (61.13 s; the supervisor wrap-up change did not regress token grants).
+  - Full suite `RUSTC_WRAPPER= cargo test --lib --quiet` → **256 passed, 0 failed, 12 ignored**
+    (268 tests, 148.87 s).
+- **Temp workbench API E2E** (`:18992`, mock LLM on `:18996`, synthetic wall-failed run
+  `run_walle2e` started 38,175 s earlier with a 28,800 s cap):
+  - `POST /wall {"seconds":7200}` → `{ok:true, resumed:true, previous_max_wall_secs:28800,
+    max_wall_secs:45375, elapsed_secs:38184, wall_remaining_secs:7191, status:"running"}`;
+    fresh planner `e9a2c5ce` spawned, summary `resumed by operator wall-clock extension (+2h);
+    prior: wall-clock budget exhausted …`, `started_at` unchanged.
+  - Active extension `POST /wall {"seconds":"1h30m"}` on the running run → `resumed:false`,
+    45,375 → 50,775, 12,582 s left, via `hours` `0.5` → +1,800; SSE capture contains
+    `wall_extended` (`added_secs:5400, previous_max_wall_secs:45375, max_wall_secs:50775, …`).
+  - Rejections: `{seconds:0}` → 400 `seconds must be greater than 0`; unknown run → 404; wall
+    on a cancelled run → 400 `run … was cancelled; there is nothing to extend`.
+- **Real-backend Playwright E2E** (temp workbench, mock LLM, `run_walle2e` + `run_walltok`
+  fixtures): **11/11 checks passed, 0 console/page errors** — error-banner CTA + header button +
+  `wall 10h 35m / 8h · wall budget exhausted`; modal opens (`EXTEND WALL CLOCK`, Elapsed 10h 36m,
+  Current max 8h, +1h default, overrun hint, +2h preset → `12h 36m`); submit POSTs
+  `{seconds:7200}` → response `{prev:28800, max:45383, elapsed:38192, remaining:7191,
+  resumed:true}`, toast `Wall clock extended — run resumed`, modal closes, run page refreshes to
+  running with no error, `wall 10h 36m / 12h 36m · 1h 59m left`, fresh planner `b2354504`;
+  active run +1h → POST `{seconds:3600}`, 45,383 → 48,983, `resumed:false`, toast, wall entry
+  `13h 36m`; non-wall (token) failure shows no Extend wall button (Add tokens only). Screenshots
+  `/tmp/wall-e2e-{banner,modal,resumed,active,nonwall}.png`.
+- **Mock-API E2E** (UI workstream): wall UI **52/52**; Max buttons **24/24** (all five hooks/values,
+  focus/input events, over-max rejected by client validation and cleared by Max, autonomous and
+  vector submit bodies, 390×844 and dark theme) — scripts `/tmp/wall-ui-e2e.js`,
+  `/tmp/run-max-e2e.js`; screenshots `/tmp/wall-ui-*.png`, `/tmp/run-max-*.png`.
+- **Max buttons real-backend E2E** (temp workbench): **6/6** — autonomous modal Maxes set
+  `20000000 / 28800 / 50 / 512`; vector mode `#run-workers` → `16`; submitting the maxed form
+  POSTed `{goal, mode:"autonomous", goal_mode, network_default, allow_nix, token_budget:20000000,
+  max_wall_secs:28800, max_rounds:50}` (no `worker_count`/`max_steps` for autonomous), created
+  `run_6f053ce15c07` which stored 20,000,000 / 28,800 / 50; UI opened the new run page
+  (`/tmp/run-max-real.png`); the run was cancelled after the check.
+
+### 18.6 Deployment and live verification
+
+- **Live workbench restarted at 10:31:31 CET** with the new release binary (built 10:31,
+  33.66 MB, includes `/api/runs/{id}/wall` and the Max buttons): server **PID 404171**, new
+  primary testnet **`tn_0d0d87b70f39`** (nodes `:51627`/`:60522`/`:36646`; previous
+  `tn_2f5b3712c949` stopped), sidecar PID **404333** port **37277**, **cluster v5** (HCL hash
+  unchanged `6bef11f0…` — no prompt/tool/HCL change), all runs and data preserved. The old
+  server exited gracefully in 6 s.
+- **The operator used the new UI immediately after deploy on `run_d85d4081b3ec`:** the run page
+  now showed **Extend wall clock** in the error banner; an extension of **+4h** was applied at
+  **10:31:47** (planner `a6598aae` spawned, `0144d5bd` cancelled) and **+15M tokens** added at
+  **10:32:24** (84M → 99M). Live run row: `status=running`, `error=null`,
+  `summary="resumed by operator wall-clock extension (+4h); prior: wall-clock budget exhausted
+  (38175s > 28800s)"`, `max_wall_secs = 53705` (~14h 55m), `started_at` unchanged
+  (22:36:41Z), fresh planner `a6598aae` thinking, 13 intents, 39.7M/99M tokens at 10:33.
+  The run page showed **RUNNING**, `wall 10h 56m / 14h 55m · 3h 59m left`, no error banner, and
+  the header **Extend wall** button for further extensions (`/tmp/live-wall-running.png`).
+- **Live read-only Playwright checks: 4/4 passed, 0 console/page errors** — extended run page
+  running/no error/raised wall/header button/resume note + fresh planner; the FH run
+  `run_3424bfdbf24b` (failed at `3602s > 3600s`) still shows the **Extend wall clock** CTA in
+  its error banner (`wall 1h / 1h · wall budget exhausted`, `/tmp/live-wall-fh.png`) so it can
+  be extended the same way; runs page preserves both runs (`/tmp/live-runs-wall.png`). The live
+  New-run modal Max buttons were also verified (`20,000,000 / 28,800 / 50 / 512`,
+  `/tmp/live-run-max.png`).
+- **Notes/limits:** the resumed `run_d85d4081b3ec` is still pinned to its original target
+  testnet `tn_a16cfd66147f` (now `stopped`); the planner context states that status and the
+  currently running testnet is `tn_0d0d87b70f39` (`primary`). Wall extensions add headroom from
+  the request time and can be repeated; the 7-day per-request / 366-day total caps apply.
+  Vector runs, completed/cancelled runs and non-wall failures cannot be extended (API 400 / no
+  button). Agent sessions/pages are unaffected by restarts.

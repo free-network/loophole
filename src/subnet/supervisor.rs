@@ -2268,20 +2268,33 @@ impl Sup {
             // Wrap-up phase: once the grace window passes (or the tree settles)
             // cancel the tree and fail the run with the budget reason.
             if let Some(w) = self.wrapup.clone() {
-                // An operator token top-up can lift a token-budget overrun while wrap-up is in
-                // its grace window: if the overrun is gone, cancel wrap-up and keep working.
-                if w.reason.to_ascii_lowercase().contains("token budget") {
+                // An operator token top-up or wall-clock extension can lift the overrun while
+                // wrap-up is in its grace window: if the overrun is gone, cancel wrap-up and
+                // keep working.
+                let wlow = w.reason.to_ascii_lowercase();
+                let token_overrun = wlow.contains("token budget");
+                let wall_overrun = wlow.contains("wall-clock") || wlow.contains("wall clock");
+                if token_overrun || wall_overrun {
                     let fresh = self.run_row()?;
                     if self.budget_exceeded(&agents, &fresh).is_none() {
                         self.wrapup = None;
+                        let (kind, note) = if token_overrun {
+                            ("token top-up", "token top-up detected; wrap-up cancelled")
+                        } else {
+                            ("wall-clock extension", "wall-clock extension detected; wrap-up cancelled")
+                        };
                         let _ = self.state.agent_event(
                             &planner.id,
                             &self.run_id,
                             "note",
-                            "token top-up detected; wrap-up cancelled",
-                            json!({"reason": w.reason, "token_budget": fresh.token_budget}),
+                            note,
+                            json!({
+                                "reason": w.reason,
+                                "token_budget": fresh.token_budget,
+                                "max_wall_secs": fresh.max_wall_secs,
+                            }),
                         );
-                        tracing::info!(run = %self.run_id, token_budget = fresh.token_budget, "token top-up cancelled wrap-up");
+                        tracing::info!(run = %self.run_id, token_budget = fresh.token_budget, max_wall_secs = fresh.max_wall_secs, "{} cancelled wrap-up", kind);
                         tokio::time::sleep(self.poll).await;
                         continue;
                     }

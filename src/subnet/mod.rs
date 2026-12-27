@@ -181,6 +181,84 @@ pub fn run_budget_after_grant(run: &Run, add: u64) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Operator wall-clock extensions ("Extend wall clock")
+// ---------------------------------------------------------------------------
+
+/// Maximum wall-clock time accepted in a single extension request (7 days).
+pub const MAX_WALL_GRANT_SECS: u64 = 7 * 24 * 3600;
+/// Upper bound on a run's wall-clock budget after extensions (366 days).
+pub const MAX_WALL_SECS_TOTAL: u64 = 366 * 24 * 3600;
+
+/// True when a failed run stopped on its wall-clock budget (run-level limit). Only such a
+/// run can be resumed by extending the wall clock.
+pub fn is_wall_clock_failure(run: &Run) -> bool {
+    if run.status != RunStatus::Failed {
+        return false;
+    }
+    let text = format!(
+        "{}\n{}",
+        run.error.as_deref().unwrap_or(""),
+        run.summary.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    text.contains("wall-clock") || text.contains("wall clock")
+}
+
+/// Seconds elapsed since the run started (`started_at`; 0 when unset/unparseable).
+/// Matches the supervisor's wall-clock accounting (`wall_elapsed_secs`).
+pub fn run_wall_elapsed_secs(run: &Run) -> u64 {
+    run.started_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| {
+            chrono::Utc::now()
+                .signed_duration_since(dt.with_timezone(&chrono::Utc))
+                .num_seconds()
+                .max(0) as u64
+        })
+        .unwrap_or(0)
+}
+
+/// Wall-clock budget after granting `add` seconds. A capped budget grows from
+/// `max(max_wall_secs, elapsed)` (saturating at [`MAX_WALL_SECS_TOTAL`]): a run that already
+/// overran its old cap gets the full grant as *headroom* from now, exactly like "+N tokens"
+/// starts from `max(cap, used)`. An unlimited budget (`0`) stays unlimited.
+pub fn run_wall_after_grant(run: &Run, elapsed: u64, add: u64) -> u64 {
+    if run.max_wall_secs == 0 {
+        0
+    } else {
+        run.max_wall_secs
+            .max(elapsed)
+            .saturating_add(add)
+            .min(MAX_WALL_SECS_TOTAL)
+    }
+}
+
+fn fmt_wall_secs(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".into();
+    }
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    let mut parts: Vec<String> = Vec::new();
+    if d > 0 {
+        parts.push(format!("{d}d"));
+    }
+    if h > 0 {
+        parts.push(format!("{h}h"));
+    }
+    if m > 0 {
+        parts.push(format!("{m}m"));
+    }
+    if s > 0 && d == 0 && h == 0 {
+        parts.push(format!("{s}s"));
+    }
+    parts.join(" ")
+}
+
 fn subagent_budget_max(a: &AgentSummary) -> Option<u64> {
     a.budget.get("max_tokens").and_then(Value::as_u64)
 }
@@ -679,6 +757,234 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         "pending_grant": pending_grant,
         "resumed": revive,
         "revive_note": revive_note,
+        "status": after.status.as_str(),
+        "warnings": warnings,
+        "message": message,
+    }))
+}
+
+/// "Extend wall clock": raise a run's wall-clock budget — and resume a run that failed on it.
+///
+/// * A capped `run.max_wall_secs` grows by `add_secs` from `max(max_wall_secs, elapsed)` so an
+///   extension always adds its full amount of headroom from now (a run that already overran its
+///   old cap gets the full grant on top of the elapsed time).
+/// * Active autonomous run: the budget is raised in place; the supervisor re-reads the run row
+///   every poll and cancels an in-progress wall-clock wrap-up when the overrun is gone.
+/// * Failed run: only when its error/summary mentions the wall clock. It is resumed with a fresh
+///   planner (old agents were cancelled; stale open intents are closed with a re-plan note;
+///   existing goals, facts, findings, assets and workspace are kept).
+/// * Completed/cancelled runs, failures for other reasons, vector runs and unlimited wall
+///   budgets cannot be extended here.
+pub async fn grant_run_wall(
+    state: &Arc<AppState>,
+    run_id: &str,
+    add_secs: u64,
+) -> anyhow::Result<Value> {
+    if add_secs == 0 {
+        bail!("seconds must be greater than 0");
+    }
+    if add_secs > MAX_WALL_GRANT_SECS {
+        bail!(
+            "a single wall-clock extension is limited to {} (got {})",
+            fmt_wall_secs(MAX_WALL_GRANT_SECS),
+            fmt_wall_secs(add_secs)
+        );
+    }
+    let run = state
+        .db
+        .get_run(run_id)?
+        .ok_or_else(|| anyhow!("unknown run {run_id}"))?;
+    match run.status {
+        RunStatus::Completed => {
+            bail!("run {run_id} has already completed; there is nothing to extend")
+        }
+        RunStatus::Cancelled => {
+            bail!("run {run_id} was cancelled; there is nothing to extend")
+        }
+        _ => {}
+    }
+    let was_failed = run.status == RunStatus::Failed;
+    if was_failed {
+        if !is_wall_clock_failure(&run) {
+            bail!(
+                "run {run_id} failed for a non-wall-clock reason ({}); extending the wall clock cannot resume it",
+                run.error.clone().unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        if run.kind != RunKind::Autonomous {
+            bail!(
+                "run {run_id} failed and cannot be resumed by a wall-clock extension (only autonomous runs can); start a new run"
+            );
+        }
+    } else if run.max_wall_secs == 0 {
+        bail!("this run's wall-clock budget is unlimited; there is nothing to extend");
+    }
+
+    let prev_max = run.max_wall_secs;
+    let elapsed = run_wall_elapsed_secs(&run);
+    let mut new_max = run_wall_after_grant(&run, elapsed, add_secs);
+    let mut revive = was_failed;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut revive_note: Option<String> = None;
+    let mut closed_intents = 0usize;
+    let now = crate::model::now_iso();
+
+    if !revive {
+        // Active run: raise the budget in place. The supervisor re-reads the run row every poll,
+        // and cancels a wall-clock wrap-up in progress once the overrun is gone.
+        state.update_run(run_id, |r| {
+            r.max_wall_secs = new_max;
+        })?;
+        // It may have failed concurrently (e.g. the wall check ran just before our update).
+        let cur = state.db.get_run(run_id)?.unwrap_or_else(|| run.clone());
+        if cur.status == RunStatus::Failed {
+            if is_wall_clock_failure(&cur) {
+                // Recompute in the revive block below from the *original* cap and the latest
+                // elapsed time: the first update already raised `max_wall_secs`, so using the
+                // current row would add the extension twice.
+                revive = true;
+                warnings.push(
+                    "the run hit its wall-clock budget while the extension was being applied; it was resumed".into(),
+                );
+            } else {
+                warnings.push(format!(
+                    "the run failed while extending the wall clock: {}",
+                    cur.error.clone().unwrap_or_else(|| "unknown error".into())
+                ));
+            }
+        }
+    }
+
+    if revive {
+        let cur = state.db.get_run(run_id)?.unwrap_or_else(|| run.clone());
+        // Recompute from the original cap and the latest elapsed time so the extension always
+        // adds its full amount of headroom from now.
+        let e2 = run_wall_elapsed_secs(&cur);
+        new_max = if prev_max == 0 {
+            0
+        } else {
+            prev_max
+                .max(e2)
+                .saturating_add(add_secs)
+                .min(MAX_WALL_SECS_TOTAL)
+        };
+        // Close intents left open by the cancelled attempt so the fresh planner starts from a
+        // clean plan (the old workers are gone; an open intent would otherwise look like work
+        // in progress and keep the supervisor re-prompting).
+        let stale_reason = format!(
+            "interrupted: run resumed by operator wall-clock extension (+{}); the previous agents were cancelled — re-plan if still needed",
+            fmt_wall_secs(add_secs)
+        );
+        if let Ok(intents) = state.db.list_intents(run_id) {
+            for mut it in intents {
+                let new_status = match it.status {
+                    IntentStatus::Pending => Some(IntentStatus::Skipped),
+                    IntentStatus::Running => Some(IntentStatus::Failed),
+                    _ => None,
+                };
+                if let Some(st) = new_status {
+                    it.status = st;
+                    it.error = Some(stale_reason.clone());
+                    it.result_summary = Some(stale_reason.clone());
+                    it.finished_at = Some(now.clone());
+                    let _ = state.db.save_intent(&it);
+                    let _ = state.emit(
+                        "intent",
+                        Some(run_id),
+                        None,
+                        serde_json::to_value(&it).unwrap_or(Value::Null),
+                    );
+                    closed_intents += 1;
+                }
+            }
+        }
+        let prior: String = cur
+            .error
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        let note = format!(
+            "resumed by operator wall-clock extension (+{}){}",
+            fmt_wall_secs(add_secs),
+            if prior.is_empty() {
+                String::new()
+            } else {
+                format!("; prior: {prior}")
+            }
+        );
+        state.update_run(run_id, |r| {
+            r.max_wall_secs = new_max;
+            r.status = RunStatus::Running;
+            r.error = None;
+            r.finished_at = None;
+            r.summary = Some(note.clone());
+            if r.started_at.is_none() {
+                r.started_at = Some(now.clone());
+            }
+        })?;
+        revive_note = Some(note);
+        // A finished run's `cancel_run_sandboxes` left the transport-level cancel flag set;
+        // clear it so the fresh supervisor does not immediately cancel the resumed run.
+        state.reset_run_control(run_id);
+        ensure_supervisor_started(state, run_id).await?;
+    }
+
+    let after = state.db.get_run(run_id)?.unwrap_or(run);
+    let elapsed_after = run_wall_elapsed_secs(&after);
+    let remaining = if after.max_wall_secs == 0 {
+        Value::Null
+    } else {
+        json!(after.max_wall_secs.saturating_sub(elapsed_after))
+    };
+    state.emit(
+        "run",
+        Some(run_id),
+        None,
+        json!({
+            "action": "wall_extended",
+            "run_id": run_id,
+            "added_secs": add_secs,
+            "previous_max_wall_secs": prev_max,
+            "max_wall_secs": after.max_wall_secs,
+            "elapsed_secs": elapsed_after,
+            "wall_remaining_secs": remaining,
+            "resumed": revive,
+            "closed_intents": closed_intents,
+            "warnings": warnings,
+        }),
+    );
+
+    let mut message = format!("extended wall clock by {}", fmt_wall_secs(add_secs));
+    if after.max_wall_secs != prev_max {
+        message.push_str(&format!(
+            "; run wall budget {} → {}",
+            fmt_wall_secs(prev_max),
+            fmt_wall_secs(after.max_wall_secs)
+        ));
+    }
+    if let Some(rem) = remaining.as_u64() {
+        message.push_str(&format!(" ({} left)", fmt_wall_secs(rem)));
+    }
+    if revive {
+        message.push_str("; run resumed with a fresh planner");
+    }
+    for w in &warnings {
+        message.push_str(&format!(" (note: {w})"));
+    }
+    Ok(json!({
+        "ok": true,
+        "run_id": run_id,
+        "added_secs": add_secs,
+        "previous_max_wall_secs": prev_max,
+        "max_wall_secs": after.max_wall_secs,
+        "elapsed_secs": elapsed_after,
+        "wall_remaining_secs": remaining,
+        "resumed": revive,
+        "revive_note": revive_note,
+        "closed_intents": closed_intents,
         "status": after.status.as_str(),
         "warnings": warnings,
         "message": message,

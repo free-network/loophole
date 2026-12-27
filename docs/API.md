@@ -138,6 +138,7 @@ read-only.
 | POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
 | POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
 | POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, revive_note, status, warnings, message }` |
+| POST | `/api/runs/:id/wall` | `{ seconds }` — positive integer, a duration string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` (positive number) | wall-extension result: `{ ok, run_id, added_secs, previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed, revive_note, closed_intents, status, warnings, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -187,7 +188,8 @@ grant limit 1,000,000,000 tokens):
   outdated agents that are unscheduled are skipped with a warning. A failed run (`was_failed`)
   still resumes with a fresh planner tree and does **not** resume agents of the dead tree.
 - **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
-  exhausted`, `token budget exhausted (N used or reserved for children)`). It is reset to
+  exhausted`, `token budget exhausted (N used or reserved for children)`). (A run that failed on
+  its wall clock is resumed by the wall-clock extension below instead.) It is reset to
   `running` (error/finished_at cleared, summary notes the grant) and a **fresh planner** is spawned
   with `8M + tokens` (the HCL default plus the grant, applied through `run.token_grant_pending`,
   which the supervisor consumes); existing goals, facts, findings, assets and workspace are kept.
@@ -196,15 +198,46 @@ grant limit 1,000,000,000 tokens):
   — their workers are gone — so the fresh planner starts from a clean plan and the supervisor
   does not keep re-prompting for stale open intents. A token grant does **not** revive failed
   vector runs, completed/cancelled runs, or runs that failed on a non-token limit (wall clock,
-  max rounds, etc.) — the endpoint returns `400` with the reason. A warning is returned when the
-  wall-clock budget is also exhausted and the resumed run is likely to stop again. (There is no
-  tool-call or subagent-spawn cap; legacy `max_tool_calls`/`max_agents` values on old runs are
-  ignored.)
+  max rounds, etc.) — the endpoint returns `400` with the reason. When the wall-clock budget is
+  also exhausted a warning is returned: use **Extend wall clock** (`POST /api/runs/:id/wall`, see
+  below) rather than tokens to give the resumed run more time. (There is no tool-call or
+  subagent-spawn cap; legacy `max_tool_calls`/`max_agents` values on old runs are ignored.)
 - `agent_grant` reports the directly topped-up agent (`agent_id`, `role`, `budget_before`,
   `budget_after`, `unlimited`); `resumed_agents` lists the token-limited agents resumed in
   place (see above); `pending_grant` is the amount queued for the next planner; the
   response also emits a `run` SSE event with `action: "tokens_added"` (shown in the event feed as
   **Tokens added**). An active vector run only gets its run-level budget raised (no agent tree).
+
+**Wall-clock extensions ("Extend wall clock")** — `POST /api/runs/:id/wall {seconds}` (UI: the
+**Extend wall clock** button in the run error banner when a run failed with `wall-clock budget
+exhausted (Ns > Ms)` and in the run header; presets +1h / +2h / +4h or a custom number of hours;
+single extension limit 7 days = 604,800 s; total wall budget capped at 366 days):
+- The new cap is `max(max_wall_secs, elapsed) + added`, where `elapsed` is measured at request
+  time from `run.started_at` (the original start is kept; it is not reset on resume). A run that
+  already overran its old cap therefore gets the **full** extension as new headroom from now
+  (e.g. 28,800 s cap, 38,175 s elapsed, +1h → 41,775 s), exactly like "+N tokens" starting from
+  `max(cap, used)`. The response reports `added_secs`, `previous_max_wall_secs`, `max_wall_secs`,
+  `elapsed_secs`, `wall_remaining_secs` and the current `status`.
+- **Failed run**: only when its `error`/`summary` mentions the wall clock (`wall-clock budget
+  exhausted`, `wall clock …`), and only autonomous runs. It is reset to `running` (error and
+  `finished_at` cleared; summary notes the extension and prior error) and resumed with a **fresh
+  planner** (old agents were cancelled); stale open intents (`pending`/`running`) are closed
+  (`skipped`/`failed`, reason `interrupted: run resumed by operator wall-clock extension (+…) …
+  re-plan if still needed`) so the fresh planner starts from a clean plan. Existing goals, facts,
+  findings, assets and workspace are kept. The response has `resumed: true`.
+- **Active run** (queued/planning/running/paused): the budget is raised in place and the run
+  keeps running (`resumed: false`); the supervisor re-reads the run row every poll and cancels a
+  wall-clock wrap-up in progress when the overrun is gone (`wall-clock extension detected;
+  wrap-up cancelled` note). If the run fails concurrently with the request and the failure is
+  the wall clock, it is revived as above.
+- Rejections (`400` with the reason): invalid/zero/over-limit amounts; completed or cancelled
+  runs; failures for a non-wall-clock reason (e.g. token budget); a failed vector run; a run with
+  an unlimited wall budget (`max_wall_secs == 0`).
+- Emits a `run` SSE event `{action: "wall_extended", run_id, added_secs,
+  previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed,
+  closed_intents, warnings}` (event feed: **Wall clock extended**). The run header's wall entry
+  shows elapsed/max wall, and the error banner for a wall-clock failure carries the **Extend
+  wall clock** button itself.
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`

@@ -2608,6 +2608,204 @@ fn token_grant_helpers() {
     assert!(!is_token_budget_failure(&active));
 }
 
+// ---------------------------------------------------------------------------
+// "Extend wall clock": active-run extension + resume after a wall-clock failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wall_grant_helpers() {
+    let now = chrono::Utc::now();
+    let started = (now - chrono::Duration::seconds(38_175)).to_rfc3339();
+    let mut run = Run {
+        max_wall_secs: 28_800,
+        started_at: Some(started),
+        ..Default::default()
+    };
+    let elapsed = run_wall_elapsed_secs(&run);
+    assert!((38_175..38_200).contains(&elapsed), "elapsed={elapsed}");
+    // Overran the old cap (38175 > 28800): +1h adds its full hour of headroom from now.
+    assert_eq!(run_wall_after_grant(&run, 38_175, 3_600), 41_775);
+    // Inside the cap (3600 < 28800): unused headroom is kept plus the grant.
+    assert_eq!(run_wall_after_grant(&run, 3_600, 3_600), 32_400);
+    // The grant starts from the actual elapsed time when that is past the cap (e.g. the run
+    // failed a while ago and is only now being resumed).
+    assert_eq!(run_wall_after_grant(&run, 45_000, 3_600), 48_600);
+    // Unlimited budget stays unlimited.
+    run.max_wall_secs = 0;
+    assert_eq!(run_wall_after_grant(&run, 1_000, 3_600), 0);
+    // Saturates at the total cap rather than overflowing.
+    run.max_wall_secs = MAX_WALL_SECS_TOTAL - 10;
+    assert_eq!(run_wall_after_grant(&run, 0, 3_600), MAX_WALL_SECS_TOTAL);
+    // No started_at → no elapsed time (0).
+    assert_eq!(run_wall_elapsed_secs(&Run::default()), 0);
+    assert_eq!(fmt_wall_secs(3_600), "1h");
+    assert_eq!(fmt_wall_secs(38_175), "10h 36m");
+    assert_eq!(fmt_wall_secs(86_400), "1d");
+    assert_eq!(fmt_wall_secs(540), "9m");
+    assert_eq!(fmt_wall_secs(30), "30s");
+
+    let mut failed = Run {
+        status: RunStatus::Failed,
+        error: Some("wall-clock budget exhausted (38175s > 28800s)".into()),
+        ..Default::default()
+    };
+    assert!(is_wall_clock_failure(&failed));
+    failed.summary = Some("limit exhausted: wall-clock budget exhausted (38175s > 28800s)".into());
+    failed.error = None;
+    assert!(is_wall_clock_failure(&failed));
+    // Token failures are not wall-clock failures.
+    failed.error =
+        Some("planner agent failed: token budget exhausted (69056457 used or reserved for children)".into());
+    failed.summary = None;
+    assert!(!is_wall_clock_failure(&failed));
+    // Only failed runs can be resumed by a wall-clock extension.
+    let mut active = failed.clone();
+    active.status = RunStatus::Running;
+    active.error = Some("wall-clock budget exhausted (125s > 120s)".into());
+    assert!(!is_wall_clock_failure(&active));
+    // A failure with no error/summary text is not a wall-clock failure.
+    assert!(!is_wall_clock_failure(&Run {
+        status: RunStatus::Failed,
+        ..Default::default()
+    }));
+}
+
+#[tokio::test]
+async fn grant_wall_rejects_runs_it_cannot_resume() {
+    let (cfg, dir) = temp_config("wall-reject", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let mk = |id: &str, status: RunStatus, kind: RunKind, err: Option<&str>, wall: u64| Run {
+        id: id.into(),
+        goal: "wall reject test".into(),
+        status,
+        kind,
+        error: err.map(ToString::to_string),
+        max_wall_secs: wall,
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    for run in [
+        mk(
+            "run_wall_tok",
+            RunStatus::Failed,
+            RunKind::Autonomous,
+            Some("planner agent x failed: token budget exhausted (120 > 50)"),
+            28_800,
+        ),
+        mk("run_wall_done", RunStatus::Completed, RunKind::Autonomous, None, 28_800),
+        mk("run_wall_cancel", RunStatus::Cancelled, RunKind::Autonomous, None, 28_800),
+        mk("run_wall_unlimited", RunStatus::Running, RunKind::Autonomous, None, 0),
+        mk(
+            "run_wall_vec",
+            RunStatus::Failed,
+            RunKind::Vector,
+            Some("wall-clock budget exhausted (10s > 5s)"),
+            5,
+        ),
+    ] {
+        state.db.save_run(&run).unwrap();
+    }
+    // Failed on a non-wall-clock limit: cannot be resumed by extending the wall.
+    let e = grant_run_wall(&state, "run_wall_tok", 3_600).await.unwrap_err().to_string();
+    assert!(e.contains("non-wall-clock"), "err={e}");
+    assert!(e.contains("token budget"), "err={e}");
+    // Completed / cancelled runs have nothing to extend.
+    assert!(grant_run_wall(&state, "run_wall_done", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("completed"));
+    assert!(grant_run_wall(&state, "run_wall_cancel", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled"));
+    // Unlimited wall budget: nothing to extend.
+    assert!(grant_run_wall(&state, "run_wall_unlimited", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unlimited"));
+    // Failed vector run: only autonomous runs can be resumed by a wall extension.
+    assert!(grant_run_wall(&state, "run_wall_vec", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("only autonomous"));
+    // Grant bounds and unknown run.
+    assert!(grant_run_wall(&state, "run_wall_tok", 0)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("greater than 0"));
+    assert!(grant_run_wall(&state, "run_wall_tok", MAX_WALL_GRANT_SECS + 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("limited to"));
+    assert!(grant_run_wall(&state, "run_missing", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unknown run"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_wall_extends_an_active_run_in_place() {
+    let (cfg, dir) = temp_config("wall-active", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let started = (chrono::Utc::now() - chrono::Duration::seconds(3_500)).to_rfc3339();
+    let run = Run {
+        id: "run_wall_active".into(),
+        goal: "wall active test".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        max_wall_secs: 3_600,
+        started_at: Some(started),
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    // +1h on a running run: budget grows from max(3600, ~3500) by 3600 → ~7200; no resume needed.
+    let res = grant_run_wall(&state, "run_wall_active", 3_600).await.unwrap();
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["previous_max_wall_secs"], 3_600, "{res}");
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    assert!((7_200..7_220).contains(&new_max), "new_max={new_max} res={res}");
+    // Unused headroom (100s) is kept and the full grant adds to it: ~3700s remaining.
+    let remaining = res["wall_remaining_secs"].as_u64().unwrap();
+    assert!((3_690..=3_700).contains(&remaining), "remaining={remaining}");
+    assert_eq!(res["status"], "running", "{res}");
+    let row = state.db.get_run("run_wall_active").unwrap().unwrap();
+    assert_eq!(row.max_wall_secs, new_max);
+    assert_eq!(row.status, RunStatus::Running);
+    assert!(row.error.is_none());
+    assert!(res["message"].as_str().unwrap().contains("extended wall clock by 1h"), "{res}");
+
+    // A run already past its old cap (e.g. wall overrun but not yet failed) gets full headroom
+    // from now: +30m from max(3600, 4000) → 5800.
+    let started2 = (chrono::Utc::now() - chrono::Duration::seconds(4_000)).to_rfc3339();
+    let run2 = Run {
+        id: "run_wall_over".into(),
+        goal: "wall over test".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        max_wall_secs: 3_600,
+        started_at: Some(started2),
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_run(&run2).unwrap();
+    let res2 = grant_run_wall(&state, "run_wall_over", 1_800).await.unwrap();
+    let new_max2 = res2["max_wall_secs"].as_u64().unwrap();
+    assert_eq!(new_max2, 5_800, "{res2}");
+    assert_eq!(res2["resumed"], false, "{res2}");
+    let row2 = state.db.get_run("run_wall_over").unwrap().unwrap();
+    assert_eq!(row2.max_wall_secs, 5_800);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn grant_tokens_tops_up_an_active_run() {
     if !have_subnet() || !have_python3() {
@@ -3107,6 +3305,169 @@ async fn grant_tokens_resumes_a_token_budget_failed_run() {
         "fresh planner should have 8M + 5M: {:?}",
         planners.iter().map(|p| (p.id.clone(), p.budget.clone(), p.phase.clone())).collect::<Vec<_>>()
     );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(
+        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
+        "the resumed run confirmed its oracle finding"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_wall_resumes_a_wall_clock_failed_run() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("grant-wall", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // 1s wall clock: the supervisor hits the wall-clock limit almost immediately and fails the
+    // run (token budget is generous, so the wall clock is the only limit).
+    let req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    // `create_run` clamps requested walls to >= 30s; lower the row to 1s before starting so the
+    // test hits the wall-clock limit almost immediately.
+    state.update_run(&run.id, |r| r.max_wall_secs = 1).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait for the wall-clock failure.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let failed = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "run did not hit its wall-clock limit: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(failed.status, RunStatus::Failed, "error={:?}", failed.error);
+    assert!(
+        failed.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("wall-clock"),
+        "unexpected failure: {:?}",
+        failed.error
+    );
+    assert!(is_wall_clock_failure(&failed));
+    assert!(!is_token_budget_failure(&failed));
+    assert_eq!(failed.max_wall_secs, 1);
+    assert!(run_wall_elapsed_secs(&failed) >= 1);
+
+    // "Extend wall clock" +1h: resumed with a fresh planner; the new cap is
+    // max(old cap 1s, elapsed at request time) + 3600 = full 1h of headroom from now.
+    let res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["added_secs"], 3_600, "{res}");
+    assert_eq!(res["previous_max_wall_secs"], 1, "{res}");
+    assert_eq!(res["resumed"], true, "{res}");
+    assert_eq!(res["status"], "running", "{res}");
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    let elapsed_at_grant = res["elapsed_secs"].as_u64().unwrap();
+    assert!(new_max >= 3_601, "new_max={new_max}");
+    assert!(new_max >= elapsed_at_grant + 3_590, "new_max={new_max} elapsed={elapsed_at_grant}");
+    assert!(
+        new_max <= elapsed_at_grant + 3_610,
+        "max_wall_secs {new_max} should be elapsed+3600 (elapsed={elapsed_at_grant})"
+    );
+    let remaining = res["wall_remaining_secs"].as_u64().unwrap();
+    assert!((3_590..=3_600).contains(&remaining), "remaining={remaining}");
+    assert!(res["message"].as_str().unwrap().contains("extended wall clock by 1h"), "{res}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.status, RunStatus::Running);
+    assert_eq!(row.max_wall_secs, new_max);
+    assert!(row.error.is_none());
+    assert!(row.finished_at.is_none());
+    assert!(
+        row.summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("resumed by operator wall-clock extension (+1h)"),
+        "summary={:?}",
+        row.summary
+    );
+    // The original start is kept: the extension is new headroom from now, not a fresh window.
+    assert_eq!(row.started_at.as_deref(), failed.started_at.as_deref());
+
+    // Let the resumed run finish; approve the allowlist ask like the full-loop test.
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let final_run = loop {
+        let approvals = state.db.list_approvals(&run.id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(
+                &state,
+                &run.id,
+                &a.id,
+                true,
+                Some("approved by integration test"),
+            )
+            .await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
+            let goals = state.db.list_goals(&run.id).unwrap_or_default();
+            let intents = state.db.list_intents(&run.id).unwrap_or_default();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            panic!(
+                "resumed run did not finish: status={:?} error={:?} max_wall={}\nagents={:#?}\ngoals={:#?}\nintents={:#?}\nlog tail:\n{tail}",
+                cur.status, cur.error, cur.max_wall_secs, agents, goals, intents
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert_eq!(final_run.max_wall_secs, new_max, "wall budget must not change on its own");
+    assert!(approved >= 1, "the resumed run reached the approval step");
+    // Intents left open by the wall-stopped attempt were closed on resume with a clear reason.
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents
+            .iter()
+            .all(|i| !matches!(i.status, IntentStatus::Pending | IntentStatus::Running)),
+        "stale open intents survived the resume: {:?}",
+        intents
+            .iter()
+            .map(|i| (i.id.clone(), i.status, i.title.clone()))
+            .collect::<Vec<_>>()
+    );
+    for i in intents
+        .iter()
+        .filter(|i| i.error.as_deref().unwrap_or("").contains("run resumed by operator wall-clock extension"))
+    {
+        assert!(i.finished_at.is_some(), "stale intent must be finished: {i:?}");
+        assert!(i.error.as_deref().unwrap_or("").contains("re-plan if still needed"), "{i:?}");
+    }
+    // A fresh planner was spawned after the resume (the old one was cancelled by the wall failure).
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents = hub.list_agents().await.unwrap();
+    let planners = agents
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+        .count();
+    assert!(planners >= 2, "expected a fresh planner after the wall-clock resume, found {planners}");
     let findings = state.db.list_findings_for_run(&run.id).unwrap();
     assert!(
         findings.iter().any(|f| f.status == FindingStatus::Confirmed),

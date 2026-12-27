@@ -108,6 +108,7 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/fork", post(fork_run))
         .route("/api/runs/{id}/steer", post(steer_run))
         .route("/api/runs/{id}/tokens", post(add_run_tokens))
+        .route("/api/runs/{id}/wall", post(extend_run_wall))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/transcript", get(run_transcript))
         .route("/api/runs/{id}/goals", get(run_goals).post(add_run_goal))
@@ -1569,6 +1570,148 @@ async fn add_run_tokens(
     Ok(Json(value))
 }
 
+/// Parse an "Extend wall clock" grant body: `seconds` as a positive integer (or a duration
+/// string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`), or `hours` as a positive number.
+/// `amount` is accepted as an alias for `seconds`.
+fn parse_wall_grant(body: &Value) -> Result<u64, String> {
+    let err = || "'seconds' must be a positive integer, a duration string like \"1h\" / \"90m\" / \"1h30m\", or an 'hours' number".to_string();
+    if let Some(raw) = body.get("hours") {
+        let hours = match raw {
+            Value::Number(n) => n.as_f64(),
+            Value::String(sv) => sv.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        let Some(h) = hours else { return Err(err()) };
+        if !h.is_finite() || h <= 0.0 {
+            return Err("'hours' must be a positive number".into());
+        }
+        let secs = (h * 3600.0).round();
+        if secs < 1.0 || secs > u64::MAX as f64 {
+            return Err(err());
+        }
+        return Ok(secs as u64);
+    }
+    let raw = body.get("seconds").or_else(|| body.get("amount")).ok_or_else(err)?;
+    if let Some(n) = raw.as_u64() {
+        return Ok(n);
+    }
+    if let Some(f) = raw.as_f64() {
+        if f > 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+            return Ok(f as u64);
+        }
+        return Err(err());
+    }
+    if let Some(sv) = raw.as_str() {
+        return parse_duration_secs(sv).ok_or_else(err);
+    }
+    Err(err())
+}
+
+/// Parse a duration like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, `"45s"` or a bare number of
+/// seconds into seconds. Units may be combined in order d/h/m/s; zero/negative/invalid → None.
+fn parse_duration_secs(raw: &str) -> Option<u64> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<u64>() {
+        return Some(n);
+    }
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    let mut any = false;
+    for ch in t.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+            continue;
+        }
+        let mult: u64 = match ch {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+        if num.is_empty() {
+            return None;
+        }
+        let v: f64 = num.parse().ok()?;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        total = total.saturating_add((v * mult as f64).round() as u64);
+        num.clear();
+        any = true;
+    }
+    if !num.is_empty() || !any || total == 0 {
+        return None;
+    }
+    Some(total)
+}
+
+/// `POST /api/runs/:id/wall` — "Extend wall clock".
+///
+/// Raises the run's wall-clock budget by the requested seconds (from `max(max_wall_secs,
+/// elapsed)` so the grant is full headroom from now) and, for a run that failed on its
+/// wall-clock budget, resumes it with a fresh planner. An active run keeps running with the
+/// larger budget (an in-progress wall-clock wrap-up is cancelled). Completed/cancelled runs,
+/// non-wall failures, non-autonomous failed runs and runs with an unlimited wall budget are
+/// rejected with `400`.
+async fn extend_run_wall(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    let secs = parse_wall_grant(&body).map_err(ApiError::bad)?;
+    if secs == 0 {
+        return Err(ApiError::bad("seconds must be greater than 0"));
+    }
+    if secs > crate::subnet::MAX_WALL_GRANT_SECS {
+        return Err(ApiError::bad(format!(
+            "a single wall-clock extension is limited to {} seconds (7 days)",
+            crate::subnet::MAX_WALL_GRANT_SECS
+        )));
+    }
+    match run.status {
+        RunStatus::Completed => {
+            return Err(ApiError::bad(format!(
+                "run {id} has already completed; there is nothing to extend"
+            )))
+        }
+        RunStatus::Cancelled => {
+            return Err(ApiError::bad(format!(
+                "run {id} was cancelled; there is nothing to extend"
+            )))
+        }
+        RunStatus::Failed => {
+            if !crate::subnet::is_wall_clock_failure(&run) {
+                return Err(ApiError::bad(format!(
+                    "run {id} failed for a non-wall-clock reason ({}); extending the wall clock cannot resume it",
+                    run.error.clone().unwrap_or_else(|| "unknown error".into())
+                )));
+            }
+            if run.kind != RunKind::Autonomous {
+                return Err(ApiError::bad(format!(
+                    "run {id} failed and cannot be resumed by a wall-clock extension (only autonomous runs can); start a new run"
+                )));
+            }
+        }
+        _ => {
+            if run.max_wall_secs == 0 {
+                return Err(ApiError::bad(format!(
+                    "run {id} has an unlimited wall-clock budget; there is nothing to extend"
+                )));
+            }
+        }
+    }
+    let value = crate::subnet::grant_run_wall(&state, &id, secs).await?;
+    Ok(Json(value))
+}
+
 async fn run_goals(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let run = state.db.get_run(&id)?.ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
     Ok(Json(json!({
@@ -1963,6 +2106,37 @@ mod tests {
         cfg.skills_dir = dir.join("skills");
         let state = AppState::new(cfg).unwrap();
         (state, dir)
+    }
+
+    #[test]
+    fn wall_grant_parsing() {
+        use serde_json::json;
+        assert_eq!(parse_wall_grant(&json!({"seconds": 3600})), Ok(3600));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "3600"})), Ok(3600));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "1h"})), Ok(3600));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "90m"})), Ok(5400));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "1h30m"})), Ok(5400));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "1.5h"})), Ok(5400));
+        assert_eq!(parse_wall_grant(&json!({"seconds": "2d"})), Ok(172800));
+        assert_eq!(parse_wall_grant(&json!({"hours": 1.5})), Ok(5400));
+        assert_eq!(parse_wall_grant(&json!({"hours": "2"})), Ok(7200));
+        assert_eq!(parse_wall_grant(&json!({"amount": 600})), Ok(600));
+        // Zero parses here and is rejected by the handler with a clear message.
+        assert_eq!(parse_wall_grant(&json!({"seconds": 0})), Ok(0));
+        for bad in [
+            json!({}),
+            json!({"seconds": -5}),
+            json!({"seconds": 1.5}),
+            json!({"seconds": "abc"}),
+            json!({"seconds": "1x"}),
+            json!({"seconds": "h"}),
+            json!({"seconds": "0h"}),
+            json!({"hours": 0}),
+            json!({"hours": -1}),
+            json!({"hours": true}),
+        ] {
+            assert!(parse_wall_grant(&bad).is_err(), "expected error for {bad}");
+        }
     }
 
     fn seed_run(state: &App, id: &str, kind: RunKind) -> Run {

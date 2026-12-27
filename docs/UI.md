@@ -7,8 +7,8 @@ fonts/images/CDNs and no runtime dependencies.
 | File | Role | Size |
 | --- | --- | --- |
 | `web/index.html` | Document shell, sidebar (incl. Code artifacts + Browser), topbar, theme bootstrap script, inline SVG icon sprite (62 symbols), inline SVG logo/favicon data URI | ~243 lines / 19 KB |
-| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,525 lines / 307 KB |
-| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata), search | ~12,400 lines / 746 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,550 lines / 308 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata, run budgets: tokens + wall clock + create-run Max shortcuts), search | ~12,610 lines / 759 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -37,8 +37,8 @@ strings are parsed into `state.route.query`; all ids in links are
 | Route | Page | Primary data dependencies | Highlights |
 | --- | --- | --- | --- |
 | `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
-| `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers) |
-| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the Planner or a specific run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
+| `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers; each bounded field has a **Max** button that fills the creation-time maximum — **20,000,000** tokens, **28,800** s (8h), **50** re-prompts, **16** workers, **512** steps; see **Create-run "Max" shortcuts** below) |
+| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the Planner or a specific run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
@@ -71,6 +71,69 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/testnet` | `import=<artifact_id>` | Open the import modal preselected (used by "Import to testnet" on Contracts) |
 | `#/browser` | — | No query parameters. The selected session is in-page state; it resets to `operator` when the page is re-entered |
 | `#/code-artifacts` | `q`, `kind`, `language`, `asset_id`, `finding_id`, `new=1` | Initial filters; `new=1` opens the create modal (optionally prefilled with `asset_id` / `finding_id`) then clears the query |
+
+### Extending the wall clock (run detail)
+
+When an autonomous run fails on its wall clock (`run.status === 'failed'` and `run.error` or
+`run.summary` matches `/wall[-\s]?clock/i`, e.g. `wall-clock budget exhausted (38175s > 28800s)`),
+the error banner (`run-note`) shows an **Extend wall clock** CTA
+(`data-run-action="extend-wall"`); the header run actions also show an **Extend wall** button for
+wall-clock-failed autonomous runs and for active (`queued`/`planning`/`running`/`paused`)
+autonomous runs with a finite cap (`Number(run.max_wall_secs) > 0`). Completed/cancelled runs,
+other failures, vector runs and unlimited caps (`max_wall_secs == 0`) get no button. Extending a
+wall-failed run resumes it with a fresh planner (existing goals, facts, intents, findings and
+assets are kept; stale open intents are closed with a re-plan note); an active run keeps running
+with the larger budget (no restart).
+
+The modal (`openExtendWallModal`, `#wall-form`, kicker `EXTEND WALL CLOCK`, title
+**Extend wall clock**, `md`) shows **Elapsed** (`#wall-elapsed`: `run.started_at` → now, the
+supervisor's `wall_elapsed_secs` semantics; 0 when `started_at` is missing), **Current max wall**
+(`#wall-current-max`, `fmtWallSecs`, `unlimited` when 0), **Extension**
+(`#wall-extension-preview`) and **New max wall** (`#wall-new-max`, with the live arithmetic
+note `#wall-new-max-note`, e.g. `(10h 36m elapsed + 2h)` or `(8h max + 2h)`). Presets **+1h / +2h / +4h**
+(`data-wall-preset="1|2|4"`) fill the custom `#wall-hours` number input (hours, > 0 and ≤ 168,
+rounded to whole seconds ≥ 1); the preview updates live and `#wall-arith-hint` explains the
+arithmetic when the run already overran its old cap. Base arithmetic mirrors the server:
+`new_max = max(old_max, elapsed_now) + added` — the extension always adds its full amount of
+**headroom from now**, even when the run already overran the old cap.
+
+Submit (`#wall-submit`, busy state; modal non-closable in flight) sends
+`POST /api/runs/:id/wall` with `{seconds}`. Success toasts `Wall clock extended — run resumed`
+when `res.resumed` (else `Wall clock extended`) with the server `message`, closes the modal and
+refreshes the run + shell; a non-2xx `{error}` is shown inline in `#wall-error` and focus returns
+to the hours input. The server emits a `run` SSE event with `action: "wall_extended"`
+(`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`), rendered in
+the feed as **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`. The run
+progress meta row also gains a wall entry when `max_wall_secs > 0`:
+`wall <elapsed> / <max> · <remaining> left` (or `· wall budget exhausted`, `.is-over`, once over),
+recomputed on each render/refresh; the tokens entry is unchanged. For active runs elapsed counts
+from `started_at` to now (pause time included); finished runs stop at `finished_at`, so a
+completed run does not drift into "wall budget exhausted" as time passes. The modal's Elapsed and
+New max use elapsed-now even for a failed run, matching the server's resume arithmetic.
+
+### Create-run "Max" shortcuts (New agent run modal)
+
+The **New agent run** modal (`openCreateRunModal`, `#run-form`) puts a compact **Max** button
+next to each bounded field. Each button carries `data-run-max="<value>"` and
+`data-run-max-target="#<input-id>"`; one handler in the modal `onMount` sets the target input to
+that value, clears any inline `#run-error`, dispatches `input`/`change` and focuses the field.
+The values mirror the inputs' `max` attributes and the submit validation/server clamps, so
+clicking Max can never produce a rejected value:
+
+| Field | Input (`min` / `max`) | Max sets | Creation-time maximum |
+| --- | --- | --- | --- |
+| Token budget | `#run-token-budget` (0 / `20000000`) | `20000000` | 20,000,000 tokens (20M); 0 stays unlimited, Max sets the finite cap |
+| Max wall seconds | `#run-max-wall` (0 / `28800`) | `28800` | 28,800 s = 8h |
+| Max re-prompts | `#run-max-rounds` (0 / `50`) | `50` | 50 re-prompts |
+| Worker agents | `#run-workers` (1 / `16`) | `16` | 16 worker agents (vector mode only; the field is hidden for autonomous runs) |
+| Max steps | `#run-max-steps` (1 / `512`) | `512` | 512 steps |
+
+Token budget, max wall and max re-prompts live in the autonomous-only run-budget block, so in
+vector mode only Worker agents and Max steps are visible/used; autonomous runs send
+`token_budget` / `max_wall_secs` / `max_rounds` (no `worker_count`, no `max_steps`), vector runs
+send `worker_count` + `max_steps`. Buttons use `.field-input-row` + `.input-max-btn`; input and
+button stay on one row at 390 px, and the long run-budget section caption wraps instead of
+squeezing the row.
 
 ### Global chrome
 
@@ -190,6 +253,11 @@ adding components, prefer the tokens and append to that section.
   `.bw-overlay-text`/`.bw-overlay-hint`/`.bw-overlay-actions`, `.bw-hintbar`,
   `.bw-side-panel`, testnet quick-open (`.bw-tn`, `.bw-node-btn`, `.bw-contract*`,
   `.bw-contract-empty`), runtime (`.bw-rt*`), help (`.bw-help-list`, `.bw-side-note`)).
+  **Run budget modals**: token-grant modal (`.token-grant-summary`, `.token-presets`/
+  `.token-preset`, `.token-amount-wrap`/`.token-amount-suffix`) and wall-clock modal
+  (`.wall-grant-summary`, `.wall-arith-hint`); run error-banner CTA
+  (`.run-note-actions`); run wall progress entry (`.run-wall-meta`, `.is-over`);
+  create-run Max shortcuts (`.field-input-row`, `.input-max-btn`).
   `.hero`/`.how-*` rules
   remain only as the overridden legacy layer.
 
@@ -337,6 +405,7 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 - `POST /api/vectors/:id/run` → `{params}` + optional `testnet_id`, `instance_id`, `node_index` (only when chosen; params must be a JSON object, validated inline).
 - `POST /api/runs` → `{goal, vector_ids, planner, autonomy, worker_count, max_steps}` + optional `target_testnet_id`, `target_instance_id`.
 - `POST /api/runs/:id/fork` → `{goal, vector_ids}` + optional `target_testnet_id`, `target_instance_id`.
+- `POST /api/runs/:id/wall` → `{seconds}` (positive whole seconds, computed from the hours input; the server also accepts `"1h"`-style strings and `hours`, which the UI does not send).
 - `PATCH /api/findings/:id` → `{status}`.
 - `PUT /api/settings` → object with `llm_base_url`, `llm_model`, `autonomy`, `default_gateways`, `default_peers`, `default_workers`, `default_max_steps`, `freenet_binary`, plus `llm_api_key` **only when a new key was typed** (masked/blank keys are never sent).
 - `POST /api/reports` → `{format}` + optional `title`, `run_id`.
@@ -469,7 +538,7 @@ route change).
 | --- | --- | --- |
 | `agent_event` | `AgentEvent` in `data` | Title from event kind (finding/tool/plan/fact/completed/failed/pause/resume/…) + message; links to the run |
 | `finding` | `Finding` in `data` | "Finding · <severity>", title; links to `#/findings/:id` |
-| `run` | `Run` in `data` | goal + status; links to `#/runs/:id` |
+| `run` | `Run` in `data`; also action payloads `tokens_added` and `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`) | goal + status; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; links to `#/runs/:id` |
 | `testnet` | `{action, testnet, ws_urls?, alive_nodes?}` (also tolerates a flat `Testnet`); `action` ∈ `running`, `failed`, `instance_imported`, … | e.g. "ui-real-verify — running · 3 node(s) alive", "… — instance imported: name", "… — failed: error" |
 | `instance` | `{action, instance}` | name + action; links to Test network |
 | `contract` | `{action, artifact}` | artifact name + action; links to Contracts |
@@ -762,6 +831,38 @@ Exercised in headless Chromium (Playwright) against the real release server:
   and the Settings page shows the base URL/model with the key masked (`********`) and absent from the
   DOM in both themes; zero console/page errors. Alias loading (`DEEPSEEK_API_KEY`/`DEEPSEEK_MODEL`)
   and the missing-`LOOPHOLE_ENV_FILE` warning were also checked.
+- **Wall-clock extension (2026-12-27, mock E2E)** — verified in headless Chromium (Playwright)
+  against a local **mock** API serving the real `web/` SPA (the real
+  `POST /api/runs/:id/wall` endpoint was landing concurrently; no live data was touched):
+  **52/52 checks passed**, zero console/page errors. On a
+  failed wall-clock run (`status: failed`, `kind: autonomous`, `max_wall_secs: 28800`,
+  `error: "wall-clock budget exhausted (38175s > 28800s)"`) the **Extend wall clock** CTA
+  renders inside the `.run-note` error banner and the header **Extend wall** button renders;
+  clicking opens the modal with Elapsed (`started_at` → now), Current max wall `8h`, presets
+  `+1h`/`+2h`/`+4h`, custom hours and a live Extension / New max preview
+  (`max(old_max, elapsed_now) + added`, with the overrun arithmetic hint); preset and custom
+  edits update the preview; submit POSTs `{seconds}` to `/api/runs/:id/wall`, shows the
+  success toast, closes the modal and refreshes the run; a forced 400 `{error}` renders inline
+  in `#wall-error` and keeps the modal open; the header button is shown for active finite-wall
+  autonomous runs and hidden for completed, non-wall-failed, non-autonomous and unlimited
+  (`max_wall_secs: 0`) runs; a `run` SSE `wall_extended` event renders the **Wall clock
+  extended** feed row; the progress row shows `wall <elapsed> / <max> · <remaining> left`
+  (or `wall budget exhausted`); client validation (0 h, > 168 h) shows inline errors without a
+  POST; the modal fits 390×844 with no horizontal overflow. Real-backend E2E is re-run by the
+  lead once the endpoint is rebuilt.
+- **Create-run Max shortcuts (2026-12-27, mock E2E)** — verified in headless Chromium
+  (Playwright) against a local **mock** API serving the real `web/` SPA: **24/24 checks passed**,
+  zero console/page errors. In the **New agent run** modal all five **Max** buttons expose
+  `data-run-max` / `data-run-max-target` with matching `aria-label`/`title` and input `max`
+  attributes; clicking Max sets `#run-token-budget` `20000000`, `#run-max-wall` `28800`,
+  `#run-max-rounds` `50`, `#run-max-steps` `512` in autonomous mode and `#run-workers` `16` /
+  `#run-max-steps` `512` in vector mode, focuses the input and dispatches `input`/`change`.
+  `20000001` is rejected inline by the existing client validation (no POST) and the Token budget
+  Max button clears `#run-error`; a maxed submit POSTs `token_budget: 20000000`,
+  `max_wall_secs: 28800`, `max_rounds: 50` (autonomous) or `worker_count: 16`, `max_steps: 512`
+  (vector), which the mock server accepts; at 390×844 each Max button stays beside its input
+  within the viewport with no horizontal overflow; in dark theme the Max buttons keep their
+  token styling and alignment. Real-backend E2E is re-run by the lead after the rebuild.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.

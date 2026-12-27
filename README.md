@@ -514,6 +514,9 @@ runtime instead of the deterministic planner:
     `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`).
     Unlimited runs keep going until every goal is closed, a failure occurs, or the operator
     cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
+    The **New agent run** form has a **Max** button beside each numeric limit that sets it to the
+    largest value allowed at creation: **20,000,000 tokens**, **28,800 wall seconds (8h)**,
+    **50 re-prompts**, **16 worker agents** (vector) and **512 steps**.
     **Add tokens** on an active autonomous run (`POST /api/runs/:id/tokens`) also tops up and
     resumes any worker/reverse/goals agents in that run that failed only from token-budget
     exhaustion (same grant amount each; their state/transcript is kept; the run token budget
@@ -537,8 +540,21 @@ runtime instead of the deterministic planner:
   are kept, while open intents from the cancelled attempt are closed (`skipped`/`failed` with a
   "re-plan if still needed" reason) because their workers are gone; the old failed/cancelled
   agents are not reused. Completed/cancelled runs
-  and runs that failed on another limit (tool calls, wall clock, agent count) are left alone and
-  the API explains why. The new budget is shown on the run header (`tokens used / budget`).
+  and runs that failed on another limit (max rounds, etc.) are left alone and the API explains
+  why; a run that failed on its **wall clock** is resumed by **Extend wall clock** instead (next
+  bullet). The new budget is shown on the run header (`tokens used / budget`).
+- **Extend wall clock.** When a run stops with `wall-clock budget exhausted (Ns > Ms)`, the run
+  error banner carries an **Extend wall clock** button (and the run header has one for active
+  runs with a finite wall-clock budget). The modal offers presets **+1h / +2h / +4h** or a custom
+  number of hours and calls `POST /api/runs/:id/wall {seconds}` (single extension ≤ 7 days; total
+  capped at 366 days). The new cap is `max(max_wall_secs, elapsed) + added` — elapsed is measured
+  from the original run start, so an extension is always its full amount of **new headroom from
+  now**; the start time is not reset. A wall-stopped autonomous run is resumed with a fresh
+  planner (old agents were cancelled; open intents closed with a "re-plan if still needed" note;
+  existing goals/facts/findings/assets/workspace kept), while an active run keeps running with
+  the larger budget — a wall-clock wrap-up in progress is cancelled once the overrun is gone. A
+  `wall_extended` SSE event updates the feed. Runs that are completed/cancelled, failed for a
+  non-wall reason, non-autonomous, or have an unlimited wall budget return `400` with the reason.
 
 ## Interfaces
 
