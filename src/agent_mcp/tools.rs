@@ -406,7 +406,7 @@ fn registry() -> Vec<Spec> {
         Spec {
             name: "vector_run",
             roles: TOOLS,
-            description: "Run an oracle vector through the existing attack engine against the run's target testnet/instance. The ONLY path to confirmed findings: on proof the confirmed finding is copied into this run (new id, run_id=current run, oracle run id recorded in details, evidence kept, source=oracle:<vector_id>) and linked to the intent's goal; on no proof evidence is recorded and confirmed=false.",
+            description: "Run an oracle vector through the existing attack engine against the run's target testnet/instance. The ONLY path to confirmed findings: on proof the confirmed finding is copied into this run (new id, run_id=current run, oracle run id recorded in details, evidence kept, source=oracle:<vector_id>) and linked to the intent's goal; on no proof evidence is recorded and confirmed=false. The run's pinned target testnet must be running (check testnet_get/testnet_info first): a stopped testnet or an oracle that aborts (missing /vector resource, script exception/relay failure, or a verdict marked aborted:true / 'oracle aborted') returns a TOOL ERROR — that is NOT a negative result, so fix the oracle resources/target and re-run instead of recording the hypothesis as not proven or abandoning the goal.",
             schema: obj(json!({
                 "vector_id": s("Vector id or code from vectors_list (e.g. calliope.thread-cap-eviction)."),
                 "instance_id": s("Target contract instance id (defaults to the run's target instance)."),
@@ -3250,9 +3250,17 @@ fn handle_vector_create(
     let cv = crate::custom_vectors::create(state, input, &created_by)
         .map_err(|e| ToolFailure::error(format!("vector_create failed: {e:#}")))?;
     let view = crate::custom_vectors::view_json(state, &cv, true);
+    let warnings = crate::custom_vectors::read_script(state, &cv)
+        .map(|script| crate::custom_vectors::oracle_script_warnings(&script, &cv.resources))
+        .unwrap_or_default();
+    let mut note = "custom vector created and immediately active in the catalog: run it with tools.vector_run(vector_id, instance_id?, params?) or POST /api/vectors/:id/run. Write fixtures with vector_resource_write; read the exact verdict protocol from result_protocol.".to_string();
+    if !warnings.is_empty() {
+        note.push_str(" WARNINGS: see 'warnings' — oracle scripts run with a fresh /workspace and only /vector resources, so bundle target WASM/fixtures with vector_resource_write (or fetch them) before running; an oracle that cannot run must set \"aborted\": true so it is surfaced as an error, not as a quiet proven=false.");
+    }
     ok(json!({
         "vector": view,
-        "note": "custom vector created and immediately active in the catalog: run it with tools.vector_run(vector_id, instance_id?, params?) or POST /api/vectors/:id/run. Write fixtures with vector_resource_write; read the exact verdict protocol from result_protocol.",
+        "warnings": warnings,
+        "note": note,
     }))
 }
 
@@ -3267,8 +3275,12 @@ fn handle_vector_update(
         .map_err(|e| ToolFailure::error(format!("vector_update failed: {e:#}")))?;
     let _ = caller;
     let view = crate::custom_vectors::view_json(state, &cv, true);
+    let warnings = crate::custom_vectors::read_script(state, &cv)
+        .map(|script| crate::custom_vectors::oracle_script_warnings(&script, &cv.resources))
+        .unwrap_or_default();
     ok(json!({
         "vector": view,
+        "warnings": warnings,
         "note": "custom vector updated; findings and resources were kept. Re-run tools.vector_run to verify the changed oracle.",
     }))
 }
@@ -3324,6 +3336,7 @@ fn handle_vector_validate(state: &Arc<AppState>, args: &Value) -> Result<ToolRep
         ));
     }
     let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut checks: Vec<Value> = Vec::new();
     let mut stored_language: Option<String> = None;
     let mut out_id: Option<String> = None;
@@ -3379,6 +3392,10 @@ fn handle_vector_validate(state: &Arc<AppState>, args: &Value) -> Result<ToolRep
                         Ok(s) => checks.push(json!({"check": "script_syntax", "ok": true, "detail": s})),
                         Err(e) => errors.push(format!("script_syntax: {e:#}")),
                     }
+                    // Non-blocking runtime pitfalls: missing target WASM/fixtures in the vector
+                    // sandbox and run-workspace paths that do not exist there. These are the
+                    // common ways a good oracle aborts before producing a verdict.
+                    warnings.extend(crate::custom_vectors::oracle_script_warnings(&script, &cv.resources));
                 }
                 Err(e) => errors.push(format!("script file: {e:#}")),
             }
@@ -3436,17 +3453,21 @@ fn handle_vector_validate(state: &Arc<AppState>, args: &Value) -> Result<ToolRep
     }
 
     let valid = errors.is_empty();
+    let note = if !valid {
+        "fix the errors (vector_update / vector_resource_write) and validate again."
+    } else if !warnings.is_empty() {
+        "vector metadata/script are valid, but read 'warnings' before running: vector-run sandboxes get a fresh /workspace and only /vector resources, so bundle target WASM/fixtures with vector_resource_write (or fetch them) — and set \"aborted\": true in the verdict when the oracle cannot run, so it is surfaced as an error instead of a silent proven=false. Validity of the hypothesis still requires a real oracle run (tools.vector_run) on a running lab testnet."
+    } else {
+        "vector metadata/script are valid; validity of the hypothesis still requires a real oracle run (tools.vector_run) on a lab testnet."
+    };
     ok(json!({
         "valid": valid,
         "vector_id": out_id,
         "custom": custom,
         "checks": checks,
         "errors": errors,
-        "note": if valid {
-            "vector metadata/script are valid; validity of the hypothesis still requires a real oracle run (tools.vector_run) on a lab testnet."
-        } else {
-            "fix the errors (vector_update / vector_resource_write) and validate again."
-        },
+        "warnings": warnings,
+        "note": note,
     }))
 }
 

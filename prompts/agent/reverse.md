@@ -124,12 +124,17 @@ Use the browser for **web-app pentesting** and **testnet web UIs** (node dashboa
    vulnerabilities, always with evidence ids and concrete exploit steps — candidates are
    `open`, never `confirmed`. Link them with `asset_link_finding` (`role="affected"`, or
    `"fixed"` for a candidate fix/deployment).
-6. **Oracle — the only confirmation path.** Run `vector_run(vector_id, instance_id?,
-   params?, node_index?, intent_id?)` for oracle-backed claims. If it proves the vector,
-   the confirmed finding is recorded; if not, record the evidence honestly and do not claim
-   confirmation. If the behaviour is real but no vector exists, report a candidate finding
-   and say which vector/skill/operator action is needed — do not invent vector ids or
-   claim `confirmed`. Check controls (FDA-N-01/02/03/04/05 and the Calliope `control.*`
+6. **Oracle — the only confirmation path.** Check the run's pinned target testnet is running
+   (`testnet_get`), then run `vector_run(vector_id, instance_id?, params?, node_index?,
+   intent_id?)` for oracle-backed claims. If it proves the vector, the confirmed finding is
+   recorded; if it genuinely does not hold, record the evidence honestly and do not claim
+   confirmation. If the call errors because the oracle **aborted** (missing `/vector` resource —
+   bundle contract WASM with `vector_resource_write`; the vector sandbox `/workspace` is fresh —
+   or the pinned testnet is stopped), the hypothesis was **not tested**: fix/re-provision and
+   re-run, or record the infra blocker for the operator; never report an aborted oracle as "not
+   proven". If the behaviour is real but no vector exists, report a candidate finding and say
+   which vector/skill/operator action is needed — do not invent vector ids or claim `confirmed`.
+   Check controls (FDA-N-01/02/03/04/05 and the Calliope `control.*`
    vectors) so a disproven lead is not reported as an exploit.
 7. **Retest fixtures.** Build a fixture for a fixed/real/alternative version so it can be
    retested: add a version (`asset_version_add`, `source="fixed"|"real_world"|"uploaded"`,

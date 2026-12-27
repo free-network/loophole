@@ -382,10 +382,17 @@ an oracle and an evidence checklist. See `docs/SKILLS.md` for the playbooks.
   `calliope-reverse` skill bundle ships the Calliope reverse-engineering material (reconstructed
   sources, findings, attack primitives, fixtures, scripts, evidence manifest — 117 resource files),
   plus `contract-reverse-engineering`, `rust-crate-sources` and `contract-assets-and-retests`.
-- **Readable transcript.** The run Transcript tab renders the hub conversation (Markdown
-  assistant text, collapsed prompt bubbles, collapsed tool-call cards labelled by `_display` /
-  `_reason` with expandable inputs + outputs, `_result_excerpt`), with an Events toggle for the raw
-  log; the Tool calls tab surfaces `display` / `result_excerpt` and hides sandbox noise.
+- **Readable transcript with a sessions side panel.** The run Transcript tab renders the hub
+  conversation (Markdown assistant text, collapsed prompt bubbles, collapsed tool-call cards
+  labelled by `_display` / `_reason` with expandable inputs + outputs, `_result_excerpt`) one
+  session at a time, with a **Sessions side panel** listing every agent in the run grouped by
+  role (Planner, Goals, Workers, Reverse, Retesters) with its status, current / live / outdated /
+  superseded markers, the intent it serves and message counts; selecting a session switches the
+  transcript (the current planner is the default). Agents are **named** — `Planner`, `Planner 2`,
+  `Goals`, `Worker 1`, `Worker 2`, `Reverse 1`, `Retester 1`, … — instead of showing raw ids, and
+  the same names appear in the agent tree, facts, approvals and the steer target picker. An
+  Events toggle switches to the raw log (all agents or one session); the Tool calls tab surfaces
+  `display` / `result_excerpt` and hides sandbox noise.
 
 ## Agent pipeline (subagent-net + ARTeX)
 
@@ -457,7 +464,19 @@ runtime instead of the deterministic planner:
   and writes a JSON verdict to `$LOOPHOLE_RESULT_PATH`; the workbench turns it into evidence,
   facts and (only when `proven=true`) a `confirmed` finding with the vector's code, usable by
   `vector_run`, `POST /api/vectors/:id/run`, `goal_prove`, retests and the Attack Lab/UI (shown
-  with a `custom` badge). Agent-authored **skills** (`skill_create`/`skill_update`/
+  with a `custom` badge).
+  The vector sandbox `/workspace` is fresh and empty, so target contract WASM/fixtures must be
+  bundled as `/vector` resources (`vector_resource_write`) or fetched in-script;
+  `vector_validate` warns about `/workspace/...` paths and unbundled `.wasm` references. A
+  verdict that cannot run must set `"aborted": true` — aborted oracles (missing resource, stopped
+  target testnet, script/relay error, legacy `"oracle aborted: …"`) surface as **errors** in
+  `vector_run`/`POST /api/vectors/:id/run` instead of a silent `proven=false`, and cosmetic
+  verdict slips (`observations` as an object, invalid severity/confidence, a malformed evidence
+  item) are coerced/skipped with visible notes rather than discarding a proven finding.
+  **Re-pin a run to a live testnet:** `POST /api/runs/:id/retarget {testnet_id}` moves an active
+  run's sandbox/vector target to a running lab testnet when its pinned one is stopped (e.g. after
+  a workbench restart replaced the primary) — re-provision target assets/instances on the new
+  testnet afterwards. Agent-authored **skills** (`skill_create`/`skill_update`/
   `skill_resource_write`/`skill_delete`) let an agent record the target map, provisioning steps
   and oracle templates; bundled/operator skills are protected by a `.agent-created` marker and
   stay read-only. The bundled **`target-provisioning`** skill + `resources/vector-template.py`
@@ -550,9 +569,11 @@ runtime instead of the deterministic planner:
   its workers, and a live goals agent) automatically on restart recovery, on token/wall grants
   for active runs and when resuming a run that has no live supervisor (e.g. paused across a
   restart); the hub copies the whole tree's history into
-  new agents on the current cluster (new ids, budgets/tenant kept, old agents superseded), and
-  the workbench remaps the run's rows (planner id, intents, tool calls, facts, approvals, events,
-  code artifacts) to the new ids so the run continues seamlessly. A manual **Upgrade agents**
+  new agents on the current cluster (new ids, budgets/tenant kept, old agents superseded; the
+  old agents' mirror rows stay as history with their names and the upgraded copies get fresh
+  names), and the workbench remaps the run's rows (planner id, intents, tool calls, facts,
+  approvals, events, code artifacts) to the new ids so the run continues seamlessly. A manual
+  **Upgrade agents**
   button in the run Overview's Agent tree header (shown on active runs whose current tree is
   outdated, with amber `outdated` pills on those agents) calls `POST /api/runs/:id/upgrade` for
   hot changes. Historical agents from earlier attempts keep an `outdated` pill as history but are
@@ -614,7 +635,7 @@ freenet-loophole retests list --finding <finding-id>
 `category`, `tags`, `vector_ids`, `version`, `updated_at`. A skill directory may also ship
 reference files under `resources/` (listed in `GET /api/skills/:id` and read by agents via
 `skill_resource` or `GET /api/skills/:id/resources/:path`, bounded and path-confined). The planner
-matches goal text and vector ids to skills, the UI renders them, and 32 skills are installed —
+matches goal text and vector ids to skills, the UI renders them, and 33 skills are installed —
 including the Calliope reverse bundle (`calliope-reverse` + 117 resources),
 `contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests`,
 `target-provisioning` (with `resources/vector-template.py`) and the new `web-app-pentesting`

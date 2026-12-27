@@ -130,6 +130,31 @@ full provisioning workflow. Agent-authored skills (`skill_create`/`skill_update`
 `skill_resource_write`/`skill_delete`) follow the same seven frontmatter keys and live under
 `skills/<id>/` with a `.agent-created` marker; bundled skills stay read-only.
 
+**Oracle-script pitfalls that bury findings** (the workbench now guards against these, but write
+scripts correctly):
+- **The vector sandbox `/workspace` is fresh and empty** (only `/workspace/testnet.json`): a script
+  that looks for contracts/WASM in `/workspace/target/...` aborts. Bundle every WASM/fixture with
+  `vector_resource_write` so it mounts at `/vector/<name>` (or fetch it from the asset/chunk
+  contract in-script). `vector_validate` warns about `/workspace/` paths and unbundled `.wasm`
+  references.
+- **Check the run's pinned target testnet is running** (`testnet_get`) before `vector_run`; a
+  stopped testnet makes every oracle fail ("target testnet … is not running"). That is an infra
+  blocker for the operator (re-pin / start a testnet) — not a negative result.
+- **A verdict that could not run must say so**: set `"aborted": true` (+ `"error"`/summary) when the
+  script cannot reach a verdict. The workbench returns a tool **error** for aborted verdicts (and
+  detects legacy `"oracle aborted: …"`/traceback summaries) so the run is failed and the oracle is
+  fixed and re-run — it is never recorded as a quiet `proven=false`. A genuine negative is
+  `proven=false` with observations of what ran and why it failed.
+- **Verdict schema is forgiving where it can be**: `observations` is an array of strings (a
+  string/object is coerced with a visible note), invalid `severity`/`confidence` fall back, and
+  malformed evidence items are skipped with a note instead of discarding a `proven: true` verdict.
+  Only invalid JSON / a non-object / a missing or non-boolean `proven` are hard errors.
+- **Prove non-vacuously**: include negative controls (bad PoW/signature/owner/scope rejected with
+  state unchanged) and gateway+peer readback. Bundle heavy proof helpers (e.g. PoW grinders) and
+  long computations into your 10–900 s timeout; benchmark first.
+- **Persist early**: `vector_create` + `vector_resource_write` as soon as the script/resources
+  exist; save reconstructed proof formats/grinders as code artifacts and a target playbook skill.
+
 ## Evidence checklist
 
 - [ ] Catalog snapshot used (file revision/time) and the filtered vector list for the run.

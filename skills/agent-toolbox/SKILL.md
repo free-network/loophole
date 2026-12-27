@@ -30,6 +30,11 @@ evidence, sandbox metadata) and streams it to the UI/SSE.
 - `tools.propose_finding` — record an **open candidate** finding (never confirmed; requires
   evidence ids).
 - `tools.vector_run` — run an oracle vector; the **only** path that produces `confirmed` findings.
+  Check the run's pinned target testnet is `running` first (`testnet_get`/`testnet_info`). An
+  oracle that aborts (missing `/vector` resource/WASM, stopped testnet, script/relay error, or a
+  verdict marked `aborted: true` / `"oracle aborted: …"`) returns a **tool error** — that is NOT a
+  negative result: fix the oracle/target and re-run; never record the hypothesis as not proven
+  while the oracle never actually ran.
 - `tools.intent_complete` — finish your intent with a summary (outcome `done|failed|blocked`).
 - `tools.evidence_read`, `tools.testnet_info`, `tools.vectors_list`, `tools.skills_list`,
   `tools.skills_read` — read-only helpers.
@@ -40,7 +45,13 @@ evidence, sandbox metadata) and streams it to the UI/SSE.
   - `vector_create` / `vector_update` / `vector_get` / `vector_delete` / `vector_validate` /
     `vector_resource_write` — author a **custom oracle vector** (Python/Node/Bash) for a new
     target; `vector_get` returns the script + verdict protocol; the vector runs via `vector_run`
-    (lab sandbox, `/vector` resources) and a proven verdict becomes a confirmed finding.
+    (lab sandbox, `/vector` resources) and a proven verdict becomes a confirmed finding. **A
+    vector sandbox has a fresh, empty `/workspace`** — bundle the target contract WASM and every
+    fixture the oracle loads as `/vector` resources with `vector_resource_write` (or fetch them
+    from the asset/chunk contract inside the script); `vector_validate` warns about `/workspace/`
+    paths and `.wasm` files that are not bundled. In the verdict keep `observations` an array of
+    strings, and set `"aborted": true` + a reason when the oracle could not run. Persist the
+    vector + resources as soon as they exist (not at the end of a long turn).
   - `skill_create` / `skill_update` / `skill_delete` / `skill_resource_write` — record the target
     playbook/template as an agent-authored skill (bundled skills are read-only).
   - `evidence_write(label, kind?, text?|content_base64?, ...)` — store run-scoped evidence bytes
@@ -118,8 +129,9 @@ are saved in the run workspace (cite the returned relative `path` in facts/findi
   - **`lab` (testnet relay):** `ws://127.0.0.1:<port>` for each node in `/workspace/testnet.json`
     (env `WS_API_PORT` is set to the first node's port). `fdev`/`fdev-node` talk to these ports.
     Files you write in `/workspace` are the run workspace: `asset_version_add(workspace_path=...)`
-    reads them from the host side, and a custom vector's sandbox gets a fresh `/workspace` (only
-    its `/vector` resources carry over).
+    reads them from the host side, and a custom vector's sandbox gets a fresh, empty `/workspace`
+    (only its `/vector` resources carry over) — bundle target WASM/fixtures with
+    `vector_resource_write` (e.g. `labels.wasm` → `/vector/labels.wasm`) or fetch them in-script.
   - **`web` (free allowlisted egress):** an HTTP proxy at `http://127.0.0.1:18080`
     (`HTTP_PROXY`/`HTTPS_PROXY` are set; `NO_PROXY=127.0.0.1,localhost,::1`). Allowed hosts:
     `github.com`, `api.github.com`, `raw.githubusercontent.com`, `codeload.github.com`,
@@ -186,8 +198,13 @@ python3 /workspace/probe.py
    workspace paths), keep each fact atomic, set `confidence` (`high|medium|low`).
 3. `tools.propose_finding` only for candidate vulnerabilities, with evidence ids and concrete
    exploit steps; it stays `open`/`source=agent` until the operator triages it.
-4. For vector-backed claims, run `tools.vector_run(vector_id, instance_id?, node_index?, params?)`.
-   The oracle returns `confirmed` findings + evidence; only those can support an oracle goal.
+4. For vector-backed claims, check the run's pinned testnet is running, then run
+   `tools.vector_run(vector_id, instance_id?, node_index?, params?)`. The oracle returns
+   `confirmed` findings + evidence; only those can support an oracle goal. If the call errors
+   with an oracle abort (missing `/vector` resource, dead testnet, verdict `aborted`), the
+   hypothesis was **not tested** — fix the oracle resources/target and re-run; do not report it
+   as "not proven". If the pinned testnet is stopped, record the blocker + resume steps for the
+   operator instead of abandoning the issue as not vulnerable.
 5. `tools.intent_complete(intent_id, summary, outcome)` with what was done, evidence/fact/finding
    ids, and remaining work. Then report to the planner.
 

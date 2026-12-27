@@ -1826,14 +1826,16 @@ workbench now uses it whenever an outdated tree still needs to run:
   `POST /v1/agents/{id}/upgrade {tree}`.
 - `src/db.rs`: `Db::remap_subnet_agent_ids(&[(old, new)]) -> Result<usize>` — an exact textual
   UUID replace inside the JSON `data` columns of `runs`, `intents`, `agents`, `goals`,
-  `constraints`, `facts`, `findings`, `evidence`, `tool_calls`, `approvals`, `subnet_agents`,
-  `assets`, `asset_versions`, `asset_deployments`, `asset_relations`, `code_artifacts`,
+  `constraints`, `facts`, `findings`, `evidence`, `tool_calls`, `approvals`, `assets`,
+  `asset_versions`, `asset_deployments`, `asset_relations`, `code_artifacts`,
   `code_artifact_versions`, `retests`, `custom_vectors`, `artifacts`, `reports`,
   `finding_assets`, `graph_edges` and `graph_nodes`; plus `agent_events` (`agent_id`, `message`,
-  `data`), `subnet_agents` (`agent_id` primary key, `parent_agent_id`, `data`; when a row for the
-  new id already exists the old one is deleted) and `subnet_events` (`agent_id`, `event_json`).
-  Runs in one transaction; a second pass over the same pairs rewrites 0 rows (idempotent).
-  This mirrors how the hub remaps the copied event log.
+  `data`) and `subnet_events` (`agent_id`, `event_json`). For `subnet_agents` the old agents'
+  mirror rows **stay as history** (with their own display names and links) while a copy row is
+  inserted for each new agent (fresh name, remapped parent link, current-cluster usage snapshot
+  with `outdated:false`/`superseded_by:null`, old report and transcript cursor). Runs in one
+  transaction; a second pass over the same pairs rewrites 0 rows (idempotent). This mirrors how
+  the hub remaps the copied event log. (See §20 for the display-name rules.)
 - **New `src/subnet/upgrade.rs`** (exported as `subnet::upgrade_run_agents`):
   - `run_agents(all, run_id)` collects a run's agents (by tenant plus parent-link expansion);
     `current_roots(run, agents)` selects the active planner root and a live (non-terminal) goals
@@ -1903,10 +1905,15 @@ workbench now uses it whenever an outdated tree still needs to run:
 
 ### 19.4 Verification
 
-- **Unit test** `remap_subnet_agent_ids_rewrites_agent_references`: run planner id, mirror rows
-  (primary key + parent), intents (`agent_id`/`assigned_agent_id`), facts (id + embedded text),
-  tool calls, approvals, agent events (agent id + message + data), code artifact provenance are
-  all rewritten; a second pass returns 0 changed rows.
+- **Unit tests** `remap_subnet_agent_ids_rewrites_agent_references` and
+  `agent_display_names_are_assigned_per_role_and_backfilled`: run planner id, intents
+  (`agent_id`/`assigned_agent_id`), facts (id + embedded text), tool calls, approvals, agent
+  events (agent id + message + data), code artifact provenance are all rewritten; the old
+  `subnet_agents` rows stay as history with their names and new copies appear with fresh unique
+  names and remapped parent links; a second pass returns 0 changed rows. Names are assigned per
+  role (`Planner`, `Planner 2`, `Goals`, `Worker 1`, `Worker 2`, `Reverse 1`, `Retester 1`, …),
+  preserved on re-save, corrected when a guessed role changes, and backfilled in creation order
+  for rows persisted before names existed.
 - **Integration test** `upgrade_outdated_agent_tree_remaps_and_resumes` (real sidecar + mock LLM,
   **25.32 s**): a complete planner+worker run → restart the sidecar on a changed cluster
   (worker/reverse prompts) → old workers outdated → **operator** `POST`-path upgrade moves the
@@ -1970,3 +1977,115 @@ workbench now uses it whenever an outdated tree still needs to run:
   aborted and recovered by the hub from the copied log; a paused run with no live supervisor is
   upgraded on resume, and any other active run can be upgraded with the button (the supervisor
   adopts the upgraded planner/goals root on its next refresh).
+
+## 20. Follow-up (same day): transcript sessions side panel + named agents
+
+User request: "give the transcripts a side-panel ui and name the individual agents" (with the ArTeX
+sessions tab as the visual reference: a session list grouped by role on the left, the selected
+transcript on the right).
+
+### 20.1 Named agents (backend)
+
+- **`SubnetAgent.name`** (`src/model.rs`): a human-readable display name assigned once when an
+  agent is first mirrored and persisted on its `subnet_agents` row (also returned by
+  `GET /api/runs/:id`). Rules (`Db::next_agent_name` in `src/db.rs`): `Planner` / `Planner 2` /
+  `Planner 3` … (a resumed or upgraded planner gets the next number), `Goals` / `Goals 2` …, and
+  always-numbered `Worker 1`, `Worker 2`, …, `Reverse 1`, …, `Retester 1`, …, `Agent 1`, ….
+  Names are unique within a run, never reused and stable across restarts; they do not depend on
+  the agent UUID.
+- **Assignment & backfill**: `Db::save_subnet_agent` assigns the next free name when a row is
+  created without one; a role guessed wrong on first registration (an unmirrored reverse agent
+  that registered as a worker) renames its auto name to the new role; `backfill_agent_names` (run
+  from `migrate()`) names rows persisted before this feature in `created_at, rowid` order. Rows
+  created before names existed therefore get names the first time the new binary opens the DB.
+- **Upgrades keep history named** (`src/db.rs::remap_subnet_agent_ids`, cf. §19.2): the old
+  agents' `subnet_agents` rows are no longer moved/deleted — they stay as history with their own
+  names, and a new copy row is inserted for each upgraded agent with the **next** name (e.g.
+  `Planner 3` history, `Planner 4` copy), the remapped parent link and a current usage snapshot
+  (`outdated:false`, `superseded_by:null`). The UI can thus show `Planner 3 cancelled superseded by
+  Planner 4` instead of a bare id.
+- **Verified backfill on a copy of the live DB** (no live mutation): `run_d85d4081b3ec` →
+  `Goals`, `Planner`, `Reverse 1`, `Worker 1`–`Worker 6`, `Planner 2`, `Planner 3`,
+  `Worker 7`, `Reverse 2`, `Worker 8`; `run_3424bfdbf24b` → `Planner`, `Reverse 1`, `Worker 1`,
+  `Planner 2`, `Reverse 2`, `Reverse 3`, `Planner 3` (current), `Reverse 4`, `Worker 2`.
+- Tests: `agent_display_names_are_assigned_per_role_and_backfilled` (assignment, stable re-save,
+  role correction, backfill), updated `remap_subnet_agent_ids_rewrites_agent_references` (old rows
+  kept/named, copies fresh/unique, parent remap) and
+  `upgrade_outdated_agent_tree_remaps_and_resumes` (names after operator upgrade, recovery and
+  wall-grant auto-upgrade).
+
+### 20.2 Transcript sessions side panel (UI)
+
+`web/app.js` + `web/style.css` (docs/UI.md → "Transcript sessions side panel & agent names"):
+
+- The run **Transcript** tab is now **"Sessions & transcript"**: a two-column
+  `.transcript-sessions` layout with the **Sessions sidebar** (`.sessions-side`, 220 px,
+  scrollable) on the left and the selected transcript (`.session-main`: `#run-session-head`,
+  `#run-transcript`, foot with `#run-transcript-meta` + `#run-jump-latest`, existing steer box)
+  on the right.
+- Sidebar groups by role in order **Planner, Goals, Workers, Reverse, Retesters, Other** (only
+  groups present; `.session-group[data-session-group]`, header with count). Each session item
+  (`.session-item[data-agent-id]`, `.is-active`) shows the **name** (`.session-name`), status dot
+  + phase (`.session-phase`/`.session-id`), markers `.session-mark.mark-current` /
+  `.mark-live` / `.mark-outdated` / `.mark-superseded`, a subtitle (`.session-sub`: the
+  assigned intent — preferring running → pending → latest finished — for workers/reverse/
+  retesters, otherwise the sanitized `usage_json.last`), and a count (`.session-count`: cached
+  messages in Conversation mode, event count otherwise).
+- **Default session = the current planner** (`run.subnet_planner_id`, else the latest live
+  planner), fixing the old default that picked the first planner in payload order (the failed
+  historical planner `bfc4e982` on the long freenet-loophole run). The current tree (active
+  planner / live goals root + descendants) is marked `current`; historical agents are reachable
+  in their groups.
+- **Events mode** has an **All agents** item first (`.session-item--all`, selects `all` events)
+  and per-agent filtering; selecting "All agents" and switching back to Conversation returns to
+  the current planner, while a manually selected agent persists across mode toggles. Event rows
+  show the display name (`.ev-agent` text; raw agent id stays in `data-agent-id`/title).
+- **Names everywhere**: Overview Agent tree rows show the name (`.agent-row-name`), `current`
+  pill (`.agent-current-pill`, `data-agent-current`), short id, parent id + name
+  (`.agent-parent`), and keep `.agent-row[data-agent-id]`, `data-agent-outdated`,
+  `.agent-outdated-pill`, `.agent-outdated-hint`, `.agent-superseded`,
+  `[data-run-action="upgrade-agents"]`; the steer "Send to" options are `Planner (default)` and
+  `<name> · <role> (<status>)`; facts meta, intent assignment rows, approvals (requester +
+  decider), recent/tools-tab tool calls, events, transcript head/meta and loading/empty/error
+  strings all use names. Legacy/unnamed rows fall back to per-role derived names in payload
+  order (`Planner`/`Planner 2`…, `Worker N`, …).
+- **Mobile** (≤900 px): the sidebar collapses; a grouped `<select id="run-session-select">`
+  (optgroups by role; current marker in the label) switches sessions; verified 390×844 with zero
+  horizontal overflow.
+
+### 20.3 Verification
+
+- **Mock-API Playwright E2E** (UI workstream): sessions **29/29** passed, 0 console/page errors
+  (`/tmp/sessions-ui-e2e.js`, port 19039, rich 8-agent fixture incl. a failed + a live planner,
+  goals, workers, reverse, retester, intents, events, transcripts): current-planner default,
+  group order, 220 px aside, markers, subtitles/counts, worker click → transcript switch +
+  endpoint call, historical planner reachable, Events All/per-agent, Conversation return,
+  steer/agent-tree/facts/approvals/tool-call names, mobile select/optgroups/Events/overflow.
+  Screenshots `/tmp/sessions-ui-{conversation,worker,events-all,events-worker,steer,overview,
+  mobile,mobile-events}.png`. Regressions re-run: **agent-upgrade 23/23**, **run-max 24/24**,
+  **wall 52/52**.
+- **Real-backend E2E** (temp workbench :18994, new debug binary; run `run_bcc28a41e144` with
+  `Planner` + `Worker 1` + `Reverse 1` — the extra worker/reverse were spawned through the hub
+  API with `tenant=run_id` so the supervisor mirrored them): **17/17 checks passed, 0
+  console/page errors** (`/tmp/sessions-real-e2e.js`). API names (`Planner`, `Worker 1`,
+  `Reverse 1`); Overview tree names + current marker; sidebar groups PLANNER/WORKERS/REVERSE with
+  `CURRENT` on Planner; default session = current planner and its transcript requested; clicking
+  Worker 1 / Reverse 1 switches selection + `#run-session-head` + `#run-transcript-meta` + the
+  worker/reverse transcripts (worker prompt visible, transcript endpoint called); Events: All
+  agents first (109 events), Worker 1 filter → exactly 2 events with display name `Worker 1` and
+  raw id in `data-agent-id`; All → Conversation returns to Planner; manual worker selection
+  persists across Events → Conversation; steer options `Planner (default)`,
+  `Planner · planner (idle)`, `Worker 1 · worker (idle)`, `Reverse 1 · reverse (idle)`; mobile
+  390×844: sidebar hidden, grouped select (`Planner`/`Workers`/`Reverse`), selecting Worker 1
+  switches the transcript, no horizontal overflow. Screenshots
+  `/tmp/sessions-real-{overview,planner,worker,events-worker,planner2,mobile}.png`.
+- **Full test suite:** updated tests green (`agent_display_names_are_assigned_per_role_and_backfilled`,
+  remap, upgrade integration, custom-vectors parser/abort/warning tests); full-suite result in
+  §21.4.
+
+### 20.4 Deployment
+
+- Committed and pushed with the §21 oracle-hardening work; **live workbench restarted** with the
+  new release binary (see §21.5): the live freetunes run page now shows the named sessions side
+  panel (`Goals`, `Planner`, `Planner 2`, `Planner 3`, `Worker 1`–`Worker 8`, `Reverse 1`,
+  `Reverse 2`) with the current planner default.

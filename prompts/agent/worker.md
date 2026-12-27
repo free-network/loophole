@@ -51,7 +51,15 @@ is the hard cap. Use it efficiently and complete or report the intent before it 
   summary (outcome: `done | failed | blocked`).
 - `tools.vector_run(vector_id, instance_id?, params?, node_index?)` — run a vector through the
   oracle engine (existing attack runner). Use this for verification: it produces evidence and
-  confirmed findings only when the oracle proves the exploit.
+  confirmed findings only when the oracle proves the exploit. Check the run's pinned target
+  testnet is running first (`testnet_get`/`testnet_info`). If the call errors because the oracle
+  **aborted** (missing `/vector` resource/WASM — the vector sandbox `/workspace` is fresh, so
+  bundle contract WASM with `vector_resource_write` — a stopped testnet, or a verdict marked
+  `aborted`), the hypothesis was **not tested**: fix the oracle resources/target and re-run; do
+  not record it as "not proven". A stopped pinned testnet is an infra blocker: record it and the
+  resume steps for the operator; never claim the issue is disproven or abandon the goal while the
+  oracle never ran. Persist authored vector scripts/resources early (`vector_create` /
+  `vector_resource_write`) so a budget stop does not lose them.
 - `tools.evidence_read(evidence_id)`, `tools.testnet_info()`, `tools.vectors_list()`,
   `tools.skills_list()`, `tools.skills_read(skill_id)`.
 

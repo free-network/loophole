@@ -3720,13 +3720,21 @@ async fn remap_subnet_agent_ids_rewrites_agent_references() {
     // The run's planner id follows the copy.
     let run = state.db.get_run("run_remap").unwrap().unwrap();
     assert_eq!(run.subnet_planner_id.as_deref(), Some(new_p));
-    // Mirrored agent rows: keys moved, parent link remapped, old rows gone.
+    // Mirrored agent rows: the old agents stay as history (with their own names), and the
+    // upgraded copies appear under the new ids with fresh names and the remapped parent link.
     let rows = state.db.list_subnet_agents("run_remap").unwrap();
-    assert!(rows.iter().all(|r| r.agent_id != old_p && r.agent_id != old_w), "old rows remain: {rows:#?}");
-    assert!(rows.iter().any(|r| r.agent_id == new_p && r.parent_agent_id.is_none()));
-    assert!(rows
-        .iter()
-        .any(|r| r.agent_id == new_w && r.parent_agent_id.as_deref() == Some(new_p)));
+    let old_p_row = rows.iter().find(|r| r.agent_id == old_p).expect("old planner history row kept");
+    let old_w_row = rows.iter().find(|r| r.agent_id == old_w).expect("old worker history row kept");
+    assert_eq!(old_p_row.name, "Planner");
+    assert_eq!(old_w_row.name, "Worker 1");
+    let new_p_row = rows.iter().find(|r| r.agent_id == new_p).expect("upgraded planner row");
+    let new_w_row = rows.iter().find(|r| r.agent_id == new_w).expect("upgraded worker row");
+    assert!(new_p_row.parent_agent_id.is_none());
+    assert_eq!(new_w_row.parent_agent_id.as_deref(), Some(new_p));
+    assert_eq!(new_p_row.name, "Planner 2", "upgraded copy gets a fresh name");
+    assert_eq!(new_w_row.name, "Worker 2");
+    let names: std::collections::HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "agent names are unique within the run: {rows:#?}");
     // Intent: agent + assigned id.
     let intents = state.db.list_intents("run_remap").unwrap();
     let it = intents.iter().find(|i| i.id == "int_remap").unwrap();
@@ -3758,6 +3766,95 @@ async fn remap_subnet_agent_ids_rewrites_agent_references() {
     assert!(art.description.contains(new_w));
     // Idempotent second pass: nothing left to rewrite.
     assert_eq!(state.db.remap_subnet_agent_ids(&pairs).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agent_display_names_are_assigned_per_role_and_backfilled() {
+    let (cfg, dir) = temp_config("agent-names", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg.clone()).unwrap();
+    let now = now_iso();
+    let save = |id: &str, role: &str| {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: "run_names".into(),
+                role: role.into(),
+                created_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    save("p1", "planner");
+    save("g1", "goals");
+    save("w1", "worker");
+    save("w2", "worker");
+    save("r1", "reverse");
+    save("t1", "retester");
+    save("p2", "planner");
+    let rows = state.db.list_subnet_agents("run_names").unwrap();
+    let name = |id: &str| rows.iter().find(|r| r.agent_id == id).unwrap().name.clone();
+    assert_eq!(name("p1"), "Planner");
+    assert_eq!(name("p2"), "Planner 2");
+    assert_eq!(name("g1"), "Goals");
+    assert_eq!(name("w1"), "Worker 1");
+    assert_eq!(name("w2"), "Worker 2");
+    assert_eq!(name("r1"), "Reverse 1");
+    assert_eq!(name("t1"), "Retester 1");
+
+    // Saving the same row again never renames it; a role guessed wrong on first registration
+    // (an unmirrored reverse agent that registered as a worker) corrects its auto name.
+    let mut w2 = rows.iter().find(|r| r.agent_id == "w2").unwrap().clone();
+    w2.status = "idle".into();
+    state.db.save_subnet_agent(&w2).unwrap();
+    assert_eq!(state.db.get_subnet_agent("w2").unwrap().unwrap().name, "Worker 2");
+    let mut guessed = rows.iter().find(|r| r.agent_id == "w1").unwrap().clone();
+    guessed.role = "reverse".into();
+    state.db.save_subnet_agent(&guessed).unwrap();
+    assert_eq!(state.db.get_subnet_agent("w1").unwrap().unwrap().name, "Reverse 2");
+    // A new worker takes the next free worker name (Worker 2 is still used by w2).
+    save("w3", "worker");
+    assert_eq!(state.db.get_subnet_agent("w3").unwrap().unwrap().name, "Worker 3");
+
+    // Rows persisted before display names existed are backfilled in creation order on open.
+    drop(state);
+    let db_path = cfg.db_path();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT agent_id, data FROM subnet_agents").unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        for (id, data) in rows {
+            let mut v: Value = serde_json::from_str(&data).unwrap();
+            v.as_object_mut().unwrap().remove("name");
+            conn.execute(
+                "UPDATE subnet_agents SET data = ?2 WHERE agent_id = ?1",
+                rusqlite::params![id, v.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    let reopened = AppState::new(cfg.clone()).unwrap();
+    let rows = reopened.db.list_subnet_agents("run_names").unwrap();
+    let name = |id: &str| rows.iter().find(|r| r.agent_id == id).unwrap().name.clone();
+    // Backfilled in creation order per role: p1, g1, w1 (role corrected to reverse), w2, r1, t1, p2, w3.
+    assert_eq!(name("p1"), "Planner");
+    assert_eq!(name("p2"), "Planner 2");
+    assert_eq!(name("g1"), "Goals");
+    assert_eq!(name("w1"), "Reverse 1");
+    assert_eq!(name("r1"), "Reverse 2");
+    assert_eq!(name("w2"), "Worker 1");
+    assert_eq!(name("w3"), "Worker 2");
+    assert_eq!(name("t1"), "Retester 1");
+    let names: std::collections::HashSet<&str> =
+        rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "backfilled names unique: {rows:#?}");
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3902,12 +3999,31 @@ async fn upgrade_outdated_agent_tree_remaps_and_resumes() {
     let run_row = state.db.get_run(&run.id).unwrap().unwrap();
     assert_eq!(run_row.subnet_planner_id.as_deref(), Some(new_planner.as_str()));
     let rows = state.db.list_subnet_agents(&run.id).unwrap();
+    // Old agents stay as history mirrors with their own names; the upgraded copies get fresh
+    // names and the remapped parent links.
     for old in std::iter::once(&old_planner).chain(old_children.iter()) {
-        assert!(!rows.iter().any(|r| r.agent_id == *old), "old agent row {old} survived the remap: {rows:#?}");
+        assert!(rows.iter().any(|r| r.agent_id == *old), "old history row {old} missing: {rows:#?}");
     }
     for new in std::iter::once(&new_planner).chain(new_children.iter()) {
         assert!(rows.iter().any(|r| r.agent_id == *new), "upgraded agent row {new} missing: {rows:#?}");
     }
+    let old_planner_mirror = rows.iter().find(|r| r.agent_id == old_planner).expect("old planner mirror");
+    let new_planner_mirror = rows.iter().find(|r| r.agent_id == new_planner).expect("new planner mirror");
+    assert!(!old_planner_mirror.name.is_empty() && !new_planner_mirror.name.is_empty());
+    assert_ne!(
+        old_planner_mirror.name, new_planner_mirror.name,
+        "upgraded planner gets a fresh name: {rows:#?}"
+    );
+    for new in &new_children {
+        let r = rows.iter().find(|r| r.agent_id == *new).expect("upgraded worker mirror");
+        assert_eq!(
+            r.parent_agent_id.as_deref(),
+            Some(new_planner.as_str()),
+            "upgraded worker parent remapped: {r:#?}"
+        );
+    }
+    let names: std::collections::HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "agent names unique within the run: {rows:#?}");
     let intents_after = state.db.list_intents(&run.id).unwrap();
     for id in &old_assigned {
         let mapped = mapping.get(id).and_then(Value::as_str).unwrap_or("");

@@ -6093,9 +6093,13 @@ function isNoisySandboxValue(key, val) {
   return false;
 }
 
-function transcriptItemHTML(ev) {
+function transcriptItemHTML(ev, nameOf = null) {
   const km = agentEventKindMeta(ev.kind);
-  const name = ev.agent_id || 'system';
+  const rawAgentId = ev.agent_id || 'system';
+  let displayName = rawAgentId;
+  if (typeof nameOf === 'function') {
+    try { const resolved = nameOf(rawAgentId); if (resolved) displayName = String(resolved); } catch { /* fall back to the raw id */ }
+  }
   const data = ev.data;
   const hasData = data != null && !(typeof data === 'object' && !Array.isArray(data) && Object.keys(data).length === 0);
   const msg = ev.message || '';
@@ -6108,7 +6112,7 @@ function transcriptItemHTML(ev) {
     <span class="ev-time" title="${esc(fmtDateTime(ev.created_at, true))}">${esc(fmtClock(ev.created_at))}</span>
     <span class="ev-kind ${km.tone}" title="${esc(ev.kind || 'event')}">${esc(km.label)}</span>
     <div class="ev-body">
-      <span class="ev-top"><span class="ev-agent" data-agent-id="${esc(name)}">${esc(name)}</span></span>
+      <span class="ev-top"><span class="ev-agent" data-agent-id="${esc(rawAgentId)}" title="${esc(rawAgentId)}">${esc(displayName)}</span></span>
       ${msgHtml}
       ${hasData ? `<details class="ev-data"><summary>${icon('chevron-right')} data</summary><pre class="ev-pre">${esc(truncate(safeJson(data), 4000))}</pre></details>` : ''}
     </div>
@@ -6144,19 +6148,186 @@ async function pageRunDetail(view, token, runId) {
   let convTimer = null;
   let cleanupFns = [];
 
-  function allAgentRows() {
-    const legacy = safeArray(local.detail && local.detail.agents);
-    const subnet = safeArray(local.detail && local.detail.subnet_agents).map((a) => ({
-      id: a.agent_id, name: a.role || a.type || a.agent_id, role: a.role || 'agent',
-      shortLabel: shortId(a.agent_id, 8),
-      status: a.status || 'idle', event_count: safeArray(local.detail && local.detail.events).filter((e) => e.agent_id === a.agent_id).length,
-      parent_agent_id: a.parent_agent_id,
-    }));
-    const seen = new Set(legacy.map((a) => a.id));
-    return legacy.concat(subnet.filter((a) => !seen.has(a.id)));
+  // ---- agent identity, names, role groups & the run's current tree ---------
+  // Backend contract: `subnet_agents[].name` (e.g. "Planner", "Planner 2", "Worker 1"),
+  // unique per run in creation order. Fallback when missing/empty: derive per-role names
+  // from payload order so every agent is still addressable by a stable human name.
+  const ROLE_GROUP_ORDER = ['planner', 'goals', 'worker', 'reverse', 'retester', 'other'];
+  const ROLE_GROUP_LABELS = { planner: 'Planner', goals: 'Goals', worker: 'Workers', reverse: 'Reverse', retester: 'Retesters', other: 'Other' };
+  function roleOfRaw(a) {
+    const r = String((a && a.role) || '').trim().toLowerCase();
+    if (r) return r;
+    const t = String((a && a.type) || '').toLowerCase();
+    if (/retest/.test(t)) return 'retester';
+    if (/revers/.test(t)) return 'reverse';
+    if (/goal/.test(t)) return 'goals';
+    if (/plan/.test(t)) return 'planner';
+    if (/worker/.test(t)) return 'worker';
+    return 'agent';
   }
-  function findAgent(id) { return allAgentRows().find((a) => a.id === id) || null; }
-  function agentName(id) { const a = findAgent(id); return a ? (a.name || a.id) : (id || 'system'); }
+  function roleGroupKey(role) {
+    const r = String(role || '').toLowerCase();
+    return ['planner', 'goals', 'worker', 'reverse', 'retester'].includes(r) ? r : 'other';
+  }
+  function deriveAgentName(role, n) {
+    const group = roleGroupKey(role);
+    if (group === 'planner') return n <= 1 ? 'Planner' : `Planner ${n}`;
+    if (group === 'goals') return n <= 1 ? 'Goals' : `Goals ${n}`;
+    if (group === 'worker') return `Worker ${n}`;
+    if (group === 'reverse') return `Reverse ${n}`;
+    if (group === 'retester') return `Retester ${n}`;
+    const base = String(role || 'agent').replace(/[_\-]+/g, ' ').trim() || 'agent';
+    return `${base.charAt(0).toUpperCase() + base.slice(1)} ${n}`;
+  }
+  // One-line activity snippet from `usage_json.last` (Markdown stripped, whitespace collapsed).
+  function activitySnippet(value, n = 100) {
+    const raw = String(value == null ? '' : value)
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#>*_`~]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!raw) return '';
+    return raw.length > n ? raw.slice(0, n - 1).trimEnd() + '…' : raw;
+  }
+  // Assigned intent for a worker/reverse/retester session: prefer running, then pending,
+  // then the latest finished intent (falling back to creation sequence).
+  function pickAssignedIntent(intents, id) {
+    const mine = safeArray(intents).filter((it) => it && (String(it.assigned_agent_id || '') === id || String(it.agent_id || '') === id));
+    if (!mine.length) return null;
+    const rank = (it) => { const s = String(it.status || '').toLowerCase(); return s === 'running' ? 0 : s === 'pending' ? 1 : 2; };
+    const when = (it) => { const t = Date.parse(it.finished_at || it.started_at || it.created_at || ''); return Number.isFinite(t) ? t : 0; };
+    mine.sort((a, b) => rank(a) - rank(b) || when(b) - when(a) || (Number(b.sequence) || 0) - (Number(a.sequence) || 0));
+    return mine[0];
+  }
+  // The run's *current* tree: the active planner (`run.subnet_planner_id`) or, when that is
+  // not a live root, the latest live planner; plus a live goals root; plus every descendant
+  // via parent_agent_id. Outdated/superseded agents from earlier attempts are history and
+  // are NOT marked current (or manually upgraded).
+  function currentTreeInfo(rawAgents) {
+    const list = safeArray(rawAgents).filter((a) => a && a.agent_id);
+    const byId = new Map(list.map((a) => [String(a.agent_id), a]));
+    const supersededOf = (a) => { const u = agentUsage(a); return u && u.superseded_by ? String(u.superseded_by) : ''; };
+    const statusOf = (a) => String((a && a.status) || '').toLowerCase();
+    const plannerUpgradable = (a) => !!a && statusOf(a) !== 'cancelled' && !supersededOf(a);
+    const goalsLive = (a) => !!a && !['failed', 'cancelled'].includes(statusOf(a)) && !supersededOf(a);
+    const rootIds = new Set();
+    const plannerId = String((local.detail && local.detail.run && local.detail.run.subnet_planner_id) || '');
+    const curPlanner = plannerId && byId.get(plannerId) && !byId.get(plannerId).parent_agent_id && plannerUpgradable(byId.get(plannerId)) ? byId.get(plannerId) : null;
+    if (curPlanner) rootIds.add(String(curPlanner.agent_id));
+    else {
+      const livePlanners = list.filter((a) => roleOfRaw(a) === 'planner' && !a.parent_agent_id && goalsLive(a));
+      if (livePlanners.length) rootIds.add(String(livePlanners[livePlanners.length - 1].agent_id));
+    }
+    const liveGoals = list.filter((a) => roleOfRaw(a) === 'goals' && !a.parent_agent_id && goalsLive(a));
+    if (liveGoals.length) rootIds.add(String(liveGoals[liveGoals.length - 1].agent_id));
+    const currentTree = new Set(rootIds);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const a of list) {
+        if (!currentTree.has(String(a.agent_id)) && a.parent_agent_id && currentTree.has(String(a.parent_agent_id))) {
+          currentTree.add(String(a.agent_id));
+          grew = true;
+        }
+      }
+    }
+    return { byId, currentTree, curPlanner };
+  }
+  // Unified agent models for the sessions sidebar, steer target, agent tree and name lookups.
+  // Subnet (hub) agents come first in payload order, then legacy event-only agents.
+  function sessionAgentModels() {
+    if (!local.detail) return [];
+    const detail = local.detail;
+    const subnetRaw = safeArray(detail.subnet_agents).filter((a) => a && a.agent_id);
+    const subnetIds = new Set(subnetRaw.map((a) => String(a.agent_id)));
+    const legacyRaw = safeArray(detail.agents).filter((a) => a && a.id && !subnetIds.has(String(a.id)));
+    const events = safeArray(detail.events);
+    const intents = safeArray(detail.intents);
+    const eventCounts = new Map();
+    for (const e of events) {
+      const id = e && e.agent_id ? String(e.agent_id) : '';
+      if (id) eventCounts.set(id, (eventCounts.get(id) || 0) + 1);
+    }
+    const tree = currentTreeInfo(subnetRaw);
+    const counters = new Map();
+    const models = [];
+    const build = (raw, isSubnet) => {
+      const id = String(isSubnet ? raw.agent_id : raw.id);
+      const role = roleOfRaw(raw);
+      const group = roleGroupKey(role);
+      const counterKey = group === 'other' ? role : group;
+      const n = (counters.get(counterKey) || 0) + 1;
+      counters.set(counterKey, n);
+      const explicitName = typeof raw.name === 'string' ? raw.name.trim() : '';
+      const name = explicitName || deriveAgentName(role, n);
+      const usage = isSubnet ? agentUsage(raw) : {};
+      const supersededBy = usage.superseded_by ? String(usage.superseded_by) : (raw.superseded_by ? String(raw.superseded_by) : '');
+      const outdated = !!usage.outdated && !supersededBy;
+      const status = String(raw.status || 'idle');
+      const st = status.toLowerCase();
+      const paused = !!usage.paused || !!raw.pause;
+      const isLive = !['', 'idle', 'failed', 'cancelled', 'completed', 'done', 'error', 'superseded'].includes(st) && !paused;
+      const eventCount = eventCounts.has(id) ? eventCounts.get(id) : (Number(raw.event_count) || 0);
+      const cached = local.transcripts[id];
+      const messageCount = cached && cached.data ? safeArray(cached.data.messages).length : null;
+      let intent = null;
+      if (['worker', 'reverse', 'retester'].includes(group)) intent = pickAssignedIntent(intents, id);
+      else if (!isSubnet && raw.current_intent_id) intent = intents.find((it) => it && String(it.id) === String(raw.current_intent_id)) || null;
+      const last = isSubnet ? activitySnippet(usage.last, 110) : '';
+      const subtitle = intent ? String(intent.title || intent.id || '').trim() : (last || 'No activity recorded yet');
+      return {
+        id, name, role, roleGroup: group, roleLabel: ROLE_GROUP_LABELS[group], type: raw.type || '',
+        status, paused, isLive, usage, outdated, supersededBy, isSuperseded: !!supersededBy,
+        // A superseded row is history even if its parent is in the current tree.
+        isCurrent: !supersededBy && isSubnet && tree.currentTree.has(id),
+        parentId: raw.parent_agent_id ? String(raw.parent_agent_id) : null,
+        parentName: '', isSubnet,
+        eventCount, messageCount, intent, subtitle,
+        currentIntentId: raw.current_intent_id ? String(raw.current_intent_id) : null,
+        shortLabel: shortId(id, 8), parent_agent_id: raw.parent_agent_id || null, event_count: eventCount,
+      };
+    };
+    for (const raw of subnetRaw) models.push(build(raw, true));
+    for (const raw of legacyRaw) models.push(build(raw, false));
+    const byId = new Map(models.map((m) => [m.id, m]));
+    for (const m of models) {
+      const parent = m.parentId ? byId.get(m.parentId) : null;
+      m.parentName = parent ? parent.name : (m.parentId || '');
+    }
+    return models;
+  }
+  function allAgentRows() { return sessionAgentModels(); }
+  function findAgent(id) { return allAgentRows().find((a) => a.id === String(id || '')) || null; }
+  function agentName(id) {
+    const raw = String(id == null ? '' : id);
+    if (!raw) return 'system';
+    const a = findAgent(raw);
+    return a ? (a.name || raw) : raw;
+  }
+  function agentNameResolver() {
+    const map = new Map();
+    for (const a of allAgentRows()) map.set(a.id, a.name || a.id);
+    return (id) => {
+      const raw = String(id == null ? '' : id);
+      if (!raw) return 'system';
+      return map.get(raw) || raw;
+    };
+  }
+  // Conversation default: current planner (`run.subnet_planner_id`) or the latest live
+  // planner — never the first historical/failed planner in payload order.
+  function defaultConversationAgentId(agents) {
+    const list = safeArray(agents);
+    if (!list.length) return null;
+    const ids = new Set(list.map((a) => a.id));
+    const rawSubnet = safeArray(local.detail && local.detail.subnet_agents);
+    const tree = currentTreeInfo(rawSubnet);
+    if (tree.curPlanner && ids.has(String(tree.curPlanner.agent_id))) return String(tree.curPlanner.agent_id);
+    const planners = list.filter((a) => a.roleGroup === 'planner');
+    const live = planners.filter((a) => !['failed', 'cancelled'].includes(String(a.status || '').toLowerCase()) && !a.isSuperseded);
+    if (live.length) return live[live.length - 1].id;
+    if (planners.length) return planners[planners.length - 1].id;
+    return list[0].id;
+  }
   // `usage_json` is the hub usage snapshot mirrored onto each run agent: it carries
   // `outdated` (the agent's type/MCP-tools version differs from the current cluster) and,
   // once replaced by an upgrade, `superseded_by`. Tolerate a JSON string for older rows.
@@ -6171,17 +6342,13 @@ async function pageRunDetail(view, token, runId) {
     return safeArray(local.detail && local.detail.subnet_agents).filter((a) => a && a.agent_id).length > 0;
   }
   function conversationAgents() {
-    return safeArray(local.detail && local.detail.subnet_agents).filter((a) => a && a.agent_id).map((a) => ({
-      id: a.agent_id, role: a.role || 'agent', type: a.type || '', name: a.role || a.type || a.agent_id,
-      shortLabel: shortId(a.agent_id, 8), status: a.status || 'idle', parent_agent_id: a.parent_agent_id || null,
-    }));
+    return sessionAgentModels().filter((a) => a.isSubnet);
   }
   function conversationAgentId() {
     const agents = conversationAgents();
     if (!agents.length) return null;
     if (local.activeAgent && local.activeAgent !== 'all' && agents.some((a) => a.id === local.activeAgent)) return local.activeAgent;
-    const planner = agents.find((a) => /planner/i.test(String(a.role || ''))) || null;
-    return (planner || agents[0]).id;
+    return defaultConversationAgentId(agents);
   }
   function conversationAgent() {
     const id = conversationAgentId();
@@ -6536,7 +6703,8 @@ async function pageRunDetail(view, token, runId) {
     el.innerHTML = `<div class="tl">${intents.map((it) => {
       const status = it.status || 'pending';
       const dot = status === 'running' ? spinner() : status === 'done' ? icon('check') : status === 'failed' ? icon('x') : status === 'skipped' ? icon('stop') : icon('clock');
-      const agent = it.agent_id ? agentName(it.agent_id) : null;
+      const assigneeId = it.assigned_agent_id || it.agent_id || null;
+      const agent = assigneeId ? agentName(assigneeId) : null;
       const finding = it.finding_id ? findings.find((f) => f.id === it.finding_id) : null;
       return `<div class="tl-item tl-${esc(status)}" data-intent-id="${esc(it.id)}">
         <div class="tl-rail"><div class="tl-dot">${dot}</div></div>
@@ -6545,7 +6713,7 @@ async function pageRunDetail(view, token, runId) {
           ${it.description ? `<div class="tl-desc">${esc(it.description)}</div>` : ''}
           ${it.result_summary ? `<div class="tl-result">${esc(it.result_summary)}</div>` : ''}
           ${it.error ? `<div class="tl-result is-error">${icon('alert')} ${esc(it.error)}</div>` : ''}
-          <div class="tl-meta"><span>${esc(it.id)}</span>${agent ? `<span class="tl-agent">${icon('cpu')} ${esc(agent)}</span>` : ''}<span>${esc(timeAgo(it.started_at || it.created_at))}${it.finished_at ? ` → ${esc(timeAgo(it.finished_at))}` : ''}</span></div>
+          <div class="tl-meta"><span>${esc(it.id)}</span>${agent ? `<span class="tl-agent" title="agent ${esc(String(assigneeId || ''))}">${icon('cpu')} ${esc(agent)}</span>` : ''}<span>${esc(timeAgo(it.started_at || it.created_at))}${it.finished_at ? ` → ${esc(timeAgo(it.finished_at))}` : ''}</span></div>
           ${(finding || it.finding_id || it.vector_id) ? `<div class="tl-links">${finding ? `<a href="#/findings/${enc(finding.id)}">${icon('shield')} ${esc(finding.code || 'finding')} — ${esc(SEV_META[finding.severity]?.label || '')}</a>` : (it.finding_id ? `<a href="#/findings/${enc(it.finding_id)}">${icon('shield')} open finding</a>` : '')}${it.vector_id ? `<a href="#/vectors?q=${enc(it.vector_id)}">${icon('crosshair')} vector</a>` : ''}</div>` : ''}
         </div>
       </div>`;
@@ -6600,7 +6768,7 @@ async function pageRunDetail(view, token, runId) {
       el.innerHTML = `<div class="empty empty--inline"><div class="empty-icon">${icon('spark')}</div><div class="empty-title">No facts recorded</div><p class="empty-text">Durable observations emitted by workers during the run land here.</p></div>`;
       return;
     }
-    el.innerHTML = `<div class="fact-list">${facts.map((f) => `<div class="fact-item"><div class="fact-text">${esc(f.text || '')}</div><div class="fact-meta">${f.source ? `<span class="fact-src">${esc(f.source)}</span>` : ''}${f.agent_id ? `<span>${esc(agentName(f.agent_id))}</span>` : ''}<span>${esc(timeAgo(f.created_at))}</span></div></div>`).join('')}</div>`;
+    el.innerHTML = `<div class="fact-list">${facts.map((f) => `<div class="fact-item"><div class="fact-text">${esc(f.text || '')}</div><div class="fact-meta">${f.source ? `<span class="fact-src">${esc(f.source)}</span>` : ''}${f.agent_id ? `<span title="agent ${esc(String(f.agent_id))}">${icon('cpu')} ${esc(agentName(f.agent_id))}</span>` : ''}<span>${esc(timeAgo(f.created_at))}</span></div></div>`).join('')}</div>`;
   }
 
   function renderTranscriptModes() {
@@ -6619,36 +6787,106 @@ async function pageRunDetail(view, token, runId) {
       <button class="transcript-mode${!conv ? ' is-active' : ''}" type="button" role="tab" aria-selected="${!conv}" data-transcript-mode="events">${icon('terminal')}<span>Events</span><span class="transcript-mode-count">${fmtNum(eventCount)}</span></button>`;
     const sub = q('#run-transcript-sub');
     if (sub) sub.textContent = capable
-      ? 'Conversation from the agent hub — Markdown, collapsed tool calls, live refresh.'
+      ? 'Conversation from the agent hub — pick a session on the left; Markdown, collapsed tool calls, live refresh.'
       : 'Raw agent event log. Conversation is available for autonomous runs with a hub transcript.';
   }
 
+  function agentStatusClass(status) {
+    const s = String(status || 'idle').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    return s || 'idle';
+  }
+  // Compact session markers: current tree member / live / outdated / superseded.
+  function sessionMarkerHtml(m) {
+    const marks = [];
+    if (m.isCurrent) marks.push(`<span class="session-mark mark-current" data-mark="current">${icon('check')}current</span>`);
+    if (m.isLive) marks.push(`<span class="session-mark mark-live" data-mark="live"><span class="pdot"></span>live</span>`);
+    if (m.outdated) marks.push(`<span class="session-mark mark-outdated" data-mark="outdated">${icon('alert')}outdated</span>`);
+    if (m.isSuperseded) marks.push(`<span class="session-mark mark-superseded" data-mark="superseded">superseded</span>`);
+    return marks.join('');
+  }
+  function sessionCountInfo(m, conv) {
+    if (conv && m.messageCount != null) return { count: m.messageCount, unit: 'msgs', title: `${m.messageCount} message${m.messageCount === 1 ? '' : 's'}` };
+    return { count: m.eventCount, unit: 'ev', title: `${m.eventCount} event${m.eventCount === 1 ? '' : 's'}` };
+  }
+  function sessionItemHTML(m, active, conv) {
+    const c = sessionCountInfo(m, conv);
+    const subtitle = m.subtitle || 'No activity recorded yet';
+    const title = `${m.name} · ${m.role} · ${m.status}${m.parentName ? ` · parent ${m.parentName}` : ''} · ${m.id} · ${c.title}`;
+    return `<button class="session-item${active ? ' is-active' : ''}${m.isCurrent ? ' is-current' : ''}${m.outdated ? ' is-outdated' : ''}${m.isSuperseded ? ' is-superseded' : ''}" type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" data-agent-tab="${esc(m.id)}" data-agent-id="${esc(m.id)}" data-session-id="${esc(m.id)}" data-session-role="${esc(m.roleGroup)}" data-session-outdated="${m.outdated ? '1' : '0'}" title="${esc(title)}">
+      <span class="session-item-top"><span class="agent-dot st-${esc(agentStatusClass(m.status))}"></span><span class="session-name">${esc(m.name)}</span><span class="session-count" title="${esc(c.title)}" data-count="${c.count}">${fmtNum(c.count)}<small>${c.unit}</small></span></span>
+      <span class="session-meta"><span class="session-phase">${esc(m.status)}</span>${sessionMarkerHtml(m)}<span class="session-id mono">${esc(shortId(m.id, 10))}</span></span>
+      <span class="session-sub" title="${esc(subtitle)}">${esc(subtitle)}</span>
+    </button>`;
+  }
+  function sessionAllItemHTML(eventCount, active) {
+    return `<button class="session-item session-item--all${active ? ' is-active' : ''}" type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" data-agent-tab="all" data-agent-id="all" data-session-id="all" title="All agents · every recorded agent event">
+      <span class="session-item-top"><span class="session-all-ic">${icon('terminal')}</span><span class="session-name">All agents</span><span class="session-count" title="${eventCount} event${eventCount === 1 ? '' : 's'}" data-count="${eventCount}">${fmtNum(eventCount)}<small>ev</small></span></span>
+      <span class="session-sub">Every recorded agent event</span>
+    </button>`;
+  }
+  function renderSessionHead(agents, selectedId, conv, eventCount) {
+    const el = q('#run-session-head');
+    if (!el) return;
+    if (!conv && selectedId === 'all') {
+      el.innerHTML = `<div class="session-head-main"><span class="session-head-ic">${icon('terminal')}</span><span class="session-head-name">All agents</span><span class="session-head-role">events</span></div><span class="session-head-meta">${fmtNum(eventCount)} event${eventCount === 1 ? '' : 's'}</span>`;
+      return;
+    }
+    const m = agents.find((a) => a.id === selectedId) || sessionAgentModels().find((a) => a.id === selectedId) || null;
+    if (!m) {
+      el.innerHTML = `<div class="session-head-main"><span class="session-head-name dim">No session selected</span></div>`;
+      return;
+    }
+    const c = sessionCountInfo(m, conv);
+    el.innerHTML = `<div class="session-head-main"><span class="agent-dot st-${esc(agentStatusClass(m.status))}"></span><span class="session-head-name">${esc(m.name)}</span><span class="session-head-role">${esc(m.role)}</span><span class="session-head-id mono" title="${esc(m.id)}">${esc(shortId(m.id, 12))}</span>${sessionMarkerHtml(m)}</div><span class="session-head-meta" title="${esc(c.title)}">${esc(m.status)} · ${fmtNum(c.count)} ${c.unit}</span>`;
+  }
+  function renderSessionSelect(agents, selectedId, conv, eventCount) {
+    const sel = q('#run-session-select');
+    if (!sel) return;
+    const opts = [];
+    if (!conv) opts.push(`<option value="all"${selectedId === 'all' ? ' selected' : ''}>All agents · ${fmtNum(eventCount)} event${eventCount === 1 ? '' : 's'}</option>`);
+    for (const groupKey of ROLE_GROUP_ORDER) {
+      const members = agents.filter((a) => a.roleGroup === groupKey);
+      if (!members.length) continue;
+      opts.push(`<optgroup label="${esc(ROLE_GROUP_LABELS[groupKey])}">${members.map((m) => {
+        const marks = [m.isCurrent ? 'current' : '', m.isLive ? 'live' : '', m.outdated ? 'outdated' : '', m.isSuperseded ? 'superseded' : ''].filter(Boolean).join(', ');
+        const label = `${m.name} · ${m.role} · ${m.status}${marks ? ` · ${marks}` : ''}`;
+        return `<option value="${esc(m.id)}"${m.id === selectedId ? ' selected' : ''}>${esc(label)}</option>`;
+      }).join('')}</optgroup>`);
+    }
+    if (!opts.length) opts.push('<option value="all">No sessions yet</option>');
+    sel.innerHTML = opts.join('');
+    sel.value = selectedId || (!conv ? 'all' : '');
+    if (!sel.value && sel.options.length) sel.selectedIndex = 0;
+  }
   function renderAgentTabs() {
     const el = q('#run-agent-tabs');
     if (!el || !local.detail) return;
     renderTranscriptModes();
     const events = safeArray(local.detail.events);
     const conv = local.transcriptMode === 'conversation' && conversationCapable();
-    const agents = conv ? conversationAgents() : allAgentRows();
-    if (!conv && local.activeAgent !== 'all' && !agents.some((a) => a.id === local.activeAgent)) local.activeAgent = 'all';
+    const allModels = sessionAgentModels();
+    const agents = conv ? allModels.filter((a) => a.isSubnet) : allModels;
+    const ids = new Set(agents.map((a) => a.id));
     if (conv) {
       const eff = conversationAgentId();
-      if (eff && (local.activeAgent === 'all' || !agents.some((a) => a.id === local.activeAgent))) local.activeAgent = eff;
+      if (eff && local.activeAgent !== eff) local.activeAgent = eff;
+    } else if (local.activeAgent !== 'all' && !ids.has(local.activeAgent)) {
+      local.activeAgent = 'all';
     }
-    const tabs = [];
-    if (!conv) {
-      tabs.push(`<button class="agent-tab${local.activeAgent === 'all' ? ' is-active' : ''}" type="button" data-agent-tab="all" role="tab" aria-selected="${local.activeAgent === 'all'}"><span class="agent-role">ALL</span><span class="agent-name">Events</span><span class="agent-count">${events.length}</span></button>`);
+    const selectedId = conv ? (conversationAgentId() || '') : (local.activeAgent || 'all');
+    const parts = [];
+    if (!conv) parts.push(sessionAllItemHTML(events.length, selectedId === 'all'));
+    for (const groupKey of ROLE_GROUP_ORDER) {
+      const members = agents.filter((a) => a.roleGroup === groupKey);
+      if (!members.length) continue;
+      parts.push(`<div class="session-group" data-session-group="${groupKey}"><div class="session-group-title">${esc(ROLE_GROUP_LABELS[groupKey])}<span class="session-group-count">${members.length}</span></div>${members.map((m) => sessionItemHTML(m, selectedId === m.id, conv)).join('')}</div>`);
     }
-    for (const a of agents) {
-      const evCount = a.event_count != null ? Number(a.event_count) : events.filter((e) => e.agent_id === a.id).length;
-      const cached = local.transcripts[a.id];
-      const msgCount = cached && cached.data ? safeArray(cached.data.messages).length : null;
-      const count = conv && msgCount != null ? msgCount : evCount;
-      const isActive = conv ? a.id === conversationAgentId() : local.activeAgent === a.id;
-      const countLabel = conv ? (msgCount != null ? `${msgCount} messages` : `${evCount} events`) : `${evCount} events`;
-      tabs.push(`<button class="agent-tab${isActive ? ' is-active' : ''}" type="button" data-agent-tab="${esc(a.id)}" role="tab" aria-selected="${isActive}" title="${esc(`${a.role || 'agent'} · ${a.status || ''} · ${a.id} · ${countLabel}`)}"><span class="agent-dot st-${esc(a.status || 'idle')}"></span><span class="agent-role">${esc(a.role || 'agent')}</span><span class="agent-name">${esc(a.shortLabel || a.name || a.id)}</span><span class="agent-count">${count}</span></button>`);
-    }
-    el.innerHTML = tabs.join('');
+    if (!agents.length) parts.push(`<div class="session-empty dim">${conv ? 'No hub agents yet — the planner appears here once it spawns.' : 'No agents have emitted events yet.'}</div>`);
+    el.innerHTML = parts.join('');
+    const countEl = q('#run-sessions-count');
+    if (countEl) countEl.textContent = agents.length ? `${agents.length} session${agents.length === 1 ? '' : 's'}` : '';
+    renderSessionSelect(agents, selectedId, conv, events.length);
+    renderSessionHead(agents, selectedId, conv, events.length);
   }
 
   function transcriptEvents() {
@@ -6673,7 +6911,7 @@ async function pageRunDetail(view, token, runId) {
     local.convRenderSig = sig;
     const prevScrollTop = el.scrollTop;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-    const agentLabel = agent.role || agent.name || 'agent';
+    const agentLabel = agent.name || agent.role || 'agent';
     if (!data) {
       if (entry && entry.error) {
         el.innerHTML = `<div class="transcript-empty conv-error">${icon('alert')}<span class="conv-error-title">Could not load the conversation for ${esc(agentLabel)}</span><span class="dim">${esc(entry.error)}</span><div class="conv-error-actions"><button class="btn btn-xs btn-secondary" type="button" data-conv-retry>${icon('refresh')} Retry</button><button class="btn btn-xs btn-ghost" type="button" data-transcript-mode="events">${icon('terminal')} Show events</button></div></div>`;
@@ -6752,13 +6990,19 @@ async function pageRunDetail(view, token, runId) {
     if (conv) { renderConversation(el); return; }
     local.convRenderSig = '';
     const events = transcriptEvents();
+    const filterName = local.activeAgent === 'all' ? 'all agents' : agentName(local.activeAgent);
     if (!events.length) {
-      el.innerHTML = `<div class="transcript-empty">${icon('terminal')}<span>${local.terminal ? 'No events were recorded for this view.' : 'Waiting for agent events — the planner emits its first event shortly.'}</span></div>`;
+      const scope = local.activeAgent === 'all' ? 'this run' : agentName(local.activeAgent);
+      const emptyText = local.activeAgent === 'all'
+        ? (local.terminal ? 'No events were recorded for this run.' : 'Waiting for agent events — the planner emits its first event shortly.')
+        : (local.terminal ? `No events were recorded for ${esc(scope)}.` : `Waiting for events from ${esc(scope)} — they appear here as the agent works.`);
+      el.innerHTML = `<div class="transcript-empty">${icon('terminal')}<span>${emptyText}</span></div>`;
     } else {
-      el.innerHTML = events.map(transcriptItemHTML).join('');
+      const nameOf = agentNameResolver();
+      el.innerHTML = events.map((ev) => transcriptItemHTML(ev, nameOf)).join('');
     }
     const meta = q('#run-transcript-meta');
-    if (meta) meta.textContent = `${events.length} event${events.length === 1 ? '' : 's'}${local.activeAgent === 'all' ? ' · all agents' : ''}`;
+    if (meta) meta.textContent = `${events.length} event${events.length === 1 ? '' : 's'} · ${filterName}`;
     const t = el;
     t.scrollTop = t.scrollHeight;
     local.autoScroll = true;
@@ -6825,10 +7069,13 @@ async function pageRunDetail(view, token, runId) {
     if (target) {
       const agents = conversationCapable()
         ? conversationAgents()
-        : allAgentRows().map((a) => ({ id: a.id, role: a.role || 'agent', name: a.name || a.id, shortLabel: a.shortLabel || shortId(a.id, 8), status: a.status || '' }));
+        : allAgentRows();
       const prev = target.value || '';
-      const opts = ['<option value="">Planner (default)</option>'].concat(
-        agents.map((a) => `<option value="${esc(a.id)}">${esc(`${a.role || 'agent'} · ${a.shortLabel || a.name || a.id}`)}${a.status ? ` (${esc(a.status)})` : ''}</option>`),
+      // Default = the current planner by name (same default as the conversation session).
+      const defaultId = defaultConversationAgentId(agents);
+      const defaultAgent = defaultId ? agents.find((a) => a.id === defaultId) : null;
+      const opts = [`<option value="">${esc(`${defaultAgent ? defaultAgent.name : 'Planner'} (default)`)}</option>`].concat(
+        agents.map((a) => `<option value="${esc(a.id)}">${esc(`${a.name || a.id} · ${a.role || 'agent'}${a.status ? ` (${a.status})` : ''}`)}</option>`),
       );
       const sig = opts.join('|');
       if (target.getAttribute('data-sig') !== sig) {
@@ -6895,32 +7142,7 @@ async function pageRunDetail(view, token, runId) {
     // outdated trees onto the current cluster version, and only the run's *current* tree
     // (its active planner and a live goals agent, plus their descendants) is upgraded —
     // outdated agents from earlier attempts are history and are left alone.
-    const byId = new Map(agents.map((a) => [a.agent_id, a]));
-    const supersededOf = (a) => { const u = agentUsage(a); return u && u.superseded_by ? String(u.superseded_by) : ''; };
-    const statusOf = (a) => String((a && a.status) || '').toLowerCase();
-    const plannerUpgradable = (a) => !!a && statusOf(a) !== 'cancelled' && !supersededOf(a);
-    const goalsLive = (a) => !!a && !['failed', 'cancelled'].includes(statusOf(a)) && !supersededOf(a);
-    const rootIds = new Set();
-    const runId = String((local.detail.run && local.detail.run.subnet_planner_id) || '');
-    const curPlanner = runId && byId.get(runId) && !byId.get(runId).parent_agent_id && plannerUpgradable(byId.get(runId)) ? byId.get(runId) : null;
-    if (curPlanner) rootIds.add(curPlanner.agent_id);
-    else {
-      const livePlanners = agents.filter((a) => a.role === 'planner' && !a.parent_agent_id && goalsLive(a));
-      if (livePlanners.length) rootIds.add(livePlanners[livePlanners.length - 1].agent_id);
-    }
-    const liveGoals = agents.filter((a) => a.role === 'goals' && !a.parent_agent_id && goalsLive(a));
-    if (liveGoals.length) rootIds.add(liveGoals[liveGoals.length - 1].agent_id);
-    const currentTree = new Set(rootIds);
-    let treeGrew = true;
-    while (treeGrew) {
-      treeGrew = false;
-      for (const a of agents) {
-        if (!currentTree.has(a.agent_id) && a.parent_agent_id && currentTree.has(a.parent_agent_id)) {
-          currentTree.add(a.agent_id);
-          treeGrew = true;
-        }
-      }
-    }
+    const currentTree = currentTreeInfo(agents).currentTree;
     const canUpgradeAgents = !local.terminal && outdatedAgents.some((a) => currentTree.has(a.agent_id));
     if (countEl) countEl.textContent = `${goals.length} goals · ${agents.length} agents · ${calls.length} tool calls`;
     const statusTone = (st) => st === 'proven' ? 'green' : st === 'abandoned' || st === 'exhausted' ? 'gray' : st === 'in_progress' ? 'amber' : 'cyan';
@@ -6931,7 +7153,11 @@ async function pageRunDetail(view, token, runId) {
       if (g.close_reason) bits.push(esc(truncate(g.close_reason, 90)));
       return bits.join(' · ') || '—';
     };
-    const apprHtml = approvals.length ? `<div style="margin-top:12px"><div class="run-form-section-title">${icon('shield')} Approvals</div>${approvals.map((a) => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.status, a.status === 'pending' ? 'amber' : a.status === 'approved' ? 'green' : 'gray', { iconName: 'shield' })} <b>${esc(a.tool || '—')}</b> <span class="dim">${esc(truncate(a.reason || '', 140))}</span>${a.status === 'pending' ? `<span style="flex:1"></span><button class="btn btn-xs btn-green-ghost" type="button" data-approval="${esc(a.id)}" data-approve="true">${icon('check')} Approve</button><button class="btn btn-xs btn-danger-ghost" type="button" data-approval="${esc(a.id)}" data-approve="false">${icon('x')} Deny</button>` : `<span class="dim">${esc(a.decided_by || '')} ${esc(a.decision_note || '')}</span>`}</div>`).join('')}</div>` : '';
+    const apprHtml = approvals.length ? `<div style="margin-top:12px"><div class="run-form-section-title">${icon('shield')} Approvals</div>${approvals.map((a) => {
+      const requester = a.subnet_agent_id ? agentName(a.subnet_agent_id) : '';
+      const decider = a.decided_by ? agentName(a.decided_by) : '';
+      return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.status, a.status === 'pending' ? 'amber' : a.status === 'approved' ? 'green' : 'gray', { iconName: 'shield' })} <b>${esc(a.tool || '—')}</b>${requester ? ` <span class="dim" title="agent ${esc(String(a.subnet_agent_id || ''))}">${icon('cpu')} ${esc(requester)}</span>` : ''} <span class="dim">${esc(truncate(a.reason || '', 140))}</span>${a.status === 'pending' ? `<span style="flex:1"></span><button class="btn btn-xs btn-green-ghost" type="button" data-approval="${esc(a.id)}" data-approve="true">${icon('check')} Approve</button><button class="btn btn-xs btn-danger-ghost" type="button" data-approval="${esc(a.id)}" data-approve="false">${icon('x')} Deny</button>` : `<span class="dim">${esc(decider)} ${esc(a.decision_note || '')}</span>`}</div>`;
+    }).join('')}</div>` : '';
     const agentRowsHtml = agents.length ? agents.map((a) => {
       const u = agentUsage(a);
       const supersededBy = u.superseded_by ? String(u.superseded_by) : '';
@@ -6942,7 +7168,11 @@ async function pageRunDetail(view, token, runId) {
       // When the hub marks the row status itself as "superseded", the note below already
       // says so — don't print "superseded superseded by …".
       const showStatus = !(supersededBy && status === 'superseded');
-      return `<div class="agent-row${outdated ? ' is-outdated' : ''}${supersededBy ? ' is-superseded' : ''}" data-agent-id="${esc(a.agent_id || '')}" data-agent-outdated="${outdated ? '1' : '0'}">${pill(a.role || a.type || 'agent', a.role === 'planner' ? 'violet' : a.role === 'worker' ? 'cyan' : 'gray', { iconName: 'cpu' })} <span class="mono" style="font-size:10px">${esc(shortId(a.agent_id, 14))}</span> ${showStatus ? `<span class="dim">${esc(status)}</span>` : ''}${a.parent_agent_id ? `<span class="dim">parent ${esc(shortId(a.parent_agent_id, 10))}</span>` : ''}${outdated ? pill('outdated', 'amber', { iconName: 'alert', cls: 'agent-outdated-pill' }) : ''}${supersededBy ? `<span class="dim agent-superseded" title="Superseded by ${esc(supersededBy)} on the current cluster version">superseded by ${esc(shortId(supersededBy, 12))}</span>` : ''}${outdated ? `<div class="dim agent-outdated-hint" title="Older agent type/tools version — this agent is not resumed until upgraded">${icon('alert')} older type/tools version — not resumed until upgraded</div>` : ''}${a.report ? `<div class="dim" style="flex-basis:100%;font-size:10.5px">${esc(truncate(a.report, 220))}</div>` : ''}</div>`;
+      const name = agentName(a.agent_id);
+      const parentName = a.parent_agent_id ? agentName(a.parent_agent_id) : '';
+      const current = currentTree.has(a.agent_id) && !supersededBy;
+      const supersededName = supersededBy ? agentName(supersededBy) : '';
+      return `<div class="agent-row${outdated ? ' is-outdated' : ''}${supersededBy ? ' is-superseded' : ''}${current ? ' is-current' : ''}" data-agent-id="${esc(a.agent_id || '')}" data-agent-outdated="${outdated ? '1' : '0'}" data-agent-current="${current ? '1' : '0'}">${pill(a.role || a.type || 'agent', a.role === 'planner' ? 'violet' : a.role === 'worker' ? 'cyan' : 'gray', { iconName: 'cpu' })} <span class="agent-row-name">${esc(name)}</span> <span class="mono" style="font-size:10px" title="${esc(String(a.agent_id || ''))}">${esc(shortId(a.agent_id, 12))}</span> ${showStatus ? `<span class="dim">${esc(status)}</span>` : ''}${current ? pill('current', 'cyan', { iconName: 'check', cls: 'agent-current-pill' }) : ''}${a.parent_agent_id ? `<span class="dim agent-parent" title="parent ${esc(String(a.parent_agent_id || ''))}">parent <span class="mono">${esc(shortId(a.parent_agent_id, 10))}</span> · ${esc(parentName)}</span>` : ''}${outdated ? pill('outdated', 'amber', { iconName: 'alert', cls: 'agent-outdated-pill' }) : ''}${supersededBy ? `<span class="dim agent-superseded" title="Superseded by ${esc(supersededBy)}${supersededName ? ` (${esc(supersededName)})` : ''} on the current cluster version">superseded by ${esc(shortId(supersededBy, 12))}${supersededName ? ` (${esc(supersededName)})` : ''}</span>` : ''}${outdated ? `<div class="dim agent-outdated-hint" title="Older agent type/tools version — this agent is not resumed until upgraded">${icon('alert')} older type/tools version — not resumed until upgraded</div>` : ''}${a.report ? `<div class="dim" style="flex-basis:100%;font-size:10.5px">${esc(truncate(a.report, 220))}</div>` : ''}</div>`;
     }).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No agents recorded yet.</div>';
     el.innerHTML = `
       <div class="run-auto-grid" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px">
@@ -6954,7 +7184,7 @@ async function pageRunDetail(view, token, runId) {
         <div>
           <div class="run-form-section-title agent-tree-head">${icon('cpu')} Agent tree${canUpgradeAgents ? `<button class="btn btn-xs btn-secondary agent-upgrade-btn" type="button" data-run-action="upgrade-agents" title="Move outdated agents (and their workers) onto the current cluster version — history is copied, old agents are superseded" aria-label="Upgrade outdated agents to the current cluster version">${icon('refresh')} Upgrade agents</button>` : ''}</div>
           ${agentRowsHtml}
-          ${calls.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('terminal')} Recent tool calls</div>${calls.slice(-8).reverse().map((t) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:5px;font-size:11px">${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', t.status === 'ok' ? 'green' : t.status === 'denied' ? 'amber' : 'gray')} <span class="dim">${esc(shortId(t.subnet_agent_id || '', 10))}</span>${t.exit_code != null ? `<span class="dim">exit ${esc(String(t.exit_code))}</span>` : ''}<span class="dim">${esc(String(t.duration_ms || 0))}ms</span></div>`).join('')}${calls.length > 8 ? `<div class="dim" style="font-size:10.5px;margin-top:4px">… ${calls.length - 8} earlier tool call(s) — see the report appendix.</div>` : ''}` : ''}
+          ${calls.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('terminal')} Recent tool calls</div>${calls.slice(-8).reverse().map((t) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:5px;font-size:11px">${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', t.status === 'ok' ? 'green' : t.status === 'denied' ? 'amber' : 'gray')}${t.subnet_agent_id ? ` <span class="dim" title="${esc(String(t.subnet_agent_id))}">${icon('cpu')} ${esc(agentName(t.subnet_agent_id))}</span>` : ''}${t.exit_code != null ? `<span class="dim">exit ${esc(String(t.exit_code))}</span>` : ''}<span class="dim">${esc(String(t.duration_ms || 0))}ms</span></div>`).join('')}${calls.length > 8 ? `<div class="dim" style="font-size:10.5px;margin-top:4px">… ${calls.length - 8} earlier tool call(s) — see the report appendix.</div>` : ''}` : ''}
           ${apprHtml}
         </div>
       </div>`;
@@ -7039,6 +7269,7 @@ async function pageRunDetail(view, token, runId) {
       return;
     }
     const tone = (st) => st === 'ok' ? 'green' : st === 'denied' ? 'amber' : st === 'running' ? 'cyan' : st === 'cancelled' ? 'gray' : 'red';
+    const nameOf = agentNameResolver();
     el.innerHTML = `<div class="run-tools-list">${calls.slice().reverse().map((t) => {
       const parsed = parseCallArgs(t.args);
       const display = (typeof t.display === 'string' && t.display.trim()) || parsed.display || '';
@@ -7067,7 +7298,7 @@ async function pageRunDetail(view, token, runId) {
           ${label ? `<span class="run-tool-label" title="${esc(label)}">${esc(truncate(label, 110))}</span>` : ''}
           ${display && reason ? `<span class="run-tool-reason" title="${esc(reason)}">${esc(truncate(reason, 70))}</span>` : ''}
           ${pill(t.status || '?', tone(t.status), { dot: true })}
-          <span class="mono dim" style="font-size:10px">${esc(shortId(t.subnet_agent_id || '', 12))}</span>
+          ${t.subnet_agent_id ? `<span class="dim" style="font-size:10px" title="agent ${esc(String(t.subnet_agent_id))}">${icon('cpu')} ${esc(nameOf(t.subnet_agent_id))}</span>` : ''}
           ${t.exit_code != null ? `<span class="dim" style="font-size:10.5px">exit ${esc(String(t.exit_code))}</span>` : ''}
           ${t.duration_ms != null ? `<span class="dim" style="font-size:10.5px">${esc(String(t.duration_ms))}ms</span>` : ''}
           ${network ? `<span class="dim" style="font-size:10.5px">${icon('globe')} ${esc(network)}</span>` : ''}
@@ -7197,24 +7428,33 @@ async function pageRunDetail(view, token, runId) {
     const toolsPanel = `<section class="panel run-section reveal" id="run-tools-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('terminal')} Execution detail</div><div class="panel-title">Tool calls</div><div class="panel-sub">Every recorded agent tool invocation: arguments digest, status, exit code, duration, evidence ids and sandbox metadata. Newest first.</div></div><div class="panel-actions"><span class="result-count" id="run-tools-count"></span></div></div><div id="run-tools"></div></section>`;
     const wsPanel = `<section class="panel run-section reveal" id="run-workspace-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('folder')} Artifacts</div><div class="panel-title">Workspace</div><div class="panel-sub">Read-only view of the run's persistent workspace at <span class="mono">/workspace</span>.</div></div><div class="panel-actions"><span class="result-count" id="run-ws-count"></span><button class="btn btn-xs btn-ghost" type="button" data-ws-refresh>${icon('refresh')} Refresh</button></div></div><div id="run-workspace"></div></section>`;
     const transcriptPanel = `<section class="panel run-section run-agents reveal" id="run-agents-panel">
-            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Live workers</div><div class="panel-title">Agents &amp; transcript</div><div class="panel-sub" id="run-transcript-sub">Conversation from the agent hub — Markdown, collapsed tool calls, live refresh.</div></div><div class="panel-actions"><div class="transcript-modes" id="run-transcript-mode" role="tablist" aria-label="Transcript view"></div><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
-            <div id="run-agent-tabs" class="agent-tabs" role="tablist" aria-label="Agents"></div>
-            <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
-            <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
-            <div class="steer-box" id="run-steer-box" hidden>
-              <div class="steer-head">
-                <span class="steer-kicker">${icon('send')} Steer this run</span>
-                <span class="spacer"></span>
-                <label class="steer-target-label" for="run-steer-target">Send to</label>
-                <select class="select steer-target" id="run-steer-target" aria-label="Steer target"></select>
+            <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('cpu')} Transcript</div><div class="panel-title">Sessions &amp; transcript</div><div class="panel-sub" id="run-transcript-sub">Conversation from the agent hub — pick a session on the left; Markdown, collapsed tool calls, live refresh.</div></div><div class="panel-actions"><div class="transcript-modes" id="run-transcript-mode" role="tablist" aria-label="Transcript view"></div><span class="live-indicator" id="run-live"><span class="dot is-idle"></span><span id="run-live-label">live</span></span></div></div>
+            <div class="transcript-sessions">
+              <aside class="sessions-side" aria-label="Transcript sessions">
+                <div class="sessions-side-head"><span class="sessions-side-title">${icon('cpu')} Sessions</span><span class="sessions-side-count" id="run-sessions-count"></span></div>
+                <div id="run-agent-tabs" class="session-list" role="tablist" aria-label="Sessions"></div>
+              </aside>
+              <div class="session-main">
+                <div class="sessions-mobile"><label class="field-label" for="run-session-select">Session</label><select class="select" id="run-session-select" aria-label="Select transcript session"></select></div>
+                <div class="session-head" id="run-session-head"></div>
+                <div id="run-transcript" class="transcript" tabindex="0" role="log" aria-label="Agent transcript"></div>
+                <div class="transcript-foot"><span id="run-transcript-meta"></span><span class="spacer" style="flex:1"></span><button class="jump-latest" type="button" id="run-jump-latest" hidden>${icon('chevron-down')} Jump to latest</button></div>
+                <div class="steer-box" id="run-steer-box" hidden>
+                  <div class="steer-head">
+                    <span class="steer-kicker">${icon('send')} Steer this run</span>
+                    <span class="spacer"></span>
+                    <label class="steer-target-label" for="run-steer-target">Send to</label>
+                    <select class="select steer-target" id="run-steer-target" aria-label="Steer target"></select>
+                  </div>
+                  <textarea class="textarea steer-input" id="run-steer-message" rows="2" placeholder="Message the planner (or a worker)…" aria-label="Steering message" spellcheck="true"></textarea>
+                  <div class="steer-actions">
+                    <span class="steer-hint" id="run-steer-hint"></span>
+                    <span class="spacer"></span>
+                    <button class="btn btn-primary steer-send" type="button" id="run-steer-send">${icon('send')} Send</button>
+                  </div>
+                  <div class="steer-feedback" id="run-steer-feedback" hidden role="status" aria-live="polite"></div>
+                </div>
               </div>
-              <textarea class="textarea steer-input" id="run-steer-message" rows="2" placeholder="Message the planner (or a worker)…" aria-label="Steering message" spellcheck="true"></textarea>
-              <div class="steer-actions">
-                <span class="steer-hint" id="run-steer-hint"></span>
-                <span class="spacer"></span>
-                <button class="btn btn-primary steer-send" type="button" id="run-steer-send">${icon('send')} Send</button>
-              </div>
-              <div class="steer-feedback" id="run-steer-feedback" hidden role="status" aria-live="polite"></div>
             </div>
           </section>`;
     const graphPanel = `<section class="panel run-section reveal" id="run-graph-panel"><div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('graph')} Projection</div><div class="panel-title">Exploration graph</div></div><div class="panel-actions"><a class="view-all" href="#/graph?run_id=${enc(runId)}">Open explorer ${icon('arrow-right')}</a></div></div><div class="mini-graph" id="run-graph"></div><div class="mini-graph-foot"><span id="run-graph-meta"></span><span class="mono">${esc(runId)}</span></div></section>`;
@@ -7296,7 +7536,7 @@ async function pageRunDetail(view, token, runId) {
     const emptyEl = t.querySelector('.transcript-empty');
     if (emptyEl) emptyEl.remove();
     const tpl = document.createElement('template');
-    tpl.innerHTML = transcriptItemHTML(ev).trim();
+    tpl.innerHTML = transcriptItemHTML(ev, agentNameResolver()).trim();
     const node = tpl.content.firstElementChild;
     if (node) t.appendChild(node);
     if (nearBottom || local.autoScroll) { t.scrollTop = t.scrollHeight; local.autoScroll = true; }
@@ -7304,7 +7544,7 @@ async function pageRunDetail(view, token, runId) {
     const meta = q('#run-transcript-meta');
     if (meta) {
       const n = transcriptEvents().length;
-      meta.textContent = `${n} event${n === 1 ? '' : 's'}${local.activeAgent === 'all' ? ' · all agents' : ''}`;
+      meta.textContent = `${n} event${n === 1 ? '' : 's'} · ${local.activeAgent === 'all' ? 'all agents' : agentName(local.activeAgent)}`;
     }
   }
 
@@ -7436,9 +7676,9 @@ async function pageRunDetail(view, token, runId) {
     const pageEl = q('.run-page');
     if (!pageEl) return;
     const onClick = async (e) => {
-      const tab = e.target.closest('[data-agent-tab]');
+      const tab = e.target.closest('[data-agent-tab], [data-session-id]');
       if (tab) {
-        local.activeAgent = tab.getAttribute('data-agent-tab') || 'all';
+        local.activeAgent = tab.getAttribute('data-agent-tab') || tab.getAttribute('data-session-id') || 'all';
         local.autoScroll = true;
         if (local.transcriptMode === 'conversation') {
           const aid = conversationAgentId();
@@ -7549,6 +7789,16 @@ async function pageRunDetail(view, token, runId) {
       if (action === 'report') { openReportModal({ runId: run.id, runGoal: run.goal }); }
     };
     pageEl.addEventListener('click', onClick);
+    // Mobile session selector (desktop uses the sessions sidebar; the select is hidden there).
+    const sessionSelect = q('#run-session-select');
+    const onSessionSelect = () => {
+      if (!sessionSelect) return;
+      local.activeAgent = sessionSelect.value || 'all';
+      local.autoScroll = true;
+      renderRunAgents();
+      if (local.transcriptMode === 'conversation') refreshConversation(!local.terminal).catch(() => {});
+    };
+    if (sessionSelect) sessionSelect.addEventListener('change', onSessionSelect);
     // Steer composer: Enter sends, Shift+Enter adds a newline; the Send button mirrors it.
     const steerInput = q('#run-steer-message');
     const steerSend = q('#run-steer-send');
@@ -7564,6 +7814,7 @@ async function pageRunDetail(view, token, runId) {
     if (steerSend) steerSend.addEventListener('click', onSteerSend);
     if (steerInput) { steerInput.addEventListener('keydown', onSteerKey); steerInput.addEventListener('input', onSteerInput); }
     cleanupFns.push(() => {
+      if (sessionSelect) sessionSelect.removeEventListener('change', onSessionSelect);
       if (steerSend) steerSend.removeEventListener('click', onSteerSend);
       if (steerInput) { steerInput.removeEventListener('keydown', onSteerKey); steerInput.removeEventListener('input', onSteerInput); }
     });

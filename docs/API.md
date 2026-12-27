@@ -112,16 +112,35 @@ records evidence. `params` is a vector-specific options object.
 **Custom vectors** are agent-authored scripted oracles created through MCP
 (`vector_create`/`vector_update`/`vector_get`/`vector_delete`/`vector_validate`/
 `vector_resource_write`); they are stored under `<data>/vectors/<id>/` (`attack.py|attack.js|attack.sh`
-+ `resources/`). Running one executes the script in a fresh bubblewrap sandbox with
-`network=lab` only: the vector directory is mounted read-only at `/vector`, the run workspace is
-`/workspace` (fresh, removed afterwards), `/workspace/testnet.json` lists the lab nodes/instances,
-`WS_API_PORT` points at the gateway relay, and `fdev-lab`/`fdev-node <i>`/`python3`/`node`/`jq`/
-`socat` are available. The script must exit 0 after writing the verdict JSON (`{proven: bool,
-title, summary, root_cause, exploit_steps, observations, remediation, target, severity?,
-confidence?, facts, evidence:[{kind,label,text|bytes_base64}], details}`) to
-`$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept as
++ resources). Running one executes the script in a fresh bubblewrap sandbox with
+`network=lab` only: the vector directory is mounted read-only at `/vector`, the run workspace is a
+**fresh, empty `/workspace`** (only `/workspace/testnet.json` with the lab nodes/instances is
+pre-populated; files from other `sandbox_exec` calls are NOT present), `WS_API_PORT` points at
+the gateway relay, and `fdev-lab`/`fdev-node <i>`/`python3`/`node`/`jq`/`socat` are available.
+Bundle every fixture the oracle loads — **especially the target contract WASM** — with
+`vector_resource_write` so it appears at `/vector/<name>` (or fetch it from the asset/chunk
+contract inside the script); `vector_validate` (and `vector_create`/`vector_update` replies)
+return non-blocking `warnings` for `/workspace/...` paths and `.wasm` files that are not bundled.
+
+The script must exit 0 after writing the verdict JSON (`{proven: bool, title, summary,
+root_cause, exploit_steps, observations:[str], remediation, target, severity?, confidence?,
+facts:[str], evidence:[{kind,label,text|bytes_base64}], details, aborted?: bool|str, error?: str}`)
+to `$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept as
 execution-log evidence. Only `proven=true` creates a confirmed finding (`code` = the vector's
-code); `proven=false` still stores evidence/facts. `vector_get` returns the full result protocol.
+code). The parser is deliberately forgiving where it can be so a good finding is not buried by a
+cosmetic script slip: `observations`/`facts`/`exploit_steps` accept a string or object (coerced
+to strings with visible `verdict note:` observations), an invalid `severity`/`confidence` falls
+back to the default, malformed evidence items are skipped with a note, unknown evidence kinds
+are stored as `note`, and oversized evidence/details are truncated; only invalid JSON, a
+non-object verdict, or a missing/non-boolean `proven` are hard errors. **An oracle that could
+not run must say so:** set `"aborted": true` (plus `"error"`/summary) when the script cannot
+reach a verdict (missing WASM/resource, stopped target testnet, fdev/relay failure, exception);
+legacy `"oracle aborted: …"`/traceback verdicts are also detected. Such a verdict makes the
+oracle run **fail** with that reason and `vector_run`/`POST /api/vectors/:id/run` return an
+**error** — it is never recorded as a quiet `proven=false` (a legitimate negative result stays
+`proven=false` with observations of what ran and why it failed). The run's pinned target testnet
+must be `running` for `vector_run`; a stopped one is an infrastructure blocker (see
+**Retargeting a run's testnet**). `vector_get` returns the full result protocol.
 Deleting a custom vector is refused while findings reference it. Built-in catalog vectors stay
 read-only.
 
@@ -140,6 +159,7 @@ read-only.
 | POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, agents_upgraded, revive_note, status, warnings, message }` |
 | POST | `/api/runs/:id/wall` | `{ seconds }` — positive integer, a duration string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` (positive number) | wall-extension result: `{ ok, run_id, added_secs, previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed, revive_note, closed_intents, agents_upgraded, status, warnings, message }` |
 | POST | `/api/runs/:id/upgrade` | `{}` (no required body; active runs only) | agent-upgrade result: `{ ok, run_id, cluster_version, upgraded:[{old_root, new_root, role, old_agents, new_agents, count, warnings}], skipped:[{root, role, reason}], mapping:{old:new}, changed_rows, message }` |
+| POST | `/api/runs/:id/retarget` | `{ testnet_id }` — must be a `running` lab testnet; active runs only (`queued`/`planning`/`running`/`paused`) | retarget result: `{ ok, run_id, target_testnet_id, previous_target_testnet_id, cleared_instance_id, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -272,13 +292,16 @@ root id — the hub only upgrades roots; children move with the tree.
   history. The supervisor adopts the upgraded planner/goals root on its next refresh, so an
   active (or paused) run keeps being driven after an external upgrade.
 - **After the upgrade** the workbench remaps every row that referenced the old agent ids to the
-  new ones: `run.subnet_planner_id`, the `subnet_agents` mirror rows (primary key + parent
-  links), intents (`agent_id`/`assigned_agent_id`), tool calls, facts, approvals, agent/subnet
-  events (agent id columns + message/JSON payloads), code artifacts/versions, retests and other
-  JSON `data` columns — an exact textual replace of the old UUIDs, mirroring how the hub remaps
-  the copied event log. `mapping` in the response gives the full old→new map; `changed_rows` is
-  the number of rows rewritten. The old hub agents remain as superseded history and are
-  re-mirrored by the supervisor with `usage_json.superseded_by` set to the new root.
+  new ones: `run.subnet_planner_id`, intents (`agent_id`/`assigned_agent_id`), tool calls, facts,
+  approvals, agent/subnet events (agent id columns + message/JSON payloads), code artifacts/
+  versions, retests and other JSON `data` columns — an exact textual replace of the old UUIDs,
+  mirroring how the hub remaps the copied event log. The old agents' `subnet_agents` mirror rows
+  **stay as history** with their own names; a copy row is added for each new agent with a fresh
+  name, the remapped parent link and a current-cluster usage snapshot (`outdated:false`,
+  `superseded_by:null`), keeping the old report and transcript cursor. `mapping` in the response
+  gives the full old→new map; `changed_rows` is the number of rows rewritten/added. The old hub
+  agents remain as superseded history and are updated by the supervisor with
+  `usage_json.superseded_by` set to the new root.
 - **Response/event:** `upgraded[]` has one entry per moved tree (`old_root`, `new_root`, `role`,
   `old_agents`, `new_agents`, `count`, `warnings`); `skipped[]` lists outdated trees that could
   not be moved (e.g. cancelled root) with a reason; `cluster_version` is the hub's current
@@ -288,6 +311,31 @@ root id — the hub only upgrades roots; children move with the tree.
   new root. Rejections: `400` for terminal runs (`run … has finished … resuming a failed run
   starts a fresh planner`) and non-autonomous runs; `404` unknown run. A token grant's
   `agents_upgraded` field carries the same `upgraded[]` entries when it upgraded first.
+
+**Agent display names.** Every mirrored agent — `subnet_agents[]` in `RunDetail` /
+`GET /api/runs/:id` — carries a `name` assigned once when it is first mirrored (`Planner`,
+`Planner 2`, `Planner 3`, … for later planning attempts/resumes/upgrades; `Goals`, `Goals 2`, …;
+always-numbered `Worker 1`, `Worker 2`, …, `Reverse 1`, …, `Retester 1`, …, `Agent 1`, …).
+Names are unique within a run, never reused, and stable across workbench restarts (rows created
+before names existed are backfilled in creation order when the DB opens). An upgrade keeps the
+old agents' names on their history rows and gives the new copies the next names, so
+`Planner 3 cancelled superseded by Planner 4` is readable; a role guessed wrong on first
+registration (an unmirrored reverse agent registered as a worker) corrects its auto name. The
+UI shows these names in the run's transcript sessions sidebar, agent tree, facts/approvals and
+the steer target picker.
+
+**Retargeting a run's testnet ("re-pin")** — `POST /api/runs/:id/retarget {testnet_id}`. A
+workbench restart stops every lab testnet and creates a new primary, so an active run pinned to
+the old testnet can no longer run vectors or sandbox relays (`target testnet … is not running`).
+Re-pinning an active (`queued`/`planning`/`running`/`paused`) run makes its sandbox relay,
+`/workspace/testnet.json` and `vector_run` use the chosen running testnet. Contracts/instances
+deployed only on the old testnet are **not** moved — re-provision target assets/instances on the
+new testnet (`asset_import`) before running vectors; a `target_instance_id` that belongs to
+another testnet is cleared. Emits a `run` SSE event `{action:"retargeted",
+previous_target_testnet_id, target_testnet_id, cleared_instance_id}` and records a `note` agent
+event under the planner ("run target testnet re-pinned by the operator: …"). Rejections: `400`
+for unknown or non-running testnets, empty `testnet_id`, and terminal runs (`run … has finished …
+only active runs can be re-targeted`); `404` unknown run.
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`
@@ -324,7 +372,8 @@ its cluster name + id (`primary` / `tn_…`).
   `goal_abandon`; workers call `tools.*` handled by the workbench (sandbox_exec, workspace,
   record_fact, propose_finding, vector_run, intent_complete, get_freenet_source_path, ...).
   `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents`,
-  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). The
+  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). Each
+  `subnet_agents[]` row carries a `name` display name (see **Agent display names** below). The
   planner/goals prompts enforce **operator target first**: when the goal names an external
   target (repository/URL/app/contract/asset), the first wave must be target intake/reverse
   (clone/fetch in the sandbox, map its contracts/WASM/source, register assets/versions, import a
@@ -482,11 +531,20 @@ are described in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §3
 Custom vectors are created with `vector_create(name, class, severity, summary, script, code?, id?,
 language?, timeout_secs?, targets?, description?, steps?, tags?, references?, destructive?)`,
 inspected with `vector_get` (script + exact verdict protocol), syntax/metadata-checked with
-`vector_validate` (stored vector and/or inline `script`), and given fixtures with
-`vector_resource_write(vector_id, path, content?|content_base64?)` (mounted at `/vector/<path>`).
+`vector_validate` (stored vector and/or inline `script`; its `warnings` flag `/workspace/...`
+paths and `.wasm` files the script references without bundling them as `/vector` resources), and
+given fixtures with `vector_resource_write(vector_id, path, content?|content_base64?)` (mounted at
+`/vector/<path>`). Remember the vector sandbox `/workspace` is fresh and empty: bundle target
+contract WASM as a resource (e.g. `labels.wasm` → `/vector/labels.wasm`) or fetch it in-script.
 They appear in `vectors_list`, `run_context.vectors`, `GET /api/vectors` and the Attack Lab with a
 `custom` badge, and work with `vector_run`/`POST /api/vectors/:id/run`/retests exactly like
-built-in vectors (only proven verdicts back confirmed findings/goal proof). Agent-authored skills
+built-in vectors (only proven verdicts back confirmed findings/goal proof). `vector_run` returns a
+tool **error** when the oracle aborts (verdict `aborted: true`/`"oracle aborted: …"`/traceback,
+missing resource, stopped testnet) — that is not a negative result: fix the oracle/target and
+re-run; `POST /api/vectors/:id/run` returns an error for such aborted runs instead of a silent
+`proven=false`. Persist vectors/resources early and record reusable proof helpers/playbooks as
+code artifacts/skills.
+Agent-authored skills
 use `skill_create(title, description, body, id?, category?, tags?, vector_ids?, version?)` and
 `skill_resource_write(skill_id, path, ...)`; an update bumps the version automatically.
 

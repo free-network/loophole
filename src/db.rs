@@ -21,6 +21,94 @@ fn from_row<T: for<'a> serde::Deserialize<'a>>(s: String) -> Result<T> {
     Ok(serde_json::from_str(&s)?)
 }
 
+/// Role label used as the base of auto-assigned agent display names.
+pub fn agent_role_label(role: &str) -> &'static str {
+    match role {
+        "planner" => "Planner",
+        "goals" => "Goals",
+        "worker" => "Worker",
+        "reverse" => "Reverse",
+        "retester" => "Retester",
+        _ => "Agent",
+    }
+}
+
+/// The index of an auto-assigned name (`Planner` → 1, `Worker 3` → 3); `None` when `name` is
+/// not an auto name for `role`.
+pub fn auto_agent_number(name: &str, role: &str) -> Option<usize> {
+    let base = agent_role_label(role);
+    if name == base {
+        return Some(1);
+    }
+    let rest = name.strip_prefix(base)?.strip_prefix(' ')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// True when `name` looks auto-assigned for `role` (so a role correction can rename it).
+fn is_auto_agent_name(name: &str, role: &str) -> bool {
+    auto_agent_number(name, role).is_some()
+}
+
+/// Next free display name for an agent of `role` in `run_id` (rows are scoped by run id —
+/// retester rows use the retest id as their run id).
+///
+/// `Planner` and `Goals` are unnumbered while they are the only agent of that role in the run
+/// (`Planner`, `Planner 2`, `Planner 3`, … once a resume/upgrade spawns another); every other
+/// role is always numbered (`Worker 1`, `Worker 2`, …). Names are never reused and never
+/// depend on the agent id, so they stay stable across workbench restarts.
+fn next_agent_name(conn: &Connection, run_id: &str, role: &str, agent_id: &str) -> Result<String> {
+    let base = agent_role_label(role);
+    let mut stmt = conn.prepare("SELECT data FROM subnet_agents WHERE run_id = ?1 AND agent_id != ?2")?;
+    let rows = stmt.query_map(params![run_id, agent_id], |r| r.get::<_, String>(0))?;
+    let mut same_role = 0usize;
+    let mut max_n = 0usize;
+    for r in rows {
+        let row: SubnetAgent = from_row(r?)?;
+        // Rows that do not have a name yet (pre-name rows awaiting backfill) are not counted;
+        // the backfill walks them in creation order and names them one by one.
+        if row.role != role || row.name.is_empty() {
+            continue;
+        }
+        same_role += 1;
+        if let Some(n) = auto_agent_number(&row.name, role) {
+            max_n = max_n.max(n);
+        }
+    }
+    let always_number = !matches!(role, "planner" | "goals");
+    if same_role == 0 && !always_number {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base} {}", max_n.max(same_role) + 1))
+    }
+}
+
+/// Give rows created before display names existed their names, in creation order.
+fn backfill_agent_names(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT agent_id, data FROM subnet_agents ORDER BY created_at ASC, rowid ASC")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+    for (agent_id, data) in rows {
+        let mut row: SubnetAgent = match from_row(data) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !row.name.is_empty() {
+            continue;
+        }
+        row.name = next_agent_name(conn, &row.run_id, &row.role, &row.agent_id)?;
+        conn.execute(
+            "UPDATE subnet_agents SET data = ?2 WHERE agent_id = ?1",
+            params![agent_id, json(&row)?],
+        )?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -209,6 +297,7 @@ impl Db {
             );
             "#,
         )?;
+        backfill_agent_names(&conn)?;
         Ok(())
     }
 
@@ -930,13 +1019,32 @@ impl Db {
 
     pub fn save_subnet_agent(&self, a: &SubnetAgent) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let created = if a.created_at.is_empty() { now_iso() } else { a.created_at.clone() };
+        let mut row = a.clone();
+        // Assign a stable display name the first time an agent is mirrored (and rename it when
+        // an unmirrored agent's role was guessed wrong — e.g. a reverse agent first registered
+        // as a worker). Existing names are never overwritten.
+        let existing: Option<SubnetAgent> = conn
+            .query_row(
+                "SELECT data FROM subnet_agents WHERE agent_id = ?1",
+                params![row.agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| from_row::<SubnetAgent>(s).ok());
+        let needs_name = row.name.is_empty()
+            || existing
+                .as_ref()
+                .is_some_and(|e| e.role != row.role && is_auto_agent_name(&e.name, &e.role));
+        if needs_name {
+            row.name = next_agent_name(&conn, &row.run_id, &row.role, &row.agent_id)?;
+        }
+        let created = if row.created_at.is_empty() { now_iso() } else { row.created_at.clone() };
         conn.execute(
             "INSERT INTO subnet_agents(agent_id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(agent_id) DO UPDATE SET data = excluded.data,
                run_id = excluded.run_id,
                created_at = CASE WHEN subnet_agents.created_at = '' THEN excluded.created_at ELSE subnet_agents.created_at END",
-            params![a.agent_id, a.run_id, json(a)?, created],
+            params![row.agent_id, row.run_id, json(&row)?, created],
         )?;
         Ok(())
     }
@@ -968,7 +1076,6 @@ impl Db {
             "evidence",
             "tool_calls",
             "approvals",
-            "subnet_agents",
             "assets",
             "asset_versions",
             "asset_deployments",
@@ -1001,27 +1108,49 @@ impl Db {
                  WHERE agent_id = ?1 OR message LIKE '%' || ?1 || '%' OR data LIKE '%' || ?1 || '%'",
                 params![old, new],
             )?;
-            // subnet_agents: the agent id is the primary key; move it with the row.
-            let exists: bool = tx
+            // subnet_agents: keep the old row as superseded history (it keeps its display
+            // name and links), and mirror the upgraded copy under the new id with a fresh
+            // name and the remapped parent link. The copy keeps the old row's report and
+            // transcript cursor; its usage snapshot is refreshed by the supervisor (the copy
+            // was built on the current cluster version, so it is not outdated).
+            let old_data: Option<String> = tx
                 .query_row(
-                    "SELECT 1 FROM subnet_agents WHERE agent_id = ?1",
-                    params![new],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if exists {
-                // A previous/partial mirror already has the new id: drop the stale old row.
-                changed += tx.execute(
-                    "DELETE FROM subnet_agents WHERE agent_id = ?1",
+                    "SELECT data FROM subnet_agents WHERE agent_id = ?1",
                     params![old],
-                )?;
-            } else {
-                changed += tx.execute(
-                    "UPDATE subnet_agents SET agent_id = ?2, data = REPLACE(data, ?1, ?2) \
-                     WHERE agent_id = ?1 OR data LIKE '%' || ?1 || '%'",
-                    params![old, new],
-                )?;
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(data) = old_data {
+                let new_exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM subnet_agents WHERE agent_id = ?1",
+                        params![new],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !new_exists {
+                    let mut row: SubnetAgent = from_row(data)?;
+                    row.agent_id = new.clone();
+                    row.parent_agent_id = row.parent_agent_id.and_then(|p| {
+                        pairs
+                            .iter()
+                            .find(|(o, _)| *o == p)
+                            .map(|(_, n)| n.clone())
+                            .or(Some(p))
+                    });
+                    row.name = String::new();
+                    row.created_at = now_iso();
+                    if let Some(u) = row.usage_json.as_object_mut() {
+                        u.insert("outdated".into(), Value::Bool(false));
+                        u.insert("superseded_by".into(), Value::Null);
+                    }
+                    row.name = next_agent_name(&tx, &row.run_id, &row.role, &row.agent_id)?;
+                    changed += tx.execute(
+                        "INSERT INTO subnet_agents(agent_id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![row.agent_id, row.run_id, json(&row)?, row.created_at],
+                    )?;
+                }
             }
             // subnet_events: agent_id column + raw event JSON.
             changed += tx.execute(

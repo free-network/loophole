@@ -991,6 +991,26 @@ pub async fn grant_run_wall(
         // clear it so the fresh supervisor does not immediately cancel the resumed run.
         state.reset_run_control(run_id);
         ensure_supervisor_started(state, run_id).await?;
+        // Starting the supervisor/hub can take a few seconds (longer under load). Re-anchor the
+        // extension on the elapsed time *now* so the run really gets the full added headroom
+        // from the moment it is running again (as documented), instead of losing those seconds
+        // from the extension. Only ever raises the cap.
+        let resumed = state.db.get_run(run_id)?.unwrap_or(cur.clone());
+        let e3 = run_wall_elapsed_secs(&resumed);
+        let new_max2 = if prev_max == 0 {
+            0
+        } else {
+            prev_max
+                .max(e3)
+                .saturating_add(add_secs)
+                .min(MAX_WALL_SECS_TOTAL)
+        };
+        if new_max2 > new_max {
+            new_max = new_max2;
+            state.update_run(run_id, |r| {
+                r.max_wall_secs = new_max;
+            })?;
+        }
     }
 
     let after = state.db.get_run(run_id)?.unwrap_or(run);

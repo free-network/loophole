@@ -777,7 +777,7 @@ pub fn list_views(state: &AppState) -> Result<Vec<Value>> {
 
 /// Documentation of the verdict protocol, returned by `vector_get` (and referenced in tool
 /// descriptions) so agents have the exact contract in one place.
-pub const RESULT_PROTOCOL_DOC: &str = "The script runs inside the sandbox (network=lab only) with the vector directory mounted read-only at /vector and a read-write /workspace. Env: LOOPHOLE_VECTOR_ID, LOOPHOLE_VECTOR_CODE, LOOPHOLE_TESTNET_ID, LOOPHOLE_INSTANCE_ID, LOOPHOLE_RESULT_PATH=/workspace/vector-result.json, WS_API_PORT (gateway relay) and VECTOR_DIR=/vector; /workspace/testnet.json lists the lab nodes (ws_port, ws_url_sandbox) and instances (id, instance_id_b58, kind, name); fdev-lab / fdev-node <i> / python3 / node / jq / socat are available. The script MUST write a JSON object to $LOOPHOLE_RESULT_PATH: {\"proven\": bool (required; the oracle verdict), \"title\": str, \"summary\": str, \"root_cause\": str, \"exploit_steps\": [str], \"observations\": [str], \"remediation\": str, \"target\": str, \"severity\": \"critical|high|medium|low|info\" (optional override), \"confidence\": \"high|medium|low\", \"facts\": [str], \"evidence\": [{\"kind\": \"request|response|state_before|state_after|wasm|log|note|artifact\", \"label\": str, \"content_type\": str, \"text\": str} | {\"kind\":..., \"label\":..., \"bytes_base64\": base64}], \"details\": {object}}. The workbench stores evidence, records facts, and (only when proven=true) creates a confirmed finding with the vector's code (e.g. FH-01) that can back goal_prove and be retested. On proven=false include observations explaining what you ran and why the hypothesis failed. Exit 0 after writing the result; stdout/stderr are kept as execution-log evidence and as diagnostics when the result file is missing.";
+pub const RESULT_PROTOCOL_DOC: &str = r#"The script runs inside the sandbox (network=lab only) with the vector directory mounted read-only at /vector and a FRESH, EMPTY read-write /workspace. Only /workspace/testnet.json is pre-populated (lab nodes and imported instances); files left in the run workspace by earlier sandbox_exec calls are NOT present — bundle every fixture/target WASM the script needs as a vector resource (vector_resource_write → /vector/<name>) or fetch it from the asset version / chunk contract inside the script. Env: LOOPHOLE_VECTOR_ID, LOOPHOLE_VECTOR_CODE, LOOPHOLE_TESTNET_ID, LOOPHOLE_INSTANCE_ID, LOOPHOLE_RESULT_PATH=/workspace/vector-result.json, WS_API_PORT (gateway relay), VECTOR_DIR=/vector; fdev-lab / fdev-node <i> / python3 / node / jq / socat are available. The script MUST write a JSON object to $LOOPHOLE_RESULT_PATH: {"proven": bool (required; the oracle verdict; the string "true"/"false" is tolerated), "title": str, "summary": str, "root_cause": str, "exploit_steps": [str], "observations": [str] (preferred as an array of strings; a string or object is tolerated and coerced, never a reason to lose the verdict), "remediation": str, "target": str, "severity": "critical|high|medium|low|info" (optional override), "confidence": "high|medium|low", "facts": [str], "evidence": [{"kind": "request|response|state_before|state_after|wasm|log|note|artifact", "label": str, "content_type": str, "text": str} | {"kind":..., "label":..., "bytes_base64": base64}], "details": {object}, "aborted": bool|str, "error": str}. The workbench stores evidence, records facts, and (only when proven=true) creates a confirmed finding with the vector's code (e.g. FH-01) that can back goal_prove and be retested. LEGITIMATE NEGATIVE RESULT: proven=false with observations explaining what was run and why the hypothesis failed. ORACLE COULD NOT RUN (missing resource/WASM, dead/stopped target testnet, script exception, fdev/relay failure, timeout): set "aborted": true (or "error": "<reason>"; or write "oracle aborted: …" in summary/observations) — the workbench then records the run as FAILED with that reason instead of a silent proven=false, so the oracle is fixed and re-run rather than burying the issue as "not proven". Before running: check the run's pinned target testnet is running (testnet_get/testnet_info) and that every WASM/fixture the script loads exists at /vector or is fetched by the script. Exit 0 after writing the result; stdout/stderr are kept as execution-log evidence and as diagnostics when the result file is missing."#;
 
 // ---------------------------------------------------------------------------
 // Resources (fixtures mounted at /vector)
@@ -1054,6 +1054,18 @@ pub async fn run_custom_vector(
         );
     }
     let mut result = parse_result_json(cv, def, ctx, &raw, &exec_meta)?;
+    // An oracle that could not run (missing resource, dead testnet, script exception, …) is
+    // surfaced as an error, never as a quiet `proven:false`: otherwise a potential finding is
+    // buried as "not proven" and the run moves on. `aborted` may be explicit in the verdict or
+    // inferred from an "oracle aborted: …"/traceback summary (legacy scripts).
+    if let Some(reason) = oracle_abort_reason(&result) {
+        bail!(
+            "oracle '{}' aborted before reaching a verdict: {} — this is NOT a negative result (the hypothesis was not tested). Fix the oracle target/resources/script (or the run's target testnet) and run it again. verdict observations: {}",
+            cv.id,
+            reason,
+            truncate_chars(&result.observations.join(" | "), 500)
+        );
+    }
     // Keep the execution log (stdout/stderr, bounded) as evidence so the reasoning trail is
     // auditable alongside the verdict-embedded evidence.
     result.evidence.push(execution_log_draft(cv, ctx, &res));
@@ -1098,42 +1110,246 @@ pub fn execution_log_draft(cv: &CustomVector, ctx: &AttackContext, res: &crate::
     }
 }
 
-fn opt_str_field(obj: &Map<String, Value>, key: &str, max_chars: usize) -> Result<Option<String>> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(truncate_chars(t, max_chars)))
-            }
-        }
-        Some(_) => bail!("verdict field '{key}' must be a string"),
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
-fn str_list_field(obj: &Map<String, Value>, key: &str, max_items: usize, max_len: usize) -> Result<Vec<String>> {
+fn scalar_or_json(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Optional string verdict field. Lenient on purpose: a scalar is stringified and a
+/// string/object is serialized compactly instead of rejecting the whole verdict, so a cosmetic
+/// type slip in an oracle script can never discard a proven finding.
+fn opt_str_field(obj: &Map<String, Value>, key: &str, max_chars: usize) -> Option<String> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => {
-            if items.len() > max_items {
-                bail!("verdict field '{key}' has too many entries (max {max_items})");
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(t, max_chars))
             }
-            let mut out = Vec::new();
-            for (i, v) in items.iter().enumerate() {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| anyhow!("verdict field '{key}[{i}]' must be a string"))?;
-                let t = s.trim();
-                if !t.is_empty() {
-                    out.push(truncate_chars(t, max_len));
+        }
+        Some(Value::Bool(_)) | Some(Value::Number(_)) => {
+            Some(truncate_chars(&scalar_or_json(obj.get(key).unwrap()), max_chars))
+        }
+        Some(other) => {
+            let t = serde_json::to_string(other).unwrap_or_default();
+            if t.is_empty() || t == "null" || t == "\"\"" {
+                None
+            } else {
+                Some(truncate_chars(&t, max_chars))
+            }
+        }
+    }
+}
+
+/// String-list verdict field (`observations`, `facts`, `exploit_steps`). Lenient: a string is
+/// one entry, an object is flattened into `key: value` entries, other scalars are stringified,
+/// and non-string array entries are coerced. Coercions are reported in `notes` and never fail
+/// the verdict; the workbench must not throw away a proven oracle over a container type.
+fn str_list_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_items: usize,
+    max_len: usize,
+    notes: &mut Vec<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut overflow_noted = false;
+    let mut coerce_noted = false;
+    let mut push = |s: String, out: &mut Vec<String>, notes: &mut Vec<String>| {
+        let t = s.trim();
+        if t.is_empty() {
+            return;
+        }
+        if out.len() >= max_items {
+            if !overflow_noted {
+                notes.push(format!(
+                    "verdict field '{key}' had more than {max_items} entries; extra entries were ignored"
+                ));
+                overflow_noted = true;
+            }
+            return;
+        }
+        out.push(truncate_chars(t, max_len));
+    };
+    match obj.get(key) {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for v in items {
+                match v {
+                    Value::String(s) => push(s.clone(), &mut out, notes),
+                    Value::Object(m) => {
+                        if !coerce_noted {
+                            notes.push(format!(
+                                "verdict field '{key}' contained non-string entries; they were coerced to strings"
+                            ));
+                            coerce_noted = true;
+                        }
+                        for (k, val) in m {
+                            push(format!("{k}: {}", scalar_or_json(val)), &mut out, notes);
+                        }
+                    }
+                    other => {
+                        if !coerce_noted {
+                            notes.push(format!(
+                                "verdict field '{key}' contained non-string entries; they were coerced to strings"
+                            ));
+                            coerce_noted = true;
+                        }
+                        push(scalar_or_json(other), &mut out, notes);
+                    }
                 }
             }
-            Ok(out)
         }
-        Some(_) => bail!("verdict field '{key}' must be an array of strings"),
+        Some(Value::String(s)) => {
+            notes.push(format!(
+                "verdict field '{key}' was a string; treated as a one-entry list"
+            ));
+            push(s.clone(), &mut out, notes);
+        }
+        Some(Value::Object(m)) => {
+            notes.push(format!(
+                "verdict field '{key}' was an object; coerced to a list of 'key: value' strings"
+            ));
+            for (k, val) in m {
+                push(format!("{k}: {}", scalar_or_json(val)), &mut out, notes);
+            }
+        }
+        Some(other) => {
+            notes.push(format!(
+                "verdict field '{key}' was a {}; treated as a one-entry list",
+                value_kind(other)
+            ));
+            push(scalar_or_json(other), &mut out, notes);
+        }
     }
+    out
+}
+
+/// Marker phrases meaning the oracle script could not run its plan (environment/resource/target
+/// failure) rather than testing the hypothesis and finding it false. Legacy scripts write
+/// `proven:false` with an "oracle aborted: …" summary or a traceback; the preferred protocol is
+/// an explicit `"aborted": true` (or `"error"`) in the verdict.
+fn abort_marker(text: &str) -> Option<&'static str> {
+    let low = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "oracle aborted",
+        "oracle errored",
+        "vector errored",
+        "oracle failed to",
+        "oracle could not",
+        "oracle did not run",
+        "could not locate",
+        "could not fetch",
+        "no testnet ports",
+        "handshake not finished",
+        "is not running (status",
+        "connection refused",
+        "sandbox execution failed",
+        "traceback (most recent call last)",
+        "runtimeerror(",
+        "filenotfounderror(",
+        "modulenotfounderror(",
+    ];
+    MARKERS.iter().find(|m| low.contains(**m)).copied()
+}
+
+/// Reason a parsed verdict says the oracle could not run to a conclusion (as opposed to a
+/// legitimate `proven:false`). `run_custom_vector` turns these into errors so a broken oracle
+/// never buries a potential finding as "not proven".
+pub fn oracle_abort_reason(result: &AttackResult) -> Option<String> {
+    if result.proven {
+        return None;
+    }
+    let fallback = || {
+        let s = result.summary.trim();
+        if !s.is_empty() {
+            truncate_chars(s, 400)
+        } else if let Some(o) = result.observations.iter().find(|o| abort_marker(o).is_some()) {
+            truncate_chars(o, 400)
+        } else if let Some(o) = result.observations.first() {
+            truncate_chars(o, 400)
+        } else {
+            "the oracle script marked the verdict aborted".to_string()
+        }
+    };
+    if let Some(sr) = result.details.get("script_result") {
+        match sr.get("aborted") {
+            Some(Value::Bool(true)) => return Some(fallback()),
+            Some(Value::String(s)) if !s.trim().is_empty() && !s.eq_ignore_ascii_case("false") => {
+                return Some(truncate_chars(s.trim(), 400));
+            }
+            _ => {}
+        }
+        if let Some(e) = sr.get("error").filter(|v| !v.is_null()) {
+            let t = match e {
+                Value::String(s) => s.trim().to_string(),
+                Value::Bool(false) => String::new(),
+                other => scalar_or_json(other),
+            };
+            if !t.is_empty() {
+                return Some(truncate_chars(&t, 400));
+            }
+        }
+    }
+    for t in [result.summary.as_str(), result.title.as_str()] {
+        if abort_marker(t).is_some() {
+            return Some(truncate_chars(t, 400));
+        }
+    }
+    for o in &result.observations {
+        if abort_marker(o).is_some() {
+            return Some(truncate_chars(o, 400));
+        }
+    }
+    None
+}
+
+/// Static warnings for an authored oracle script: things that commonly make a vector abort at
+/// runtime in the vector sandbox (which gets a fresh, empty `/workspace` and only the `/vector`
+/// resources) or that bury a proven verdict. Non-blocking; surfaced by `vector_validate` and
+/// the create/update replies.
+pub fn oracle_script_warnings(script: &str, resources: &[CustomVectorResource]) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    if script.contains("/workspace/") {
+        warnings.push(
+            "script references /workspace/... paths. A vector-run sandbox gets a FRESH, EMPTY /workspace (only /workspace/testnet.json is pre-populated) — files left in the run workspace by sandbox_exec are NOT there. Bundle fixtures/contract WASM with vector_resource_write so they appear at /vector/<name>, or fetch them from an asset version / chunk contract inside the script.".into(),
+        );
+    }
+    let mut names: Vec<String> = Vec::new();
+    for tok in script.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')) {
+        if tok.len() > 5 && tok.ends_with(".wasm") && !names.iter().any(|n| n == tok) {
+            names.push(tok.to_string());
+        }
+    }
+    for n in names {
+        let bundled = resources
+            .iter()
+            .any(|r| r.path == n || r.path.ends_with(&format!("/{n}")));
+        if !bundled {
+            warnings.push(format!(
+                "script references '{n}' but no vector resource matches it. Unless the script fetches it from the testnet/asset, write it with vector_resource_write(vector_id, '{n}', ...) so it mounts at /vector/{n} — the run workspace is not mounted in vector runs."
+            ));
+        }
+    }
+    warnings
 }
 
 /// Parse a custom vector verdict JSON into an [`AttackResult`]. Pure (unit-tested).
@@ -1151,46 +1367,65 @@ pub fn parse_result_json(
 ) -> Result<AttackResult> {
     let v: Value = serde_json::from_str(raw)
         .with_context(|| format!("custom vector verdict is not valid JSON ({} bytes)", raw.len()))?;
-    let obj = v
-        .as_object()
-        .ok_or_else(|| anyhow!("custom vector verdict must be a JSON object"))?;
+    let Some(obj) = v.as_object() else {
+        bail!(
+            "custom vector verdict must be a JSON object (got {}); top-level keys are expected to include 'proven'",
+            value_kind(&v)
+        );
+    };
+    let mut notes: Vec<String> = Vec::new();
     let proven = match obj.get("proven") {
         Some(Value::Bool(b)) => *b,
-        Some(_) => bail!("verdict field 'proven' must be a boolean (true|false)"),
-        None => bail!("verdict is missing the required boolean field 'proven'"),
-    };
-    let severity = match opt_str_field(obj, "severity", 20)? {
-        Some(s) => Some(
-            s.to_ascii_lowercase()
-                .parse::<Severity>()
-                .map_err(|e: String| anyhow!("verdict severity: {e}"))?,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => {
+            notes.push("verdict field 'proven' was the string \"true\"; coerced to boolean".into());
+            true
+        }
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => {
+            notes.push("verdict field 'proven' was the string \"false\"; coerced to boolean".into());
+            false
+        }
+        Some(other) => bail!(
+            "verdict field 'proven' must be a boolean (true|false), got {} (verdict keys: {})",
+            value_kind(other),
+            obj.keys().cloned().collect::<Vec<_>>().join(", ")
         ),
+        None => bail!(
+            "verdict is missing the required boolean field 'proven' (verdict keys: {})",
+            obj.keys().cloned().collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let default_confidence = if proven { Confidence::High } else { Confidence::Medium };
+    let severity = match opt_str_field(obj, "severity", 20) {
+        Some(s) => match s.to_ascii_lowercase().parse::<Severity>() {
+            Ok(sev) => Some(sev),
+            Err(e) => {
+                notes.push(format!("ignored invalid severity '{s}': {e}"));
+                None
+            }
+        },
         None => None,
     };
-    let confidence = match opt_str_field(obj, "confidence", 20)? {
-        Some(s) => s
-            .to_ascii_lowercase()
-            .parse::<Confidence>()
-            .map_err(|e: String| anyhow!("verdict confidence: {e}"))?,
-        None => {
-            if proven {
-                Confidence::High
-            } else {
-                Confidence::Medium
+    let confidence = match opt_str_field(obj, "confidence", 20) {
+        Some(s) => match s.to_ascii_lowercase().parse::<Confidence>() {
+            Ok(c) => c,
+            Err(e) => {
+                notes.push(format!("ignored invalid confidence '{s}': {e}"));
+                default_confidence
             }
-        }
+        },
+        None => default_confidence,
     };
-    let title = opt_str_field(obj, "title", 300)?.unwrap_or_else(|| {
+    let title = opt_str_field(obj, "title", 300).unwrap_or_else(|| {
         if proven {
             cv.name.clone()
         } else {
             format!("{} — not reproduced in this run", cv.name)
         }
     });
-    let summary = opt_str_field(obj, "summary", 8000)?.unwrap_or_default();
-    let root_cause = opt_str_field(obj, "root_cause", 16000)?.unwrap_or_default();
-    let remediation = opt_str_field(obj, "remediation", 8000)?.unwrap_or_default();
-    let target = opt_str_field(obj, "target", 300)?.unwrap_or_else(|| {
+    let summary = opt_str_field(obj, "summary", 8000).unwrap_or_default();
+    let root_cause = opt_str_field(obj, "root_cause", 16000).unwrap_or_default();
+    let remediation = opt_str_field(obj, "remediation", 8000).unwrap_or_default();
+    let target = opt_str_field(obj, "target", 300).unwrap_or_else(|| {
         if ctx.instance_id.trim().is_empty() {
             format!("lab testnet {}", ctx.testnet_id)
         } else {
@@ -1201,96 +1436,173 @@ pub fn parse_result_json(
             )
         }
     });
-    let exploit_steps = str_list_field(obj, "exploit_steps", 100, 4000)?;
-    let observations = str_list_field(obj, "observations", 200, 4000)?;
-    let facts = str_list_field(obj, "facts", 50, 2000)?;
+    let exploit_steps = str_list_field(obj, "exploit_steps", 100, 4000, &mut notes);
+    let observations = str_list_field(obj, "observations", 200, 4000, &mut notes);
+    let facts = str_list_field(obj, "facts", 50, 2000, &mut notes);
 
-    // Evidence items.
+    // Evidence items: keep every valid item; skip/coerce malformed ones with a note instead of
+    // rejecting the whole verdict (a proven oracle must not be discarded over one bad item).
     let mut evidence: Vec<EvidenceDraft> = Vec::new();
     let mut total_bytes: usize = 0;
-    if let Some(items) = obj.get("evidence").and_then(Value::as_array) {
-        if items.len() > MAX_EVIDENCE_ITEMS {
-            bail!("verdict has too many evidence items (max {MAX_EVIDENCE_ITEMS})");
-        }
-        for (i, item) in items.iter().enumerate() {
-            let eo = item
-                .as_object()
-                .ok_or_else(|| anyhow!("verdict evidence[{i}] must be an object"))?;
-            let kind_raw = eo
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("note");
-            let kind: EvidenceKind = kind_raw
-                .parse()
-                .map_err(|e: String| anyhow!("verdict evidence[{i}].kind: {e}"))?;
-            let label = eo
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("verdict evidence[{i}] requires a non-empty 'label'"))?;
-            let bytes: Vec<u8> = if let Some(t) = eo.get("text").and_then(Value::as_str) {
-                t.as_bytes().to_vec()
-            } else if let Some(b64) = eo.get("bytes_base64").and_then(Value::as_str) {
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .map_err(|e| anyhow!("verdict evidence[{i}].bytes_base64 is not valid base64: {e}"))?
-            } else {
-                bail!("verdict evidence[{i}] needs 'text' or 'bytes_base64'");
-            };
-            if bytes.len() > MAX_EVIDENCE_ITEM_BYTES {
-                bail!(
-                    "verdict evidence[{i}] is too large ({} bytes; max {MAX_EVIDENCE_ITEM_BYTES})",
-                    bytes.len()
-                );
-            }
-            total_bytes += bytes.len();
-            if total_bytes > MAX_EVIDENCE_TOTAL_BYTES {
-                bail!(
-                    "verdict evidence exceeds the total size limit ({MAX_EVIDENCE_TOTAL_BYTES} bytes)"
-                );
-            }
-            let content_type = eo
-                .get("content_type")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| truncate_chars(s, 120))
-                .unwrap_or_else(|| {
-                    if eo.get("text").is_some() {
-                        "text/plain; charset=utf-8".to_string()
-                    } else {
-                        "application/octet-stream".to_string()
+    match obj.get("evidence") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for (i, item) in items.iter().enumerate() {
+                if i >= MAX_EVIDENCE_ITEMS {
+                    notes.push(format!(
+                        "verdict has more than {MAX_EVIDENCE_ITEMS} evidence items; only the first {MAX_EVIDENCE_ITEMS} were kept"
+                    ));
+                    break;
+                }
+                let Some(eo) = item.as_object() else {
+                    notes.push(format!(
+                        "verdict evidence[{i}] is a {} (expected an object); skipped",
+                        value_kind(item)
+                    ));
+                    continue;
+                };
+                let kind_raw = eo
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("note");
+                let kind: EvidenceKind = match kind_raw.parse() {
+                    Ok(k) => k,
+                    Err(e) => {
+                        notes.push(format!(
+                            "verdict evidence[{i}].kind is not a known evidence kind ({e}); stored as 'note'"
+                        ));
+                        EvidenceKind::Note
                     }
+                };
+                let label = eo
+                    .get("label")
+                    .map(|v| match v {
+                        Value::String(s) => s.trim().to_string(),
+                        other => scalar_or_json(other).trim().to_string(),
+                    })
+                    .filter(|s| !s.is_empty());
+                let Some(label) = label else {
+                    notes.push(format!(
+                        "verdict evidence[{i}] has no non-empty 'label'; skipped"
+                    ));
+                    continue;
+                };
+                let mut bytes: Vec<u8> = if let Some(t) = eo.get("text") {
+                    match t {
+                        Value::String(s) => s.as_bytes().to_vec(),
+                        other => scalar_or_json(other).into_bytes(),
+                    }
+                } else if let Some(b64) = eo.get("bytes_base64") {
+                    let Some(b64) = b64.as_str() else {
+                        notes.push(format!(
+                            "verdict evidence[{i}].bytes_base64 must be a base64 string; skipped"
+                        ));
+                        continue;
+                    };
+                    match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            notes.push(format!(
+                                "verdict evidence[{i}].bytes_base64 is not valid base64 ({e}); skipped"
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    notes.push(format!(
+                        "verdict evidence[{i}] needs 'text' or 'bytes_base64'; skipped"
+                    ));
+                    continue;
+                };
+                if bytes.len() > MAX_EVIDENCE_ITEM_BYTES {
+                    notes.push(format!(
+                        "verdict evidence[{i}] was {} bytes (max {}); truncated",
+                        bytes.len(),
+                        MAX_EVIDENCE_ITEM_BYTES
+                    ));
+                    bytes.truncate(MAX_EVIDENCE_ITEM_BYTES);
+                }
+                if total_bytes + bytes.len() > MAX_EVIDENCE_TOTAL_BYTES {
+                    notes.push(format!(
+                        "verdict evidence exceeds the total size limit ({MAX_EVIDENCE_TOTAL_BYTES} bytes); evidence[{i}] and later items were skipped"
+                    ));
+                    break;
+                }
+                total_bytes += bytes.len();
+                let content_type = eo
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 120))
+                    .unwrap_or_else(|| {
+                        if eo.get("text").is_some() {
+                            "text/plain; charset=utf-8".to_string()
+                        } else {
+                            "application/octet-stream".to_string()
+                        }
+                    });
+                let metadata = match eo.get("metadata") {
+                    Some(Value::Object(m)) => Value::Object(m.clone()),
+                    _ => json!({}),
+                };
+                evidence.push(EvidenceDraft {
+                    kind,
+                    label: truncate_chars(&label, 300),
+                    content_type,
+                    bytes,
+                    metadata,
                 });
-            let metadata = match eo.get("metadata") {
-                Some(Value::Object(m)) => Value::Object(m.clone()),
-                _ => json!({}),
-            };
-            evidence.push(EvidenceDraft {
-                kind,
-                label: truncate_chars(label, 300),
-                content_type,
-                bytes,
-                metadata,
-            });
+            }
         }
+        Some(other) => notes.push(format!(
+            "verdict field 'evidence' was a {} (expected an array); ignored",
+            value_kind(other)
+        )),
     }
 
-    let user_details = match obj.get("details") {
+    let mut user_details = match obj.get("details") {
         None | Some(Value::Null) => json!({}),
         Some(Value::Object(m)) => {
             let serialized = serde_json::to_string(m).unwrap_or_default();
             if serialized.len() > 64 * 1024 {
-                bail!("verdict field 'details' is too large (max 64 KiB serialized)");
+                notes.push(format!(
+                    "verdict field 'details' was {} bytes serialized (max 64 KiB); kept a truncated preview",
+                    serialized.len()
+                ));
+                json!({"_truncated": true, "preview": truncate_chars(&serialized, 4000)})
+            } else {
+                Value::Object(m.clone())
             }
-            Value::Object(m.clone())
         }
-        Some(_) => bail!("verdict field 'details' must be an object"),
+        Some(other) => {
+            notes.push(format!(
+                "verdict field 'details' was a {} (expected an object); wrapped as {{\"value\": ...}}",
+                value_kind(other)
+            ));
+            json!({"value": other})
+        }
     };
+    // Keep explicit top-level `aborted`/`error` fields where `oracle_abort_reason` looks.
+    if let Some(ud) = user_details.as_object_mut() {
+        if let Some(ab) = obj.get("aborted") {
+            ud.entry("aborted").or_insert_with(|| ab.clone());
+        }
+        if let Some(er) = obj.get("error") {
+            ud.entry("error").or_insert_with(|| er.clone());
+        }
+    }
 
+    // Make every coercion visible next to the oracle's own observations (bounded).
+    let mut observations = observations;
+    for n in &notes {
+        if observations.len() >= 240 {
+            break;
+        }
+        observations.push(format!("verdict note: {n}"));
+    }
     let details = json!({
         "custom_vector": true,
         "oracle": {
@@ -1305,6 +1617,7 @@ pub fn parse_result_json(
         },
         "script_result": user_details,
         "observations": observations,
+        "verdict_notes": notes,
     });
 
     Ok(AttackResult {
@@ -1622,19 +1935,134 @@ mod tests {
         assert!(r2.title.contains("not reproduced"));
         assert_eq!(r2.observations, vec!["did not reproduce"]);
 
-        // Missing/non-bool proven, bad evidence, oversize/bad fields are errors.
+        // Missing/non-bool proven and non-JSON are the only hard errors.
         let bad_cases: Vec<String> = vec![
             r#"{"summary": "x"}"#.to_string(),
             r#"{"proven": "yes"}"#.to_string(),
-            r#"{"proven": true, "evidence": [{"kind": "request", "label": "x"}]}"#.to_string(),
-            r#"{"proven": true, "evidence": [{"kind": "weird", "label": "x", "text": "y"}]}"#.to_string(),
             "not json".to_string(),
             "[]".to_string(),
         ];
         for bad in &bad_cases {
             assert!(parse_result_json(&cv, &def, &c, bad, &exec).is_err(), "should reject: {bad}");
         }
+
+        // Tolerated verdict slips: a malformed evidence item, a wrong container type or an
+        // invalid optional enum must never discard a proven verdict — they are coerced/skipped
+        // with a visible note and the proven oracle result is kept.
+        let lenient = json!({
+            "proven": true,
+            "title": "Good finding with a cosmetically broken verdict",
+            "summary": "The oracle proved the issue; one evidence item and observations were misshapen.",
+            "observations": {"gateway": "state flooded", "peer": "same state"},
+            "exploit_steps": "get state then replay",
+            "severity": "high",
+            "confidence": "very-high",
+            "evidence": [
+                {"kind": "request", "label": "replay request", "text": "{\"x\":1}"},
+                {"kind": "weird", "label": "bad kind", "text": "kept as note"},
+                {"kind": "request", "label": "missing payload"},
+                {"label": "no kind", "text": "defaults to note"},
+                {"kind": "request", "text": "no label"}
+            ],
+            "details": {"checks": {"flood": true}}
+        })
+        .to_string();
+        let r3 = parse_result_json(&cv, &def, &c, &lenient, &exec).unwrap();
+        assert!(r3.proven, "a proven verdict must never be lost over cosmetic field types");
+        assert_eq!(r3.severity, Severity::High);
+        assert_eq!(r3.confidence, Confidence::High, "invalid confidence falls back to the proven default");
+        assert_eq!(r3.evidence.len(), 3, "valid/coerced evidence kept, malformed skipped: {:#?}", r3.evidence);
+        assert_eq!(r3.evidence[0].kind, EvidenceKind::Request);
+        assert_eq!(r3.evidence[0].bytes, b"{\"x\":1}".to_vec());
+        assert_eq!(r3.evidence[1].kind, EvidenceKind::Note, "unknown kind defaults to note, data kept");
+        assert_eq!(r3.evidence[1].bytes, b"kept as note".to_vec());
+        assert_eq!(r3.evidence[2].kind, EvidenceKind::Note, "missing kind defaults to note");
+        assert!(r3.observations.iter().any(|o| o == "gateway: state flooded"), "observations coerced: {:#?}", r3.observations);
+        assert!(r3.observations.iter().any(|o| o == "peer: same state"));
+        assert!(r3.observations.iter().any(|o| o.starts_with("verdict note:")), "coercions visible as notes: {:#?}", r3.observations);
+        assert!(r3.exploit_steps.iter().any(|s| s.contains("get state then replay")));
+        assert_eq!(r3.details["script_result"]["checks"]["flood"], true);
+        let note_text = r3.details["verdict_notes"].as_array().unwrap().iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(note_text.contains("observations"), "notes mention the observations coercion: {note_text}");
+        assert!(note_text.contains("evidence"), "notes mention skipped evidence: {note_text}");
+        // The string form of proven is tolerated too.
+        let r4 = parse_result_json(&cv, &def, &c, r#"{"proven": "true", "summary": "x"}"#, &exec).unwrap();
+        assert!(r4.proven);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oracle_abort_verdicts_are_detected_but_legit_negatives_are_not() {
+        let (state, dir) = temp_state("abort");
+        let cv = create(&state, input("Abort test", "print(1)\n"), "t").unwrap();
+        let def = to_vector_def(&cv);
+        let c = ctx("tn_lab", "inst_1");
+        let exec = json!({"exit_code": 0, "duration_ms": 5, "timed_out": false, "testnet_id": "tn_lab", "instance_id": "inst_1"});
+
+        // Explicit top-level aborted flag.
+        let raw = json!({
+            "proven": false,
+            "summary": "Oracle aborted: reports.wasm missing from /vector",
+            "observations": ["oracle aborted: reports.wasm missing from /vector"],
+            "aborted": true
+        })
+        .to_string();
+        let r = parse_result_json(&cv, &def, &c, &raw, &exec).unwrap();
+        let why = oracle_abort_reason(&r).expect("explicit aborted:true must be detected");
+        assert!(why.contains("reports.wasm"), "reason: {why}");
+        assert_eq!(r.details["script_result"]["aborted"], true);
+
+        // Explicit aborted inside details, and explicit error string.
+        let raw = json!({"proven": false, "summary": "env failure", "details": {"error": "target testnet tn_x is not running (status stopped)"}}).to_string();
+        let r = parse_result_json(&cv, &def, &c, &raw, &exec).unwrap();
+        assert!(oracle_abort_reason(&r).unwrap().contains("not running"));
+
+        // Legacy script: proven=false + "oracle aborted: …" summary (the FT-02/FT-03 pattern).
+        let raw = json!({
+            "proven": false,
+            "title": "FT-02 labels squatting oracle aborted",
+            "summary": "oracle aborted: RuntimeError('could not locate labels.wasm')",
+            "observations": ["oracle aborted: RuntimeError('could not locate labels.wasm')"]
+        })
+        .to_string();
+        let r = parse_result_json(&cv, &def, &c, &raw, &exec).unwrap();
+        assert!(oracle_abort_reason(&r).unwrap().contains("could not locate"));
+
+        // A legitimate negative result is NOT an abort.
+        let raw = json!({
+            "proven": false,
+            "title": "Hypothesis not reproduced",
+            "summary": "The vector ran all checks; the state did not change as expected.",
+            "observations": ["baseline ok", "attack rejected with rc=1, state unchanged"],
+            "details": {"checks": {"attack_accepted": false}}
+        })
+        .to_string();
+        let r = parse_result_json(&cv, &def, &c, &raw, &exec).unwrap();
+        assert!(oracle_abort_reason(&r).is_none(), "a real negative result must stay proven=false: {:?}", oracle_abort_reason(&r));
+
+        // A proven verdict is never an abort, even if details mention a control error.
+        let raw = json!({"proven": true, "summary": "proven", "details": {"aborted": true, "error": "negative control rejected"}}).to_string();
+        let r = parse_result_json(&cv, &def, &c, &raw, &exec).unwrap();
+        assert!(oracle_abort_reason(&r).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oracle_script_warnings_flag_missing_wasm_and_run_workspace_paths() {
+        let res = vec![CustomVectorResource { path: "labels.wasm".into(), size: 10, sha256: "x".into() }];
+        let ok = oracle_script_warnings("w = open('/vector/labels.wasm','rb').read()", &res);
+        assert!(ok.is_empty(), "bundled resource and no run-workspace path: {ok:?}");
+        let warn = oracle_script_warnings("w = open('/workspace/target/ui/src/labels.wasm','rb').read()", &res);
+        assert!(warn.iter().any(|w| w.contains("/workspace/")), "{warn:?}");
+        let warn2 = oracle_script_warnings("w = open('/vector/reports.wasm','rb').read()", &res);
+        assert!(
+            warn2.iter().any(|w| w.contains("reports.wasm") && w.contains("vector_resource_write")),
+            "{warn2:?}"
+        );
+        // A path like fixtures/labels.wasm counts as bundled when the resource ends with it.
+        let res2 = vec![CustomVectorResource { path: "fixtures/labels.wasm".into(), size: 10, sha256: "x".into() }];
+        let ok2 = oracle_script_warnings("w = open('/vector/fixtures/labels.wasm','rb').read()", &res2);
+        assert!(ok2.is_empty(), "{ok2:?}");
     }
 
     #[test]

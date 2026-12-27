@@ -923,6 +923,11 @@ pub struct SubnetAgent {
     pub type_name: String,
     /// goals | planner | worker
     pub role: String,
+    /// Human-readable display name assigned once when the agent is first mirrored:
+    /// `Planner`, `Planner 2`, …, `Goals`, `Worker 1`, `Reverse 1`, `Retester 1`, `Agent 1`.
+    /// Unique within the run; preserved across updates and counts the agent's history.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub mixture: Option<String>,
     /// idle | thinking | tools | failed | cancelled | …

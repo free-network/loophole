@@ -110,6 +110,7 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/tokens", post(add_run_tokens))
         .route("/api/runs/{id}/wall", post(extend_run_wall))
         .route("/api/runs/{id}/upgrade", post(upgrade_run_agents))
+        .route("/api/runs/{id}/retarget", post(retarget_run))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/transcript", get(run_transcript))
         .route("/api/runs/{id}/goals", get(run_goals).post(add_run_goal))
@@ -1740,6 +1741,111 @@ async fn upgrade_run_agents(
     }
     let value = crate::subnet::upgrade_run_agents(&state, &id).await?;
     Ok(Json(value))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RetargetRunRequest {
+    testnet_id: String,
+}
+
+/// `POST /api/runs/:id/retarget {testnet_id}` — re-pin an active run to a running lab testnet.
+///
+/// Operator recovery for the "pinned target testnet is dead" blocker: after a workbench restart
+/// replaces the primary testnet, runs pinned to the old (now stopped) testnet cannot run vectors
+/// or sandbox relays against it. Re-pinning makes the run's sandbox relay, `/workspace/testnet.json`
+/// and `vector_run` use the chosen running testnet; contracts/instances deployed only on the old
+/// testnet are NOT moved — re-provision target assets/instances on the new testnet (`asset_import`)
+/// first. A target instance that belongs to another testnet is cleared.
+async fn retarget_run(
+    State(state): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<RetargetRunRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.status.is_terminal() {
+        return Err(ApiError::bad(format!(
+            "run {id} has finished (status={}); only active runs can be re-targeted to another testnet",
+            run.status.as_str()
+        )));
+    }
+    let testnet_id = req.testnet_id.trim().to_string();
+    if testnet_id.is_empty() {
+        return Err(ApiError::bad("testnet_id is required".to_string()));
+    }
+    let testnet = state
+        .db
+        .get_testnet(&testnet_id)?
+        .ok_or_else(|| ApiError::bad(format!("unknown testnet {testnet_id}")))?;
+    if testnet.status != TestnetStatus::Running {
+        return Err(ApiError::bad(format!(
+            "testnet {testnet_id} is not running (status {}); start a testnet or pick a running one",
+            testnet.status
+        )));
+    }
+    let prev_testnet = run.target_testnet_id.clone();
+    let prev_instance = run.target_instance_id.clone();
+    let cleared_instance = match &prev_instance {
+        Some(iid) => match state.db.get_instance(iid)? {
+            Some(inst) if inst.testnet_id != testnet_id => Some(iid.clone()),
+            _ => None,
+        },
+        None => None,
+    };
+    state.update_run(&id, |r| {
+        r.target_testnet_id = Some(testnet_id.clone());
+        if cleared_instance.is_some() {
+            r.target_instance_id = None;
+        }
+    })?;
+    let _ = state.emit(
+        "run",
+        Some(&id),
+        None,
+        json!({
+            "action": "retargeted",
+            "run_id": id,
+            "previous_target_testnet_id": prev_testnet,
+            "target_testnet_id": testnet_id,
+            "previous_target_instance_id": prev_instance,
+            "cleared_instance_id": cleared_instance,
+        }),
+    );
+    if let Some(pid) = state
+        .db
+        .get_run(&id)?
+        .and_then(|r| r.subnet_planner_id)
+    {
+        let _ = state.agent_event(
+            &pid,
+            &id,
+            "note",
+            &format!(
+                "run target testnet re-pinned by the operator: {} → {} (cluster {}); contracts/instances deployed only on the old testnet are not moved — re-provision target assets/instances on the new testnet (asset_import) before running vectors",
+                prev_testnet.clone().unwrap_or_else(|| "none".into()),
+                testnet_id,
+                testnet.name
+            ),
+            json!({
+                "previous_target_testnet_id": prev_testnet,
+                "target_testnet_id": testnet_id,
+                "cleared_instance_id": cleared_instance,
+            }),
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": id,
+        "target_testnet_id": testnet_id,
+        "previous_target_testnet_id": prev_testnet,
+        "cleared_instance_id": cleared_instance,
+        "message": format!(
+            "run target testnet re-pinned to {testnet_id} ({}); the run's sandbox relay, testnet.json and vector_run now use it — re-provision target assets/instances on the new testnet if they were only deployed on the old one",
+            testnet.name
+        ),
+    })))
 }
 
 async fn run_goals(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

@@ -7,8 +7,8 @@ fonts/images/CDNs and no runtime dependencies.
 | File | Role | Size |
 | --- | --- | --- |
 | `web/index.html` | Document shell, sidebar (incl. Code artifacts + Browser), topbar, theme bootstrap script, inline SVG icon sprite (62 symbols), inline SVG logo/favicon data URI | ~243 lines / 19 KB |
-| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,560 lines / 308 KB |
-| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata, run budgets: tokens + wall clock + create-run Max shortcuts), agent-tree outdated/superseded status + Upgrade agents, search | ~12,650 lines / 763 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,630 lines / 315 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata, run budgets: tokens + wall clock + create-run Max shortcuts), agent-tree outdated/superseded status + Upgrade agents, transcript sessions side panel + agent names, search | ~12,930 lines / 781 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -38,7 +38,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | --- | --- | --- | --- |
 | `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
 | `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers; each bounded field has a **Max** button that fills the creation-time maximum — **20,000,000** tokens, **28,800** s (8h), **50** re-prompts, **16** workers, **512** steps; see **Create-run "Max" shortcuts** below) |
-| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the Planner or a specific run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
+| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with a **Sessions** side panel: left list grouped by role (Planner, Goals, Workers, Reverse, Retesters, Other) with named agents, status dot + phase, current/live/outdated/superseded markers, assigned-intent/last-activity subtitle and message/event count (the sidebar collapses into a grouped `<select>` at ≤900 px); right pane = selected-session head + transcript + foot + steer box. Conversation renders the selected hub session (default = current planner `run.subnet_planner_id`, not the first historical planner; user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`); Events is the raw event log with an **All agents** item + per-agent filter (note/report events Markdown-rendered when they look like Markdown; event rows show agent names with raw ids in `data-agent-id`/`title`); both live-refresh while the run is non-terminal (SSE + polling fallback). Agent names (`subnet_agents[].name`, fallback derived per role from payload order) are used in the Agent tree, facts, intents, approvals, tool calls, steer `Send to` options, transcript head/meta/loading/empty/error text and event rows; see **Transcript sessions side panel & agent names** below, Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the current planner name or a specific named run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
@@ -180,6 +180,88 @@ The run page refreshes on the `run` event, so the tree updates for auto-upgrades
 At ≤760 px the Goal tree + Agent tree grid stacks to one column so the outdated hints and
 the Upgrade agents button stay readable.
 
+### Transcript sessions side panel & agent names
+
+The run **Transcript** tab is a two-column layout: a scrollable **Sessions** sidebar
+(`.sessions-side`, 220 px, `#run-agent-tabs` / `.session-list`) on the left and the main pane
+(`.session-main`: selected-session head `#run-session-head`, `#run-transcript`, the existing
+`#run-transcript-meta`/`#run-jump-latest` foot and the steer box) on the right. At ≤900 px the
+sidebar is hidden and collapses into a grouped `<select id="run-session-select">` above the
+session head (optgroups by role; the selected value is written back to `local.activeAgent`).
+
+**Agent identity & names.** `subnet_agents[].name` (backend contract; unique per run, creation
+order) is the display name everywhere. When `name` is missing/empty the client derives a
+fallback per role from payload order: first planner `Planner` then `Planner 2`, `Planner 3`, …;
+first goals agent `Goals` then `Goals 2`, …; `Worker N`, `Reverse N`, `Retester N` (1-based
+within the role); unknown roles get `<Role> N`. Counters run over the combined list — subnet/hub
+agents first in `subnet_agents` order, then legacy event-only `agents` not already present.
+Names are used in:
+
+- **Agent tree rows** (`.agent-row`): role pill, `.agent-row-name` name, short id (full id in
+  `title`), status, `current` pill (`.agent-current-pill`, `data-agent-current="1"`), parent as
+  `parent <short id> · <parent name>` (full parent id in `title`), plus the existing outdated /
+  superseded notes. The `data-agent-id`, `data-agent-outdated`, `.agent-outdated-pill`,
+  `.agent-outdated-hint`, `.agent-superseded` and `[data-run-action="upgrade-agents"]` hooks are
+  unchanged; superseded notes append the new agent's name (`superseded by <short id> (<name>)`)
+  and keep the full id in `title`.
+- **Facts** meta, **intent timeline** assignment (`assigned_agent_id || agent_id`, raw id in
+  `title`), **approvals** (requesting agent from `subnet_agent_id`, decider from `decided_by`
+  resolved through the agent names), **recent tool calls** and the **Tool calls** tab
+  (`subnet_agent_id` → name, raw id in `title`).
+- **Steer `Send to`** (`#run-steer-target`): default option `<current planner name> (default)`
+  and one option per agent `<name> · <role> (<status>)` (the value stays the raw agent id; the
+  default values stays empty/planner).
+- **Event rows** (`transcriptItemHTML`): the `.ev-agent` text is the display name, while
+  `data-agent-id` and `title` keep the raw agent id (unknown ids render as themselves).
+- **Transcript head/meta and status text**: the selected session head shows name, role, short id
+  and markers; `#run-transcript-meta` includes the name; loading/error/empty messages name the
+  agent (`Loading Planner 2 conversation…`, `No events were recorded for Worker 1.`, …).
+
+**Sessions sidebar.** Groups are rendered in the fixed order **Planner, Goals, Workers, Reverse,
+Retesters, Other** and only when non-empty (`.session-group[data-session-group]` with
+`.session-group-title` + count). Each item is a `.session-item` button carrying
+`data-agent-tab`, `data-agent-id`, `data-session-id` and `data-session-role` (the active one has
+`.is-active` and `aria-selected="true"`). An item shows:
+
+- the display name + message/event count (`.session-name`, `.session-count` with `data-count`;
+  Conversation mode shows the cached message count once the transcript is loaded, otherwise the
+  event count; Events mode always shows the event count);
+- the status dot (`.agent-dot.st-<phase>`, including `thinking`/`tools`/`idle`/`failed`/
+  `cancelled`/`completed`) + phase, a short id, and up to four compact markers
+  (`.session-mark`): `mark-current` (current tree), `mark-live` (actively running; paused or
+  idle/terminal phases are not live), `mark-outdated` (`usage_json.outdated` and not
+  superseded) and `mark-superseded` (`usage_json.superseded_by`);
+- a two-line subtitle (`.session-sub`): for workers/reverse/retesters the assigned intent title
+  from `intents[].assigned_agent_id || agent_id`, preferring `running`, then `pending`, then the
+  latest finished intent; for planners/goals (or any agent without an intent) the sanitized
+  `usage_json.last` activity snippet; `No activity recorded yet` when neither exists;
+- a `title` with name, role, status, parent name, full id and count.
+
+**Current tree / markers.** `currentTreeInfo()` marks the active planner (`run.subnet_planner_id`
+when it is a live root that is not cancelled/superseded; otherwise the latest live planner), a
+live goals root (latest goals agent that is not failed/cancelled/superseded) and every descendant
+via `parent_agent_id`. Outdated/superseded agents from earlier attempts are history and are not
+marked current; a superseded row is never marked current. The same helper drives the Agent tree's
+upgrade-button condition and `data-agent-current`. Only active runs can show **Upgrade agents**;
+an outdated agent outside the current tree still shows the outdated pill but does not enable the
+button.
+
+**Selection & modes.** `local.activeAgent` holds the selected raw agent id (`all` in Events
+mode). Clicking a session (or changing `#run-session-select`) selects it; Conversation mode
+fetches `GET /api/runs/:id/agents/:agent_id/transcript` for that agent (cached per agent;
+`local.transcripts`). The Conversation default is the **current planner**
+(`run.subnet_planner_id`) or the latest live planner — never the first historical/failed planner
+in payload order (this fixes runs where the first planner failed and a later planner is live);
+if no planner exists it falls back to the latest planner, then the first agent. A manual
+selection persists while the id exists and resets to the default after it disappears (e.g. an
+upgrade remaps ids). **Events** mode adds an **All agents** item
+(`.session-item--all[data-agent-id="all"]`) at the top of the sidebar (and as the first `<option>`
+in the mobile select) plus the per-agent items as filters; selecting an agent filters
+`detail.events` by `agent_id`. Switching to Events selects `all`; switching back to Conversation
+selects the current planner unless a valid session was already selected. In Conversation mode
+the "All agents" item is omitted. Vector/legacy runs (no `subnet_agents`) have no Conversation
+mode and list only their event agents (+ All agents).
+
 ### Global chrome
 
 - **Sidebar**: `Loophole` wordmark + `Freenet Security Workbench` subtitle, grouped
@@ -278,8 +360,17 @@ adding components, prefer the tokens and append to that section.
 - **Feature components**: `.overview` (status strip `.overview-status`/`.ov-item`,
   command hints, static `.radar`, readout `.ov-readout`), KPI stat cards, donut,
   coverage cards, event feed, system rows, finding cards/table, evidence
-  tiles/cards/gallery/viewer, vector cards/picker, intent timeline, agent tabs,
-  transcript event rows, **conversation transcript** (`.transcript.is-conversation`,
+  tiles/cards/gallery/viewer, vector cards/picker, intent timeline, **transcript
+  sessions side panel** (`.transcript-sessions`, `.sessions-side`,
+  `.sessions-side-head`, `.session-list`, `.session-group`/`.session-group-title`/
+  `.session-group-count`, `.session-item` (+ `.is-active`/`.is-current`/`.is-outdated`/
+  `.is-superseded`/`.session-item--all`), `.session-item-top`, `.session-name`,
+  `.session-count`, `.session-meta`, `.session-phase`, `.session-id`, `.session-mark`
+  (`.mark-current`/`.mark-live`/`.mark-outdated`/`.mark-superseded`), `.session-sub`,
+  `.session-empty`, `.session-main`, `.sessions-mobile`/`#run-session-select`,
+  `.session-head`/`.session-head-main`/`.session-head-name`/`.session-head-role`/
+  `.session-head-id`/`.session-head-meta`, `.agent-row-name`, `.agent-parent`,
+  `.agent-current-pill`), transcript event rows, **conversation transcript** (`.transcript.is-conversation`,
   `.transcript-modes`/`.transcript-mode` toggle, `.conv-user` prompt bubbles,
   `.conv-msg`/`.conv-assistant-md` Markdown blocks, `.conv-call` collapsed tool
   cards with `.conv-call-body` arguments/result/output sections, `.conv-reason`,
@@ -622,7 +713,7 @@ Unknown kinds fall back to a generic terminal row.
 | Contracts | none | Manual refresh; contract/instance events update shell counts |
 | Attack Lab | `finding`/`run`/`agent_event` → reload vectors after 1.2 s (proven/finding counts) | Explicit refresh |
 | Runs list | `run`; terminal/finding/spawned `agent_event`; `finding` → reload after 0.9 s | Explicit refresh |
-| Run detail | `agent_event` (matching run) appended live to the Events transcript and agent tabs; structural agent events + `run`/`intent`/`finding`/`evidence`/`graph` trigger a debounced projection refresh; when the Transcript tab is in Conversation mode, `agent_event`/`tool_call`/`tool_result`/`agent`/`run` events also schedule a 350–500 ms debounced transcript refetch for the active agent; `run`/`finding` event handlers do not filter by run when `run_id` is absent | Every 1.7 s while non-terminal: when SSE is down, `GET /api/runs/:id/events?after=<last event id>&limit=500`; projection refresh every second tick or when SSE is down; Conversation mode refetches the active agent's `GET /api/runs/:id/agents/:agent_id/transcript` on each tick while the Transcript tab is visible; stops when terminal. Refresh on tab visible |
+| Run detail | `agent_event` (matching run) appended live to the Events transcript and the Sessions sidebar/head; structural agent events + `run`/`intent`/`finding`/`evidence`/`graph` trigger a debounced projection refresh; when the Transcript tab is in Conversation mode, `agent_event`/`tool_call`/`tool_result`/`agent`/`run` events also schedule a 350–500 ms debounced transcript refetch for the selected session; `run`/`finding` event handlers do not filter by run when `run_id` is absent | Every 1.7 s while non-terminal: when SSE is down, `GET /api/runs/:id/events?after=<last event id>&limit=500`; projection refresh every second tick or when SSE is down; Conversation mode refetches the selected session's `GET /api/runs/:id/agents/:agent_id/transcript` on each tick while the Transcript tab is visible; stops when terminal. Refresh on tab visible |
 | Findings list | `finding` → reload after 0.55 s | Refresh button |
 | Finding detail | `finding` with same id; `evidence` for same run → reload after 0.65 s | Refresh button / route reload |
 | Evidence | `evidence`/`finding` → reload after 0.7 s | Refresh button |
@@ -636,8 +727,13 @@ sidebar status pill, version, topbar testnet chip, and nav badges; on failure it
 falls back to `/api/health` and keeps the last good values.
 
 Run detail transcript behavior: the Transcript panel has a **Conversation /
-Events** toggle (`#run-transcript-mode`) in its header and one agent tab per
-hub agent (`subnet_agents`).
+Events** toggle (`#run-transcript-mode`) in its header, a **Sessions** side
+panel (`.sessions-side` / `#run-agent-tabs`, grouped by role; collapses into a
+grouped `<select id="run-session-select">` at ≤900 px), a selected-session head
+(`#run-session-head`), the transcript (`#run-transcript`), the
+`#run-transcript-meta`/`#run-jump-latest` foot and the steer box. Agents are
+named from `subnet_agents[].name` (fallback derived per role — see **Transcript
+sessions side panel & agent names** above).
 
 - **Conversation** (default for autonomous runs, i.e. when `detail.subnet_agents`
   is non-empty; auto-selected once the planner spawns agents if the operator
@@ -677,10 +773,15 @@ hub agent (`subnet_agents`).
     expanding the planner prompt does not expand a worker prompt.
   - `tool` messages paired to a call are not rendered separately; unmatched
     tool messages render as collapsed "tool result" cards.
-  - The active agent is `local.activeAgent`; if it is `all` (or stale) the
-    conversation defaults to the planner agent, else the first agent. In
-    Conversation mode the "ALL" tab is omitted; switching to Events selects
-    `all` and switching back selects the planner/active agent.
+  - The selected session is `local.activeAgent` (a raw agent id; `all` in
+    Events mode). Conversation defaults to the **current planner**
+    (`run.subnet_planner_id`) or, when absent/stale, the latest live planner —
+    never the first historical/failed planner; it falls back to the latest
+    planner, then the first agent. A manual selection persists while the id
+    exists (and resets to the default once it disappears, e.g. after an upgrade
+    remaps ids). In Conversation mode the "All agents" item is omitted;
+    switching to Events selects `all`, and switching back selects the current
+    planner unless a valid session is already selected.
   - If the transcript fetch fails (e.g. sidecar/hub unavailable) the panel
     shows an error with Retry and "Show events"; new live data arriving in an
     unchanged render is skipped via a signature hash, so polling does not
@@ -690,8 +791,9 @@ hub agent (`subnet_agents`).
   rows still render in arrival order, `note`/`completed`/`plan`/`llm_done`
   messages that look like Markdown are rendered with `renderMarkdown`
   (others stay escaped `pre-wrap`), and each event's JSON `data` is available
-  in a collapsible `<details>` (truncated to 4 KB). Switching agent tabs
-  re-renders from `detail.events`.
+  in a collapsible `<details>` (truncated to 4 KB). Selecting a session (or
+  **All agents**) re-renders from `detail.events`; event rows show the display
+  name and keep the raw agent id in `data-agent-id`/`title`.
 - Vector/legacy runs (no `subnet_agents`) default to Events; the Conversation
   mode button is disabled with a tooltip, so they keep working unchanged.
 
@@ -929,6 +1031,27 @@ Exercised in headless Chromium (Playwright) against the real release server:
   but no button; an active run with no outdated agents shows neither; at 390×844 the
   Goal/Agent tree grid stacks and the button/pill/hint fit with no horizontal overflow.
   Real-backend E2E is re-run by the lead after the rebuild.
+- **Transcript sessions side panel & agent names (2026-12-27, mock E2E)** — verified in
+  headless Chromium (Playwright) against a local **mock** API serving the real `web/` SPA:
+  **29/29 checks passed**, zero console/page errors. Fixture: 8 hub agents (failed + live
+  planners, goals, three workers — one without `name` → fallback `Worker 3` — reverse, retester),
+  intents, events, facts, approvals, tool calls and per-agent transcripts. Verified: the
+  Conversation default is the current planner (`run.subnet_planner_id`; the first transcript
+  request is for it), not the first failed historical planner; the sidebar renders groups in
+  Planner/Goals/Workers/Reverse/Retesters order as a 220 px aside beside the transcript;
+  current/live/outdated/superseded markers; assigned-intent subtitles (running > pending >
+  latest done; reverse intent; `usage_json.last` fallback) and message/event counts; clicking
+  Worker 1 switches the transcript and GETs `/api/runs/:id/agents/<worker>/transcript`; the
+  historical planner session is reachable as `Planner`; Events mode has **All agents** first +
+  per-agent filtering (5 → 2 events), event rows showing names with raw ids in
+  `data-agent-id`/`title`; switching back to Conversation with all agents selected returns to
+  Planner 2; steer options are `Planner 2 (default)` / `Worker 1 · worker (tools)`; Agent tree
+  rows show name, short id, parent as `parent <short id> · <name>` and
+  current/outdated/superseded state; facts/approvals/tool calls use names; at 390×844 the
+  sidebar collapses into `#run-session-select` with optgroups (current planner selected,
+  selecting Worker 1 switches the transcript, Events adds All agents first) with no horizontal
+  overflow. Regression re-runs after the change: **agent-upgrade 23/23**, **run-max 24/24**,
+  **wall 52/52**. Real-backend E2E is re-run by the lead after the rebuild.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.
