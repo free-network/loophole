@@ -3359,6 +3359,12 @@ function eventPresentation(ev) {
       const extra = d.resumed ? ' · resumed' : '';
       return { icon: 'clock', tone: 'k-run', title: 'Wall clock extended', text: `run ${shortId(String(rid || ''), 12)} — +${fmtWallSecs(added)}${maxWall ? ` (max wall ${fmtWallSecs(maxWall)})` : ''}${extra}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
     }
+    if (d.action === 'agents_upgraded') {
+      const upgraded = safeArray(d.upgraded);
+      const count = upgraded.reduce((n, u) => n + (Number(u && u.count) || safeArray(u && u.new_agents).length || safeArray(u && u.old_agents).length || 0), 0);
+      const version = d.cluster_version != null && d.cluster_version !== '' ? ` to cluster v${d.cluster_version}` : '';
+      return { icon: 'refresh', tone: 'k-run', title: 'Agents upgraded', text: `run ${shortId(String(rid || ''), 12)} — ${count} agent${count === 1 ? '' : 's'} upgraded${version}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+    }
     return { icon: 'activity', tone: 'k-run', title: 'Run', text: `${d.goal || rid || ''} — ${d.status || 'updated'}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
   }
   if (kind === 'testnet') {
@@ -6151,6 +6157,14 @@ async function pageRunDetail(view, token, runId) {
   }
   function findAgent(id) { return allAgentRows().find((a) => a.id === id) || null; }
   function agentName(id) { const a = findAgent(id); return a ? (a.name || a.id) : (id || 'system'); }
+  // `usage_json` is the hub usage snapshot mirrored onto each run agent: it carries
+  // `outdated` (the agent's type/MCP-tools version differs from the current cluster) and,
+  // once replaced by an upgrade, `superseded_by`. Tolerate a JSON string for older rows.
+  function agentUsage(a) {
+    let u = a && a.usage_json;
+    if (typeof u === 'string') { try { u = JSON.parse(u); } catch { u = null; } }
+    return u && typeof u === 'object' && !Array.isArray(u) ? u : {};
+  }
 
   // ---- structured conversation helpers (hub transcript per subnet agent) ----
   function conversationCapable() {
@@ -6873,6 +6887,41 @@ async function pageRunDetail(view, token, runId) {
     const agents = safeArray(d.subnet_agents);
     const calls = safeArray(d.tool_calls);
     const approvals = safeArray(d.approvals);
+    const outdatedAgents = agents.filter((a) => {
+      const u = agentUsage(a);
+      return !!u.outdated && !u.superseded_by;
+    });
+    // The manual fallback for a hot cluster change: only active runs can move their
+    // outdated trees onto the current cluster version, and only the run's *current* tree
+    // (its active planner and a live goals agent, plus their descendants) is upgraded —
+    // outdated agents from earlier attempts are history and are left alone.
+    const byId = new Map(agents.map((a) => [a.agent_id, a]));
+    const supersededOf = (a) => { const u = agentUsage(a); return u && u.superseded_by ? String(u.superseded_by) : ''; };
+    const statusOf = (a) => String((a && a.status) || '').toLowerCase();
+    const plannerUpgradable = (a) => !!a && statusOf(a) !== 'cancelled' && !supersededOf(a);
+    const goalsLive = (a) => !!a && !['failed', 'cancelled'].includes(statusOf(a)) && !supersededOf(a);
+    const rootIds = new Set();
+    const runId = String((local.detail.run && local.detail.run.subnet_planner_id) || '');
+    const curPlanner = runId && byId.get(runId) && !byId.get(runId).parent_agent_id && plannerUpgradable(byId.get(runId)) ? byId.get(runId) : null;
+    if (curPlanner) rootIds.add(curPlanner.agent_id);
+    else {
+      const livePlanners = agents.filter((a) => a.role === 'planner' && !a.parent_agent_id && goalsLive(a));
+      if (livePlanners.length) rootIds.add(livePlanners[livePlanners.length - 1].agent_id);
+    }
+    const liveGoals = agents.filter((a) => a.role === 'goals' && !a.parent_agent_id && goalsLive(a));
+    if (liveGoals.length) rootIds.add(liveGoals[liveGoals.length - 1].agent_id);
+    const currentTree = new Set(rootIds);
+    let treeGrew = true;
+    while (treeGrew) {
+      treeGrew = false;
+      for (const a of agents) {
+        if (!currentTree.has(a.agent_id) && a.parent_agent_id && currentTree.has(a.parent_agent_id)) {
+          currentTree.add(a.agent_id);
+          treeGrew = true;
+        }
+      }
+    }
+    const canUpgradeAgents = !local.terminal && outdatedAgents.some((a) => currentTree.has(a.agent_id));
     if (countEl) countEl.textContent = `${goals.length} goals · ${agents.length} agents · ${calls.length} tool calls`;
     const statusTone = (st) => st === 'proven' ? 'green' : st === 'abandoned' || st === 'exhausted' ? 'gray' : st === 'in_progress' ? 'amber' : 'cyan';
     const basis = (g) => {
@@ -6883,16 +6932,28 @@ async function pageRunDetail(view, token, runId) {
       return bits.join(' · ') || '—';
     };
     const apprHtml = approvals.length ? `<div style="margin-top:12px"><div class="run-form-section-title">${icon('shield')} Approvals</div>${approvals.map((a) => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.status, a.status === 'pending' ? 'amber' : a.status === 'approved' ? 'green' : 'gray', { iconName: 'shield' })} <b>${esc(a.tool || '—')}</b> <span class="dim">${esc(truncate(a.reason || '', 140))}</span>${a.status === 'pending' ? `<span style="flex:1"></span><button class="btn btn-xs btn-green-ghost" type="button" data-approval="${esc(a.id)}" data-approve="true">${icon('check')} Approve</button><button class="btn btn-xs btn-danger-ghost" type="button" data-approval="${esc(a.id)}" data-approve="false">${icon('x')} Deny</button>` : `<span class="dim">${esc(a.decided_by || '')} ${esc(a.decision_note || '')}</span>`}</div>`).join('')}</div>` : '';
+    const agentRowsHtml = agents.length ? agents.map((a) => {
+      const u = agentUsage(a);
+      const supersededBy = u.superseded_by ? String(u.superseded_by) : '';
+      // A superseded agent is history (its work moved to the new root): show the superseded
+      // note instead of an "outdated — not resumed until upgraded" pill.
+      const outdated = !!u.outdated && !supersededBy;
+      const status = String(a.status || '?');
+      // When the hub marks the row status itself as "superseded", the note below already
+      // says so — don't print "superseded superseded by …".
+      const showStatus = !(supersededBy && status === 'superseded');
+      return `<div class="agent-row${outdated ? ' is-outdated' : ''}${supersededBy ? ' is-superseded' : ''}" data-agent-id="${esc(a.agent_id || '')}" data-agent-outdated="${outdated ? '1' : '0'}">${pill(a.role || a.type || 'agent', a.role === 'planner' ? 'violet' : a.role === 'worker' ? 'cyan' : 'gray', { iconName: 'cpu' })} <span class="mono" style="font-size:10px">${esc(shortId(a.agent_id, 14))}</span> ${showStatus ? `<span class="dim">${esc(status)}</span>` : ''}${a.parent_agent_id ? `<span class="dim">parent ${esc(shortId(a.parent_agent_id, 10))}</span>` : ''}${outdated ? pill('outdated', 'amber', { iconName: 'alert', cls: 'agent-outdated-pill' }) : ''}${supersededBy ? `<span class="dim agent-superseded" title="Superseded by ${esc(supersededBy)} on the current cluster version">superseded by ${esc(shortId(supersededBy, 12))}</span>` : ''}${outdated ? `<div class="dim agent-outdated-hint" title="Older agent type/tools version — this agent is not resumed until upgraded">${icon('alert')} older type/tools version — not resumed until upgraded</div>` : ''}${a.report ? `<div class="dim" style="flex-basis:100%;font-size:10.5px">${esc(truncate(a.report, 220))}</div>` : ''}</div>`;
+    }).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No agents recorded yet.</div>';
     el.innerHTML = `
-      <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px">
+      <div class="run-auto-grid" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px">
         <div>
           <div class="run-form-section-title">${icon('crosshair')} Goal tree</div>
           ${goals.length ? goals.map((g) => `<div style="border:1px solid var(--line);border-radius:12px;padding:9px 11px;margin-top:7px;background:var(--panel-2)"><div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap"><b style="font-size:12px">${esc(g.title || g.id)}</b>${pill(g.status || 'open', statusTone(g.status), { iconName: 'crosshair' })}${pill(g.source || 'agent', 'gray')}${g.parent_id ? `<span class="dim" style="font-size:10px">↳ ${esc(shortId(g.parent_id, 10))}</span>` : ''}</div>${g.acceptance ? `<div class="dim" style="font-size:11px;margin-top:4px">Acceptance: ${esc(truncate(g.acceptance, 220))}</div>` : ''}<div class="dim" style="font-size:10.5px;margin-top:3px">Proof basis: ${basis(g)}</div></div>`).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No goals recorded yet.</div>'}
           ${constraints.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('lock')} Constraints</div>${constraints.map((c) => `<div style="font-size:11.5px;margin-top:5px">${pill(c.kind || 'deny', c.kind === 'allow' ? 'green' : 'amber', { iconName: 'lock' })} ${esc(c.text)}</div>`).join('')}` : ''}
         </div>
         <div>
-          <div class="run-form-section-title">${icon('cpu')} Agent tree</div>
-          ${agents.length ? agents.map((a) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px">${pill(a.role || a.type || 'agent', a.role === 'planner' ? 'violet' : a.role === 'worker' ? 'cyan' : 'gray', { iconName: 'cpu' })} <span class="mono" style="font-size:10px">${esc(shortId(a.agent_id, 14))}</span> <span class="dim">${esc(a.status || '?')}</span>${a.parent_agent_id ? `<span class="dim">parent ${esc(shortId(a.parent_agent_id, 10))}</span>` : ''}${a.report ? `<div class="dim" style="flex-basis:100%;font-size:10.5px">${esc(truncate(a.report, 220))}</div>` : ''}</div>`).join('') : '<div class="dim" style="padding:8px 0;font-size:11.5px">No agents recorded yet.</div>'}
+          <div class="run-form-section-title agent-tree-head">${icon('cpu')} Agent tree${canUpgradeAgents ? `<button class="btn btn-xs btn-secondary agent-upgrade-btn" type="button" data-run-action="upgrade-agents" title="Move outdated agents (and their workers) onto the current cluster version — history is copied, old agents are superseded" aria-label="Upgrade outdated agents to the current cluster version">${icon('refresh')} Upgrade agents</button>` : ''}</div>
+          ${agentRowsHtml}
           ${calls.length ? `<div class="run-form-section-title" style="margin-top:12px">${icon('terminal')} Recent tool calls</div>${calls.slice(-8).reverse().map((t) => `<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-top:5px;font-size:11px">${pill(t.tool || 'tool', 'cyan', { iconName: 'terminal' })} ${pill(t.status || '?', t.status === 'ok' ? 'green' : t.status === 'denied' ? 'amber' : 'gray')} <span class="dim">${esc(shortId(t.subnet_agent_id || '', 10))}</span>${t.exit_code != null ? `<span class="dim">exit ${esc(String(t.exit_code))}</span>` : ''}<span class="dim">${esc(String(t.duration_ms || 0))}ms</span></div>`).join('')}${calls.length > 8 ? `<div class="dim" style="font-size:10.5px;margin-top:4px">… ${calls.length - 8} earlier tool call(s) — see the report appendix.</div>` : ''}` : ''}
           ${apprHtml}
         </div>
@@ -7461,6 +7522,21 @@ async function pageRunDetail(view, token, runId) {
       }
       if (action === 'add-tokens') { openAddTokensModal(run, () => { refresh(); }); return; }
       if (action === 'extend-wall') { openExtendWallModal(run, () => { refresh(); }); return; }
+      if (action === 'upgrade-agents') {
+        // Operator fallback for a hot cluster change: move outdated agent trees onto the
+        // current cluster version (history copied, old agents superseded). The backend also
+        // auto-upgrades on restart recovery and token/wall grants for active runs.
+        await withBusy(btn, 'Upgrading…', async () => {
+          try {
+            const res = await api.post(`/api/runs/${enc(run.id)}/upgrade`, {});
+            toast({ type: 'success', title: 'Agents upgraded', message: (res && res.message) || '' });
+            await refresh();
+          } catch (err) {
+            toast({ type: 'error', title: 'Could not upgrade agents', message: err.message || 'Unknown error' });
+          }
+        });
+        return;
+      }
       if (action === 'pause') { await doAction(btn, 'pause', 'Pausing…'); return; }
       if (action === 'resume') { await doAction(btn, 'resume', 'Resuming…'); return; }
       if (action === 'cancel') {

@@ -137,8 +137,9 @@ read-only.
 | POST | `/api/runs/:id/cancel` | — | `RunActionResponse` |
 | POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
 | POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
-| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, revive_note, status, warnings, message }` |
-| POST | `/api/runs/:id/wall` | `{ seconds }` — positive integer, a duration string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` (positive number) | wall-extension result: `{ ok, run_id, added_secs, previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed, revive_note, closed_intents, status, warnings, message }` |
+| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, agents_upgraded, revive_note, status, warnings, message }` |
+| POST | `/api/runs/:id/wall` | `{ seconds }` — positive integer, a duration string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` (positive number) | wall-extension result: `{ ok, run_id, added_secs, previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed, revive_note, closed_intents, agents_upgraded, status, warnings, message }` |
+| POST | `/api/runs/:id/upgrade` | `{}` (no required body; active runs only) | agent-upgrade result: `{ ok, run_id, cluster_version, upgraded:[{old_root, new_root, role, old_agents, new_agents, count, warnings}], skipped:[{root, role, reason}], mapping:{old:new}, changed_rows, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -169,6 +170,11 @@ grant limit 1,000,000,000 tokens):
   its old cap when it failed gets the full grant as new headroom from what it already used.
   An unlimited budget (`0` = no run-level cap) stays unlimited and the grant is carried by the
   agent tree instead.
+- **Outdated agents are upgraded first:** if the run's current tree contains agents whose
+  type/tools version is older than the running cluster (e.g. after a prompt/tool change while the
+  run stayed active), the grant first upgrades the tree via the hub's `upgrade` (history copied,
+  ids remapped; see **Agent upgrades** below) and then applies the top-up/resume to the upgraded
+  agents; the response reports `agents_upgraded` and the message notes how many agents moved.
 - **Active autonomous run**: the live planner's `max_tokens` is topped up in place via the hub's
   `POST /v1/agents/:id/budget` (`add_budget`; recorded as a `BudgetAdded` event, so it survives
   reloads); workers spawned afterwards carve their budgets from the planner's larger remaining
@@ -228,16 +234,60 @@ single extension limit 7 days = 604,800 s; total wall budget capped at 366 days)
 - **Active run** (queued/planning/running/paused): the budget is raised in place and the run
   keeps running (`resumed: false`); the supervisor re-reads the run row every poll and cancels a
   wall-clock wrap-up in progress when the overrun is gone (`wall-clock extension detected;
-  wrap-up cancelled` note). If the run fails concurrently with the request and the failure is
-  the wall clock, it is revived as above.
+  wrap-up cancelled` note). If the run's current tree contains outdated agents (the cluster
+  changed while the run was active), the grant first upgrades it via the hub's `upgrade`
+  (history copied, ids remapped; see **Agent upgrades** below); the response reports
+  `agents_upgraded` and the message notes how many agents moved. If the run fails concurrently
+  with the request and the failure is the wall clock, it is revived as above.
 - Rejections (`400` with the reason): invalid/zero/over-limit amounts; completed or cancelled
   runs; failures for a non-wall-clock reason (e.g. token budget); a failed vector run; a run with
   an unlimited wall budget (`max_wall_secs == 0`).
 - Emits a `run` SSE event `{action: "wall_extended", run_id, added_secs,
   previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed,
-  closed_intents, warnings}` (event feed: **Wall clock extended**). The run header's wall entry
+  closed_intents, agents_upgraded, warnings}` (event feed: **Wall clock extended**). The run header's wall entry
   shows elapsed/max wall, and the error banner for a wall-clock failure carries the **Extend
   wall clock** button itself.
+
+**Agent upgrades ("Upgrade agents")** — `POST /api/runs/:id/upgrade {}`. subagent-net never
+resumes or places an agent whose type (prompt/budget) or MCP tool set differs from the cluster
+running now: such an agent is listed `outdated` on the hub and stays unplaced until it is
+upgraded. The hub's `POST /v1/agents/{id}/upgrade {tree:true}` copies the **root** agent's and
+its descendants' event history into new agents built from the current cluster (new ids; budgets,
+tenant and parent links kept), marks the old agents superseded/cancelled, and returns the new
+root id — the hub only upgrades roots; children move with the tree.
+- **When the workbench upgrades:** automatically when an outdated **current** tree must keep
+  running — on workbench restart recovery (`resume_active_runs` upgrades live outdated trees
+  before reattaching the supervisor, instead of leaving agents no node can place), on token
+  grants for active runs (before top-ups/resumes), and when resuming a run that has no live
+  supervisor (e.g. a run paused across a restart). A paused run whose supervisor is still
+  attached is upgraded through the operator action; the supervisor adopts the upgraded planner on
+  its next refresh. The operator **Upgrade agents** button (`POST /api/runs/:id/upgrade`) is the
+  manual fallback for a hot cluster change; it is available on active runs (`queued`/`planning`/
+  `running`/`paused`) whose current tree has outdated agents.
+- **What is upgraded:** only the run's **current** trees — its active planner tree
+  (`run.subnet_planner_id` or the latest live planner root) and a live `goals` root. Old
+  planners/workers from earlier attempts are history and are not upgraded. A tree whose root is
+  `cancelled` cannot be revived by an upgrade (the copied log ends cancelled): failed runs
+  therefore still resume with a **fresh planner** as before, and the old outdated agents stay as
+  history. The supervisor adopts the upgraded planner/goals root on its next refresh, so an
+  active (or paused) run keeps being driven after an external upgrade.
+- **After the upgrade** the workbench remaps every row that referenced the old agent ids to the
+  new ones: `run.subnet_planner_id`, the `subnet_agents` mirror rows (primary key + parent
+  links), intents (`agent_id`/`assigned_agent_id`), tool calls, facts, approvals, agent/subnet
+  events (agent id columns + message/JSON payloads), code artifacts/versions, retests and other
+  JSON `data` columns — an exact textual replace of the old UUIDs, mirroring how the hub remaps
+  the copied event log. `mapping` in the response gives the full old→new map; `changed_rows` is
+  the number of rows rewritten. The old hub agents remain as superseded history and are
+  re-mirrored by the supervisor with `usage_json.superseded_by` set to the new root.
+- **Response/event:** `upgraded[]` has one entry per moved tree (`old_root`, `new_root`, `role`,
+  `old_agents`, `new_agents`, `count`, `warnings`); `skipped[]` lists outdated trees that could
+  not be moved (e.g. cancelled root) with a reason; `cluster_version` is the hub's current
+  cluster version; `message` summarises the move (or `all agents already run the current cluster
+  version; nothing to upgrade`). Emits a `run` SSE event `{action:"agents_upgraded", run_id,
+  upgraded, mapping, cluster_version, changed_rows}` and records a `note` agent event under each
+  new root. Rejections: `400` for terminal runs (`run … has finished … resuming a failed run
+  starts a fresh planner`) and non-autonomous runs; `404` unknown run. A token grant's
+  `agents_upgraded` field carries the same `upgraded[]` entries when it upgraded first.
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`

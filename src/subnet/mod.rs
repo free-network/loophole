@@ -25,6 +25,7 @@ pub mod http;
 pub mod policy;
 pub mod sidecar;
 pub mod supervisor;
+pub mod upgrade;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ pub use supervisor::{
     agent_transcript, cancel, decide_approval, extract_final_report, fork, pause, resume,
     resume_active_runs, start_autonomous_run, steer, subnet_status,
 };
+pub use upgrade::upgrade_run_agents;
 
 use crate::model::{IntentStatus, Run, RunKind, RunStatus};
 use crate::state::AppState;
@@ -342,11 +344,36 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     let mut pending_grant = 0u64;
     let mut revive = was_failed;
     let mut warnings: Vec<String> = Vec::new();
+    let mut agents_upgraded: Vec<Value> = Vec::new();
 
     if run.kind == RunKind::Autonomous {
         // The sidecar is needed for agent budgets (and to resume a failed run).
         sidecar::start(state).await?;
         let hub = sidecar::client(state).await?;
+        // An active run continuing after a cluster change may have outdated agents, which the
+        // hub will not resume or place. Upgrade its live tree first (history preserved; ids
+        // remapped in the workbench) so the top-ups/resumes below target the current agents.
+        if !was_failed {
+            match upgrade::upgrade_outdated_for_run(state, &hub, run_id).await {
+                Ok(Some(report)) => {
+                    agents_upgraded = report["upgraded"].as_array().cloned().unwrap_or_default();
+                    if !agents_upgraded.is_empty() {
+                        tracing::info!(
+                            run = %run_id,
+                            "token grant: {}",
+                            report["message"].as_str().unwrap_or("upgraded outdated agents")
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("could not upgrade outdated agents: {e:#}")),
+            }
+        }
+        // Refresh the run row: an upgrade moves run.subnet_planner_id to the new planner.
+        let run = state
+            .db
+            .get_run(run_id)?
+            .unwrap_or_else(|| run.clone());
         let all = hub.list_agents().await?;
         let mine: Vec<AgentSummary> = all
             .into_iter()
@@ -507,9 +534,12 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                             })
                             .collect();
                         for a in failed {
-                            if a.outdated && a.node.is_none() {
+                            if a.outdated {
+                                // The run's live tree was upgraded above, so an outdated failed
+                                // agent here belongs to a cancelled/superseded tree that an
+                                // upgrade cannot revive (its copied history ends cancelled).
                                 warnings.push(format!(
-                                    "failed {} agent {} is outdated and unscheduled; it cannot be resumed (start a fresh run or upgrade it)",
+                                    "failed {} agent {} is outdated and its tree could not be upgraded (cancelled or superseded); it cannot be resumed — start a fresh run",
                                     a.role(),
                                     a.id
                                 ));
@@ -736,6 +766,13 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     if revive {
         message.push_str("; run resumed");
     }
+    if !agents_upgraded.is_empty() {
+        let moved: u64 = agents_upgraded.iter().map(|u| u["count"].as_u64().unwrap_or(0)).sum();
+        message.push_str(&format!(
+            "; upgraded {} outdated agent(s) to the current cluster version",
+            moved
+        ));
+    }
     for w in &warnings {
         message.push_str(&format!(" (note: {w})"));
     }
@@ -757,6 +794,7 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         "pending_grant": pending_grant,
         "resumed": revive,
         "revive_note": revive_note,
+        "agents_upgraded": agents_upgraded,
         "status": after.status.as_str(),
         "warnings": warnings,
         "message": message,
@@ -827,6 +865,7 @@ pub async fn grant_run_wall(
     let mut warnings: Vec<String> = Vec::new();
     let mut revive_note: Option<String> = None;
     let mut closed_intents = 0usize;
+    let mut agents_upgraded: Vec<Value> = Vec::new();
     let now = crate::model::now_iso();
 
     if !revive {
@@ -851,6 +890,28 @@ pub async fn grant_run_wall(
                     "the run failed while extending the wall clock: {}",
                     cur.error.clone().unwrap_or_else(|| "unknown error".into())
                 ));
+            }
+        }
+    }
+
+    if !revive && run.kind == RunKind::Autonomous {
+        // An active run continuing after a cluster change may have outdated agents, which the
+        // hub will not resume or place. Upgrade its current tree first (history preserved; ids
+        // remapped in the workbench) so the supervisor keeps driving it on the current cluster.
+        if let Ok(hub) = sidecar::client(state).await {
+            match upgrade::upgrade_outdated_for_run(state, &hub, run_id).await {
+                Ok(Some(report)) => {
+                    agents_upgraded = report["upgraded"].as_array().cloned().unwrap_or_default();
+                    if !agents_upgraded.is_empty() {
+                        tracing::info!(
+                            run = %run_id,
+                            "wall grant: {}",
+                            report["message"].as_str().unwrap_or("upgraded outdated agents")
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("could not upgrade outdated agents: {e:#}")),
             }
         }
     }
@@ -953,6 +1014,7 @@ pub async fn grant_run_wall(
             "wall_remaining_secs": remaining,
             "resumed": revive,
             "closed_intents": closed_intents,
+            "agents_upgraded": agents_upgraded,
             "warnings": warnings,
         }),
     );
@@ -971,6 +1033,12 @@ pub async fn grant_run_wall(
     if revive {
         message.push_str("; run resumed with a fresh planner");
     }
+    if !agents_upgraded.is_empty() {
+        let moved: u64 = agents_upgraded.iter().map(|u| u["count"].as_u64().unwrap_or(0)).sum();
+        message.push_str(&format!(
+            "; upgraded {moved} outdated agent(s) to the current cluster version"
+        ));
+    }
     for w in &warnings {
         message.push_str(&format!(" (note: {w})"));
     }
@@ -985,6 +1053,7 @@ pub async fn grant_run_wall(
         "resumed": revive,
         "revive_note": revive_note,
         "closed_intents": closed_intents,
+        "agents_upgraded": agents_upgraded,
         "status": after.status.as_str(),
         "warnings": warnings,
         "message": message,

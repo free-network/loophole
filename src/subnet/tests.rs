@@ -3604,3 +3604,539 @@ async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
     stop(&state).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Upgrading outdated agent trees ("upgrade when upgrade is needed")
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remap_subnet_agent_ids_rewrites_agent_references() {
+    let (cfg, dir) = temp_config("remap-ids", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let old_p = "11111111-1111-4111-8111-111111111111";
+    let new_p = "22222222-2222-4222-8222-222222222222";
+    let old_w = "33333333-3333-4333-8333-333333333333";
+    let new_w = "44444444-4444-4444-8444-444444444444";
+    let now = now_iso();
+    let run = Run {
+        id: "run_remap".into(),
+        goal: "remap".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        subnet_planner_id: Some(old_p.into()),
+        created_at: now.clone(),
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    for (id, parent, role) in [(old_p, None, "planner"), (old_w, Some(old_p), "worker")] {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: "run_remap".into(),
+                parent_agent_id: parent.map(ToString::to_string),
+                role: role.into(),
+                status: "running".into(),
+                created_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    state
+        .db
+        .save_intent(&Intent {
+            id: "int_remap".into(),
+            run_id: "run_remap".into(),
+            agent_id: Some(old_w.into()),
+            assigned_agent_id: Some(old_w.into()),
+            title: "t".into(),
+            status: IntentStatus::Running,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_fact(&Fact {
+            id: "fact_remap".into(),
+            run_id: "run_remap".into(),
+            agent_id: Some(old_w.into()),
+            text: format!("worker {old_w} saw it"),
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_tool_call(&ToolCall {
+            id: "tc_remap".into(),
+            run_id: "run_remap".into(),
+            subnet_agent_id: old_w.into(),
+            call_id: "call_1".into(),
+            tool: "workspace_list".into(),
+            status: ToolCallStatus::Ok,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_approval(&Approval {
+            id: "appr_remap".into(),
+            run_id: "run_remap".into(),
+            subnet_agent_id: Some(old_w.into()),
+            call_id: Some("call_2".into()),
+            tool: Some("sandbox_exec".into()),
+            status: ApprovalStatus::Pending,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .agent_event(old_w, "run_remap", "note", &format!("worker {old_w} says hi"), json!({"agent": old_w}))
+        .unwrap();
+    state
+        .db
+        .save_code_artifact(&CodeArtifact {
+            id: "art_remap".into(),
+            name: "note".into(),
+            description: format!("by {old_w}"),
+            created_by: "agent".into(),
+            created_agent_id: Some(old_w.into()),
+            created_run_id: Some("run_remap".into()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let pairs = vec![
+        (old_p.to_string(), new_p.to_string()),
+        (old_w.to_string(), new_w.to_string()),
+    ];
+    let changed = state.db.remap_subnet_agent_ids(&pairs).unwrap();
+    assert!(changed >= 8, "expected every reference row to be rewritten, changed={changed}");
+
+    // The run's planner id follows the copy.
+    let run = state.db.get_run("run_remap").unwrap().unwrap();
+    assert_eq!(run.subnet_planner_id.as_deref(), Some(new_p));
+    // Mirrored agent rows: keys moved, parent link remapped, old rows gone.
+    let rows = state.db.list_subnet_agents("run_remap").unwrap();
+    assert!(rows.iter().all(|r| r.agent_id != old_p && r.agent_id != old_w), "old rows remain: {rows:#?}");
+    assert!(rows.iter().any(|r| r.agent_id == new_p && r.parent_agent_id.is_none()));
+    assert!(rows
+        .iter()
+        .any(|r| r.agent_id == new_w && r.parent_agent_id.as_deref() == Some(new_p)));
+    // Intent: agent + assigned id.
+    let intents = state.db.list_intents("run_remap").unwrap();
+    let it = intents.iter().find(|i| i.id == "int_remap").unwrap();
+    assert_eq!(it.agent_id.as_deref(), Some(new_w));
+    assert_eq!(it.assigned_agent_id.as_deref(), Some(new_w));
+    // Fact: agent id + embedded old id in text.
+    let facts = state.db.list_facts("run_remap").unwrap();
+    let f = facts.iter().find(|f| f.id == "fact_remap").unwrap();
+    assert_eq!(f.agent_id.as_deref(), Some(new_w));
+    assert!(f.text.contains(new_w) && !f.text.contains(old_w), "fact text not remapped: {}", f.text);
+    // Tool call / approval / mirrored event.
+    let calls = state.db.list_tool_calls("run_remap").unwrap();
+    assert_eq!(calls.iter().find(|c| c.id == "tc_remap").unwrap().subnet_agent_id, new_w);
+    let approvals = state.db.list_approvals("run_remap").unwrap();
+    assert_eq!(
+        approvals.iter().find(|a| a.id == "appr_remap").unwrap().subnet_agent_id.as_deref(),
+        Some(new_w)
+    );
+    let events = state.db.list_events("run_remap", 0, 100).unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.agent_id == new_w && e.message.contains(new_w) && !e.message.contains(old_w)
+        }),
+        "events={events:#?}"
+    );
+    // Code artifact provenance.
+    let art = state.db.get_code_artifact("art_remap").unwrap().unwrap();
+    assert_eq!(art.created_agent_id.as_deref(), Some(new_w));
+    assert!(art.description.contains(new_w));
+    // Idempotent second pass: nothing left to rewrite.
+    assert_eq!(state.db.remap_subnet_agent_ids(&pairs).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn upgrade_outdated_agent_tree_remaps_and_resumes() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("upgrade-tree", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // ---- 1. a complete agent tree on the first cluster version -------------
+    let run = crate::pipeline::create_run(&state, autonomous_request("Upgrade outdated agent tree run")).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let done = loop {
+        for a in state.db.list_approvals(&run.id).unwrap().iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(&state, &run.id, &a.id, true, Some("approved by integration test")).await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "initial run did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(done.status, RunStatus::Completed, "error={:?} summary={:?}", done.error, done.summary);
+    let old_planner = done.subnet_planner_id.clone().expect("planner id");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v1 = hub.list_agents().await.unwrap();
+    let old_tree: Vec<AgentSummary> = agents_v1
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && (a.id == old_planner || a.parent.as_deref() == Some(old_planner.as_str())))
+        .cloned()
+        .collect();
+    assert!(old_tree.len() >= 2, "expected planner + workers, got {old_tree:#?}");
+    let old_children: Vec<String> = old_tree.iter().filter(|a| a.id != old_planner).map(|a| a.id.clone()).collect();
+    assert!(!old_children.is_empty());
+    let old_intents = state.db.list_intents(&run.id).unwrap();
+    let old_assigned: Vec<String> = old_intents
+        .iter()
+        .filter_map(|i| i.assigned_agent_id.clone().or_else(|| i.agent_id.clone()))
+        .filter(|id| old_tree.iter().any(|a| a.id == *id))
+        .collect();
+    assert!(!old_assigned.is_empty(), "expected intents bound to the old tree");
+
+    // ---- 2. restart the sidecar on a changed cluster (worker/reverse prompts) -------------
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v2 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.worker.push_str("\n\n[upgrade-test v2] worker prompt changed\n");
+    prompts.reverse.push_str("\n\n[upgrade-test v2] reverse prompt changed\n");
+    opts_v2.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v2).await.expect("sidecar restart on cluster v2");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v2 = hub.list_agents().await.unwrap();
+    let planner_v2 = agents_v2.iter().find(|a| a.id == old_planner).expect("old planner persisted");
+    assert!(!planner_v2.outdated, "planner prompt did not change, planner should still be current: {planner_v2:#?}");
+    let outdated_children: Vec<&AgentSummary> = agents_v2
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && old_children.contains(&a.id))
+        .filter(|a| a.outdated)
+        .collect();
+    assert!(
+        !outdated_children.is_empty(),
+        "changed worker/reverse prompts must make the old workers outdated: {agents_v2:#?}"
+    );
+
+    // The run is still active from the operator's point of view (workbench restarted/Sidecar
+    // changed while it was running): upgrading is allowed.
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+
+    // ---- 3. operator upgrade: whole tree moved onto the current cluster -------------
+    let res = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    let upgraded = res["upgraded"].as_array().expect("upgraded array");
+    assert_eq!(upgraded.len(), 1, "one planner tree: {res}");
+    let entry = &upgraded[0];
+    assert_eq!(entry["old_root"].as_str(), Some(old_planner.as_str()));
+    let new_planner = entry["new_root"].as_str().expect("new root").to_string();
+    assert_ne!(new_planner, old_planner);
+    assert_eq!(entry["count"].as_u64().unwrap() as usize, old_tree.len(), "{res}");
+    let mapping = res["mapping"].as_object().unwrap();
+    assert_eq!(mapping.get(&old_planner).and_then(Value::as_str), Some(new_planner.as_str()));
+    let new_children: Vec<String> = old_children
+        .iter()
+        .map(|o| mapping.get(o).and_then(Value::as_str).expect("mapped worker").to_string())
+        .collect();
+    assert!(new_children.iter().all(|n| *n != new_planner && !old_children.contains(n)));
+    assert!(res["cluster_version"].as_i64().is_some(), "cluster version reported: {res}");
+    assert!(res["changed_rows"].as_u64().unwrap() > 0, "workbench rows remapped: {res}");
+
+    // Hub side: old agents superseded by their copies; new agents current, same tree shape.
+    let agents_v2b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v2b.iter().map(|a| (a.id.as_str(), a)).collect();
+    let old_planner_row = by_id[old_planner.as_str()];
+    assert_eq!(old_planner_row.superseded_by.as_deref(), Some(new_planner.as_str()), "old planner superseded: {old_planner_row:#?}");
+    assert_eq!(old_planner_row.phase, "cancelled");
+    // The hub marks every old agent of an upgraded tree superseded by the new *root* (its
+    // work goes on in the upgraded tree), and the old tree's agents are cancelled.
+    for o in &old_children {
+        let old = by_id[o.as_str()];
+        assert_eq!(
+            old.superseded_by.as_deref(),
+            Some(new_planner.as_str()),
+            "old worker {o} should be superseded by the upgraded root: {old:#?}"
+        );
+        assert_eq!(old.phase, "cancelled", "old worker {o} is cancelled: {old:#?}");
+    }
+    let new_planner_row = by_id[new_planner.as_str()];
+    assert!(!new_planner_row.outdated, "upgraded planner is current: {new_planner_row:#?}");
+    assert_eq!(new_planner_row.parent, None);
+    assert_eq!(new_planner_row.tenant.as_deref(), Some(run.id.as_str()));
+    for n in &new_children {
+        let row = by_id[n.as_str()];
+        assert!(!row.outdated, "upgraded worker {n} is current: {row:#?}");
+        assert_eq!(row.parent.as_deref(), Some(new_planner.as_str()));
+        assert_eq!(row.tenant.as_deref(), Some(run.id.as_str()));
+    }
+
+    // Workbench side: planner id, mirror rows, intents, tool calls, facts, events follow the copy.
+    let run_row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(run_row.subnet_planner_id.as_deref(), Some(new_planner.as_str()));
+    let rows = state.db.list_subnet_agents(&run.id).unwrap();
+    for old in std::iter::once(&old_planner).chain(old_children.iter()) {
+        assert!(!rows.iter().any(|r| r.agent_id == *old), "old agent row {old} survived the remap: {rows:#?}");
+    }
+    for new in std::iter::once(&new_planner).chain(new_children.iter()) {
+        assert!(rows.iter().any(|r| r.agent_id == *new), "upgraded agent row {new} missing: {rows:#?}");
+    }
+    let intents_after = state.db.list_intents(&run.id).unwrap();
+    for id in &old_assigned {
+        let mapped = mapping.get(id).and_then(Value::as_str).unwrap_or("");
+        assert!(!mapped.is_empty(), "old assigned worker {id} not mapped");
+        assert!(
+            intents_after.iter().any(|i| {
+                i.assigned_agent_id.as_deref() == Some(mapped) || i.agent_id.as_deref() == Some(mapped)
+            }),
+            "no intent follows mapped worker {mapped}: {intents_after:#?}"
+        );
+    }
+    let old_set: std::collections::HashSet<&str> = std::iter::once(old_planner.as_str())
+        .chain(old_children.iter().map(String::as_str))
+        .collect();
+    for t in state.db.list_tool_calls(&run.id).unwrap() {
+        assert!(!old_set.contains(t.subnet_agent_id.as_str()), "tool call still references old agent: {t:#?}");
+    }
+    for f in state.db.list_facts(&run.id).unwrap() {
+        if let Some(a) = f.agent_id.as_deref() {
+            assert!(!old_set.contains(a), "fact still references old agent: {f:#?}");
+        }
+    }
+    let upgrade_note = |e: &AgentEvent| {
+        e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")
+    };
+    let all_events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        all_events.iter().any(|e| upgrade_note(e) && e.agent_id == new_planner),
+        "upgrade note recorded under the new planner"
+    );
+    for e in all_events.iter().filter(|e| !upgrade_note(e)) {
+        assert!(!old_set.contains(e.agent_id.as_str()), "event still references old agent: {e:#?}");
+        for old in &old_set {
+            // The upgrade note itself records the old→new mapping; every other event follows
+            // the copy (tool results, reports, prompts, ...).
+            assert!(!e.data.to_string().contains(old), "event data still contains old agent {old}: {e:#?}");
+            assert!(!e.message.contains(old), "event message still contains old agent {old}: {e:#?}");
+        }
+    }
+
+    // Nothing left to upgrade; the hub is not asked again.
+    let again = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap();
+    assert_eq!(again["upgraded"].as_array().unwrap().len(), 0, "{again}");
+    assert!(again["message"].as_str().unwrap().contains("nothing to upgrade"), "{again}");
+    let auto = upgrade::upgrade_outdated_for_run(&state, &hub, &run.id).await.unwrap();
+    assert!(auto.is_none(), "no outdated tree remains: {auto:?}");
+
+    // ---- 4. restart recovery: a second cluster change, run active, auto-upgrade + reattach ----
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v3 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.planner.push_str("\n\n[upgrade-test v3] planner prompt changed\n");
+    prompts.worker.push_str("\n\n[upgrade-test v3] worker prompt changed\n");
+    opts_v3.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v3).await.expect("sidecar restart on cluster v3");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v3 = hub.list_agents().await.unwrap();
+    assert!(
+        agents_v3.iter().any(|a| a.id == new_planner && a.outdated),
+        "the planner copy should be outdated after the planner prompt change: {agents_v3:#?}"
+    );
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+    // Boot recovery upgrades the outdated tree before reattaching; the supervisor adopts the
+    // upgraded planner and finishes the run (all goals are already proven).
+    supervisor::resume_active_runs(&state).await;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let final_run = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() && !supervisor::is_supervised(&run.id) {
+            break cur;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered run did not finish: status={:?} error={:?} planner={:?} agents={:#?}",
+            cur.status,
+            cur.error,
+            cur.subnet_planner_id,
+            state.db.list_subnet_agents(&run.id).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    assert_eq!(final_run.status, RunStatus::Completed, "error={:?} summary={:?}", final_run.error, final_run.summary);
+    let planner_v3 = final_run.subnet_planner_id.clone().expect("planner after recovery");
+    assert_ne!(planner_v3, new_planner, "recovery should have upgraded the outdated planner tree");
+    let agents_v3b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v3b.iter().map(|a| (a.id.as_str(), a)).collect();
+    assert_eq!(
+        by_id[new_planner.as_str()].superseded_by.as_deref(),
+        Some(planner_v3.as_str()),
+        "recovery upgrade supersedes the previous planner"
+    );
+    assert!(!by_id[planner_v3.as_str()].outdated, "recovered planner is current");
+    // The upgraded tree is a fresh copy with the same shape (planner + current children); the
+    // supervisor re-mirrors the superseded old agents as history (like any earlier attempt).
+    let current_children: Vec<String> = agents_v3b
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.parent.as_deref() == Some(planner_v3.as_str()))
+        .map(|a| a.id.clone())
+        .collect();
+    assert!(!current_children.is_empty(), "recovered planner has upgraded children: {agents_v3b:#?}");
+    let rows = state.db.list_subnet_agents(&run.id).unwrap();
+    let planner_row = rows.iter().find(|r| r.agent_id == planner_v3).expect("mirror row for recovered planner");
+    assert!(
+        planner_row.usage_json.get("outdated") != Some(&json!(true)),
+        "recovered planner row is current: {planner_row:#?}"
+    );
+    // Superseded old agents that the supervisor re-mirrors carry the superseded_by marker.
+    if let Some(old_row) = rows.iter().find(|r| r.agent_id == new_planner) {
+        assert_eq!(
+            old_row.usage_json.get("superseded_by").and_then(Value::as_str),
+            Some(planner_v3.as_str()),
+            "old planner mirror row marked superseded: {old_row:#?}"
+        );
+    }
+    // Every intent follows the current tree (no intent still points at an old-tree agent).
+    let old_tree_ids: std::collections::HashSet<&str> = std::iter::once(old_planner.as_str())
+        .chain(old_children.iter().map(String::as_str))
+        .chain(std::iter::once(new_planner.as_str()))
+        .chain(new_children.iter().map(String::as_str))
+        .collect();
+    for i in state.db.list_intents(&run.id).unwrap() {
+        for aid in [i.agent_id.as_deref(), i.assigned_agent_id.as_deref()].into_iter().flatten() {
+            assert!(!old_tree_ids.contains(aid), "intent {} still assigned to old-tree agent {aid}", i.id);
+            assert!(
+                aid == planner_v3 || current_children.iter().any(|c| c == aid),
+                "intent {} assigned to {aid}, which is not in the recovered tree (planner {planner_v3}, children {current_children:?})",
+                i.id
+            );
+        }
+    }
+    assert!(
+        state
+            .db
+            .list_events(&run.id, 0, 5000)
+            .unwrap()
+            .iter()
+            .any(|e| e.agent_id == planner_v3 && e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")),
+        "upgrade note recorded under the new planner"
+    );
+
+    // Terminal runs cannot be upgraded by the operator action.
+    state.update_run(&run.id, |r| r.status = RunStatus::Completed).unwrap();
+    let err = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap_err().to_string();
+    assert!(err.contains("has finished") && err.contains("active runs"), "err={err}");
+
+    // ---- 5. wall grant on an active run whose tree became outdated: auto-upgrade ----
+    // (Same hook as token grants: the grant upgrades the current tree before the supervisor
+    // keeps driving it on the changed cluster; the run/planner row follows the upgraded root.)
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v4 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.planner.push_str("\n\n[upgrade-test v4] planner prompt changed again\n");
+    opts_v4.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v4).await.expect("sidecar restart on cluster v4");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v4 = hub.list_agents().await.unwrap();
+    let planner_v3_row = agents_v4.iter().find(|a| a.id == planner_v3).expect("v3 planner persisted");
+    assert!(
+        planner_v3_row.outdated,
+        "planner prompt change must mark the current planner outdated: {planner_v3_row:#?}"
+    );
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+    let wall = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(wall["ok"], true, "{wall}");
+    assert_eq!(wall["resumed"], false, "active run keeps running: {wall}");
+    assert_eq!(wall["max_wall_secs"].as_u64(), Some(3_720), "120 s + 3600 s: {wall}");
+    let up = wall["agents_upgraded"].as_array().expect("agents_upgraded");
+    assert_eq!(up.len(), 1, "one planner tree upgraded by the wall grant: {wall}");
+    assert_eq!(up[0]["old_root"].as_str(), Some(planner_v3.as_str()), "{wall}");
+    let planner_v4 = up[0]["new_root"].as_str().expect("new root").to_string();
+    assert_ne!(planner_v4, planner_v3);
+    let moved = up[0]["count"].as_u64().expect("count");
+    assert!(moved >= 1, "at least the planner moved: {wall}");
+    assert_eq!(moved as usize, up[0]["new_agents"].as_array().unwrap().len());
+    assert!(
+        wall["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("upgraded {moved} outdated agent(s) to the current cluster version")),
+        "wall message notes the upgrade: {wall}"
+    );
+    let after_wall = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(after_wall.status, RunStatus::Running);
+    assert_eq!(
+        after_wall.subnet_planner_id.as_deref(),
+        Some(planner_v4.as_str()),
+        "run planner row remapped to the upgraded root"
+    );
+    let agents_v4b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v4b.iter().map(|a| (a.id.as_str(), a)).collect();
+    assert_eq!(
+        by_id[planner_v4.as_str()].superseded_by, None,
+        "upgraded planner is current"
+    );
+    assert!(!by_id[planner_v4.as_str()].outdated, "upgraded planner not outdated");
+    assert_eq!(
+        by_id[planner_v3.as_str()].superseded_by.as_deref(),
+        Some(planner_v4.as_str()),
+        "old planner superseded by the wall-grant upgrade"
+    );
+    assert_eq!(by_id[planner_v3.as_str()].phase, "cancelled");
+    assert!(
+        state
+            .db
+            .list_events(&run.id, 0, 5000)
+            .unwrap()
+            .iter()
+            .any(|e| e.agent_id == planner_v4 && e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")),
+        "upgrade note recorded under the wall-upgraded planner"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

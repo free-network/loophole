@@ -1781,3 +1781,192 @@ shortcuts** subsection; `README.md` mentions the maxima.
   the request time and can be repeated; the 7-day per-request / 366-day total caps apply.
   Vector runs, completed/cancelled runs and non-wall failures cannot be extended (API 400 / no
   button). Agent sessions/pages are unaffected by restarts.
+
+## 19. Follow-up (same day): upgrade outdated agent trees when an upgrade is needed
+
+User question: "should outdated workers / agents be upgraded when upgrade is needed?"
+
+### 19.1 The question and the decision
+
+**Yes.** Agent types in subagent-net are content-addressed by prompt, tools and budget
+(`loophole-planner@<hash>`, `loophole-worker@<hash>`, …). Changing a prompt or an MCP tool (a
+workbench upgrade or a hot cluster change) changes the type ids, so every existing agent becomes
+`outdated`: no node offers its old type id, and the hub **never resumes or places an outdated
+agent** — `Resumed` only revives a `failed` agent, and only on a type the current cluster has.
+The workbench had no way to move such a tree onto the current cluster (the operator saw
+outdated agents after a restart or hot change with no action to take), and `run_d85d4081b3ec`
+had already accumulated historical outdated workers from the v4 planner `bfc4e982` after the
+v5 deploy.
+
+The hub has the sanctioned path for this: `POST /v1/agents/{id}/upgrade {tree:true}` copies a
+**root** agent and its descendants into new agents built from the current cluster version. The
+workbench now uses it whenever an outdated tree still needs to run:
+
+- **Upgrade the run's current tree, not its history.** Only the active planner tree
+  (`run.subnet_planner_id`, or the latest live planner root) and a live `goals` root (plus their
+  descendants) are considered. Old planners/workers from earlier attempts (e.g. `bfc4e982`'s
+  workers, a superseded planner copy) remain history and are never upgraded.
+- **The hub only upgrades roots.** Children cannot be upgraded individually (`<id> is a child
+  of <p>: upgrade the root of its tree`); passing `tree:true` on the root moves the whole tree.
+- **New ids, copied history.** The upgrade assigns new UUIDs to the root and every descendant,
+  copies each agent's event log (tool results, reports, prompts; ids remapped in the copy), keeps
+  budgets, tenant and parent links, marks the old agents **superseded** (each old agent's
+  `superseded_by` is the new **root**) and cancels the old tree. In-flight work of a busy tree is
+  aborted and recovered from the copied log by the new agents on the current cluster.
+- **Cancelled trees cannot be revived.** `Resumed` revives `failed` agents but not `cancelled`
+  ones, so a tree cancelled by a failed/stopped run cannot be upgraded back to life: **failed
+  runs still resume with a fresh planner** as before, and their old outdated agents stay history.
+- **The run's rows follow the new ids.** After an upgrade the workbench remaps every row that
+  referenced the old agent ids to the new ones so the run continues seamlessly on the upgraded
+  tree.
+
+### 19.2 Backend: hub upgrade, tree mapping, DB remap, hooks and endpoint
+
+- `src/subnet/client.rs`: `HubClient::upgrade(id, tree) -> Result<Spawned>` →
+  `POST /v1/agents/{id}/upgrade {tree}`.
+- `src/db.rs`: `Db::remap_subnet_agent_ids(&[(old, new)]) -> Result<usize>` — an exact textual
+  UUID replace inside the JSON `data` columns of `runs`, `intents`, `agents`, `goals`,
+  `constraints`, `facts`, `findings`, `evidence`, `tool_calls`, `approvals`, `subnet_agents`,
+  `assets`, `asset_versions`, `asset_deployments`, `asset_relations`, `code_artifacts`,
+  `code_artifact_versions`, `retests`, `custom_vectors`, `artifacts`, `reports`,
+  `finding_assets`, `graph_edges` and `graph_nodes`; plus `agent_events` (`agent_id`, `message`,
+  `data`), `subnet_agents` (`agent_id` primary key, `parent_agent_id`, `data`; when a row for the
+  new id already exists the old one is deleted) and `subnet_events` (`agent_id`, `event_json`).
+  Runs in one transaction; a second pass over the same pairs rewrites 0 rows (idempotent).
+  This mirrors how the hub remaps the copied event log.
+- **New `src/subnet/upgrade.rs`** (exported as `subnet::upgrade_run_agents`):
+  - `run_agents(all, run_id)` collects a run's agents (by tenant plus parent-link expansion);
+    `current_roots(run, agents)` selects the active planner root and a live (non-terminal) goals
+    root, never historical roots.
+  - `child_spawned_ids(hub, id)` reads the agent's raw event log (`child_spawned` events) and
+    `map_upgraded_tree` pairs the old tree's and the new root's copied `child_spawned` ids
+    breadth-first, giving the full old→new map for every descendant.
+  - `upgrade_core`: for each current root whose tree contains any outdated agent, skips a
+    cancelled root (recorded in `skipped` with a reason) and otherwise calls
+    `hub.upgrade(old_root, tree=true)`, maps the tree, remaps the DB rows, moves
+    `run.subnet_planner_id` to the new root when the planner was upgraded, emits a `run` SSE
+    event `{action:"agents_upgraded", run_id, upgraded:[{old_root,new_root,role,old_agents,
+    new_agents,count}], mapping, cluster_version, changed_rows}` and records a `note` agent event
+    under the new root (`agents upgraded to the current cluster version: N agent(s) moved from
+    planner/tree <old8> → <new8> (history preserved; old agents superseded)`). The report is
+    `{ok, run_id, cluster_version, upgraded, skipped, mapping, changed_rows, message}`.
+  - `upgrade_outdated_for_run(state, hub, run_id)` is the automatic path: it returns `None` when
+    the current trees are all current, and `Some(report)` otherwise.
+  - `upgrade_run_agents(state, run_id)` is the operator action. It rejects non-autonomous runs
+    and terminal runs (`run <id> has finished (status=…); outdated agents are only upgraded for
+    active runs (resuming a failed run starts a fresh planner)`).
+- **Automatic upgrade hooks** (each calls `upgrade_outdated_for_run` first, so the supervisor and
+  the grant operate on the current cluster's agents):
+  - **Restart recovery** — `supervisor::resume_active_runs` upgrades each live run's outdated
+    current tree before reattaching the supervisor / reconciling after restart; on error the run
+    is marked failed with the upgrade error instead of leaving unplaceable agents. This is the
+    restart-with-active-run case: same cluster → plain reattach; changed cluster → upgrade then
+    reattach.
+  - **Token grants** — `grant_run_tokens` upgrades an active autonomous run's outdated current
+    tree before topping up budgets/resuming agents; the response gains `agents_upgraded[]` and
+    the message ends `; upgraded N outdated agent(s) to the current cluster version`. Outdated
+    failed agents in the in-place resume loop are skipped with
+    `failed <role> agent <id> is outdated and its tree could not be upgraded (cancelled or
+    superseded); it cannot be resumed — start a fresh run`.
+  - **Wall-clock grants** — `grant_run_wall` does the same for an active autonomous run
+    (`agents_upgraded[]` in the response and the `wall_extended` SSE event, message note).
+  - **Resume** — `supervisor::resume` upgrades first when the run has no live supervisor (e.g.
+    paused across a restart); a paused run whose supervisor is still attached is upgraded through
+    the operator action (the supervisor adopts the upgraded planner on its next refresh).
+  - **Supervisor adoption** — `supervisor::refresh_agents` adopts the latest live,
+    non-terminal, non-superseded root planner and goals agent when the stored `planner_id`/
+    `goals_id` is missing, superseded or terminal, so an active or paused run keeps being driven
+    after an external or automatic upgrade. `upsert_agent` now also mirrors
+    `usage_json.superseded_by` for the UI.
+- `src/server/mod.rs`: route `POST /api/runs/{id}/upgrade` → `upgrade_run_agents` handler
+  (`{}` body; 404 unknown run; 400 non-autonomous/terminal; 500 upgrade error).
+
+### 19.3 UI: outdated pill, superseded note, Upgrade agents button
+
+- `web/app.js`: `agentUsage(a)` parses `usage_json`; each agent row (`.agent-row[data-agent-id]`,
+  `data-agent-outdated="1|0"`) shows an amber **outdated** pill (`.agent-outdated-pill`) and a
+  dim hint (`.agent-outdated-hint`) `older type/tools version — not resumed until upgraded`
+  for outdated, non-superseded agents. Superseded rows show the dim note
+  `superseded by <short id>` (`.agent-superseded`, full id in the title) and suppress the
+  outdated pill (a superseded agent is history, not a resumable outdated worker).
+- The Agent tree header (`.agent-tree-head`) shows **Upgrade agents**
+  (`data-run-action="upgrade-agents"`, refresh icon) when the run is non-terminal **and** an
+  outdated agent is in the run's **current tree** (the active planner from
+  `run.subnet_planner_id` or the latest live planner root, a live goals root, and their
+  descendants via `parent_agent_id`). Historical outdated agents from earlier attempts keep
+  their pill but never show the button (the backend upgrades only the current tree).
+- The button POSTs `POST /api/runs/:id/upgrade {}` via `withBusy`, shows a toast
+  **Agents upgraded** with the server message (or **Could not upgrade agents** with the error),
+  and refreshes the run page; the SSE feed shows **Agents upgraded** for `agents_upgraded`.
+  Styling in `web/style.css`; documented in `docs/UI.md` → "Upgrading outdated agents (run
+  Overview)" and the component/verification inventory.
+
+### 19.4 Verification
+
+- **Unit test** `remap_subnet_agent_ids_rewrites_agent_references`: run planner id, mirror rows
+  (primary key + parent), intents (`agent_id`/`assigned_agent_id`), facts (id + embedded text),
+  tool calls, approvals, agent events (agent id + message + data), code artifact provenance are
+  all rewritten; a second pass returns 0 changed rows.
+- **Integration test** `upgrade_outdated_agent_tree_remaps_and_resumes` (real sidecar + mock LLM,
+  **25.32 s**): a complete planner+worker run → restart the sidecar on a changed cluster
+  (worker/reverse prompts) → old workers outdated → **operator** `POST`-path upgrade moves the
+  tree (asserted mapping, new children, all old agents superseded by the new root and
+  cancelled, DB planner id/intents/tool calls/facts/events/artifacts remapped, note under the
+  new planner, second call "nothing to upgrade", `upgrade_outdated_for_run` → `None`) → a second
+  cluster change (planner+worker prompts) → mark the run active → `resume_active_runs`
+  **auto-upgrades**, the supervisor adopts the upgraded planner and the recovered run completes
+  under it (old planner superseded, mirror rows current, intents follow the recovered tree) →
+  terminal run operator call errors `has finished` / `active runs` → a third cluster change
+  (planner prompt again) → `grant_run_wall` on the active outdated run **auto-upgrades** the
+  planner tree (`agents_upgraded`, `resumed:false`, 120 s → 1 h 2 m, planner row remapped to the
+  new root, old planner superseded/cancelled, note recorded).
+- **Full suite:** `258 passed; 0 failed; 12 ignored` (270 tests, **166.35 s**) after the
+  wall-grant hook and the extra integration-test section (log `/tmp/full-tests-upgrade.log`); the
+  run before the wall-grant addition was also green (258/12, 178.36 s).
+- **Mock-API UI E2E** (UI teammate): outdated-agents **23/23**, run-max 24/24, wall 52/52; zero
+  console/page errors; scripts `/tmp/agent-upgrade-e2e.js`, screenshots
+  `/tmp/agent-upgrade-{outdated,after,error,feed,terminal,mobile}.png`.
+- **Real-backend UI E2E** (temp workbench, mock LLM, run `run_45db94be249c`): **7/7 checks
+  passed, 0 console/page errors** (`/tmp/agent-upgrade-real.js`, screenshots
+  `/tmp/agent-upgrade-real-{before,after}.png`). Hot-applied a changed planner prompt via
+  `PUT /v1/cluster` (cluster v4) → the running run's planner `8e519082` showed the amber
+  outdated pill + hint and the **Upgrade agents** button; clicking it POSTed `{}` and returned
+  `200 {ok:true, upgraded:[{old_root:"8e519082-…", new_root:"ab6ef8c6-3c6d-410b-91d1-0793565d1657",
+  role:"planner", count:1}], cluster_version:4, changed_rows:153, message:"upgraded 1 agent tree
+  (1 agent) to the current cluster version; history preserved"}`; toast **Agents upgraded**;
+  the page refreshed to the new current planner, the old planner row `cancelled superseded by
+  ab6ef8c6…` without an outdated pill and no Upgrade button; the run kept running with
+  `subnet_planner_id` remapped to `ab6ef8c6`; the hub showed the old planner
+  `cancelled/superseded_by ab6ef8c6` and the new planner current; the upgrade note was recorded
+  under the new planner.
+- **Token-grant hook check on the real backend** (temp workbench, run `run_83162074cb0d`):
+  hot-applied a changed planner prompt (cluster v6) while the run was active; planner `5ab4d7b0`
+  became outdated; `POST /api/runs/run_83162074cb0d/tokens {"tokens":100000}` returned
+  `agents_upgraded:[{old_root:"5ab4d7b0-…", new_root:"c9a1ec0a-633b-4089-a7c2-dbcfd82d5a76",
+  role:"planner", count:1}]`, message `added 100k tokens; run budget 2M → 2.10M; planner budget
+  8M → 8.10M; upgraded 1 outdated agent(s) to the current cluster version`; the run stayed
+  running with planner `c9a1ec0a` (2.1M budget), the supervisor adopted the upgraded planner,
+  the note was recorded under the new planner, and the hub showed the old planner
+  `cancelled/superseded_by c9a1ec0a`. The temp workbench, sidecar, mock LLM and temp data were
+  removed afterwards.
+
+### 19.5 Deployment status and live notes
+
+- **Committed + release binary built** for the upgrade feature; the **live workbench on
+  `:8787` was NOT restarted** because `run_d85d4081b3ec` (freetunes) is active (running, planner
+  `a6598aae`, ~61M/99M tokens, `max_wall_secs = 53705` at 10:55 CET). The feature activates on
+  the next restart of the live server. Restarting with active runs is now handled: same cluster
+  → reattach; changed cluster → automatic upgrade of the current tree before reattach.
+- After deploy, the live run's historical outdated workers (from the old v4 planner
+  `bfc4e982`) show the amber **outdated** pill as history but **no Upgrade agents button** —
+  the run's current tree is current, so there is nothing to upgrade. If the live cluster
+  changes while the run is active, the next token/wall grant, restart, or the **Upgrade agents**
+  button moves its current tree onto the new cluster version.
+- **Notes/limits:** only the current tree is upgraded (historical agents stay as superseded
+  history); cancelled roots are skipped (failed runs still start a fresh planner on resume);
+  the DB remap is an exact textual UUID replace (mirrors the hub's event-log remap); the
+  operator action is limited to active runs (`queued`/`planning`/`running`/`paused`), while
+  terminal runs get the explicit 400 reason; in-flight tool calls of a busy upgraded tree are
+  aborted and recovered by the hub from the copied log; a paused run with no live supervisor is
+  upgraded on resume, and any other active run can be upgraded with the button (the supervisor
+  adopts the upgraded planner/goals root on its next refresh).

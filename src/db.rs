@@ -941,6 +941,100 @@ impl Db {
         Ok(())
     }
 
+    /// Remap mirrored subagent-net agent ids after a hub `upgrade`: old→new UUID pairs.
+    ///
+    /// The hub's upgrade copies an agent tree's history into new agents and supersedes the old
+    /// ones; every workbench row that refers to the old agents (the run's planner id, mirrored
+    /// agents, intents, tool calls, facts, approvals, events, code artifacts, ...) must follow
+    /// the copy so the run continues seamlessly. Agent ids are UUIDs, so an exact textual
+    /// replace in the JSON/text columns is unambiguous — the same approach the hub uses to
+    /// remap the copied event log. Returns the number of rows changed.
+    pub fn remap_subnet_agent_ids(&self, pairs: &[(String, String)]) -> Result<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.unchecked_transaction()?;
+        // Tables whose JSON `data` can mention an agent id (run-scoped tables and the shared
+        // asset/code-artifact/retest library).
+        const DATA_TABLES: &[&str] = &[
+            "runs",
+            "intents",
+            "agents",
+            "goals",
+            "constraints",
+            "facts",
+            "findings",
+            "evidence",
+            "tool_calls",
+            "approvals",
+            "subnet_agents",
+            "assets",
+            "asset_versions",
+            "asset_deployments",
+            "asset_relations",
+            "code_artifacts",
+            "code_artifact_versions",
+            "retests",
+            "custom_vectors",
+            "artifacts",
+            "reports",
+            "finding_assets",
+            "graph_edges",
+            "graph_nodes",
+        ];
+        let mut changed = 0usize;
+        for (old, new) in pairs {
+            if old.is_empty() || new.is_empty() || old == new {
+                continue;
+            }
+            for table in DATA_TABLES {
+                let sql = format!(
+                    "UPDATE {table} SET data = REPLACE(data, ?1, ?2) WHERE data LIKE '%' || ?1 || '%'"
+                );
+                changed += tx.execute(&sql, params![old, new])?;
+            }
+            // agent_events: agent_id column + JSON data.
+            changed += tx.execute(
+                "UPDATE agent_events SET agent_id = ?2, message = REPLACE(message, ?1, ?2), \
+                 data = REPLACE(data, ?1, ?2) \
+                 WHERE agent_id = ?1 OR message LIKE '%' || ?1 || '%' OR data LIKE '%' || ?1 || '%'",
+                params![old, new],
+            )?;
+            // subnet_agents: the agent id is the primary key; move it with the row.
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM subnet_agents WHERE agent_id = ?1",
+                    params![new],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                // A previous/partial mirror already has the new id: drop the stale old row.
+                changed += tx.execute(
+                    "DELETE FROM subnet_agents WHERE agent_id = ?1",
+                    params![old],
+                )?;
+            } else {
+                changed += tx.execute(
+                    "UPDATE subnet_agents SET agent_id = ?2, data = REPLACE(data, ?1, ?2) \
+                     WHERE agent_id = ?1 OR data LIKE '%' || ?1 || '%'",
+                    params![old, new],
+                )?;
+            }
+            // subnet_events: agent_id column + raw event JSON.
+            changed += tx.execute(
+                "UPDATE subnet_events SET agent_id = CASE WHEN agent_id = ?1 THEN ?2 ELSE agent_id END, \
+                 event_json = REPLACE(event_json, ?1, ?2) \
+                 WHERE agent_id = ?1 OR event_json LIKE '%' || ?1 || '%'",
+                params![old, new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn get_subnet_agent(&self, agent_id: &str) -> Result<Option<SubnetAgent>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let s: Option<String> = conn

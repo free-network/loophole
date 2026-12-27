@@ -7,8 +7,8 @@ fonts/images/CDNs and no runtime dependencies.
 | File | Role | Size |
 | --- | --- | --- |
 | `web/index.html` | Document shell, sidebar (incl. Code artifacts + Browser), topbar, theme bootstrap script, inline SVG icon sprite (62 symbols), inline SVG logo/favicon data URI | ~243 lines / 19 KB |
-| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,550 lines / 308 KB |
-| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata, run budgets: tokens + wall clock + create-run Max shortcuts), search | ~12,610 lines / 759 KB |
+| `web/style.css` | Design tokens (light + dark), legacy component layer, "Enterprise theme" overrides, contract-asset / retest / code-artifact components, **shared-browser components** (`.bw-*`), responsive rules, print styles, reduced-motion support | ~4,560 lines / 308 KB |
+| `web/app.js` | Entire SPA: utilities, theme toggle, API client, safe markdown renderer, chart/force-graph engines, router, SSE, pages (incl. Assets + Asset detail, Code artifacts + detail, **Browser**), modals (assets, capture, versions, retests, transcript, code artifacts/file edit/metadata, run budgets: tokens + wall clock + create-run Max shortcuts), agent-tree outdated/superseded status + Upgrade agents, search | ~12,650 lines / 763 KB |
 
 Served by `src/server/mod.rs` at:
 
@@ -38,7 +38,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | --- | --- | --- | --- |
 | `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
 | `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers; each bounded field has a **Max** button that fills the creation-time maximum — **20,000,000** tokens, **28,800** s (8h), **50** re-prompts, **16** workers, **512** steps; see **Create-run "Max" shortcuts** below) |
-| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the Planner or a specific run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
+| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with per-agent tabs: Conversation renders the hub transcript (user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`), Events is the raw event log (note/report events Markdown-rendered when they look like Markdown); both live-refresh while the run is non-terminal (SSE + polling fallback), Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the Planner or a specific run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
@@ -134,6 +134,51 @@ vector mode only Worker agents and Max steps are visible/used; autonomous runs s
 send `worker_count` + `max_steps`. Buttons use `.field-input-row` + `.input-max-btn`; input and
 button stay on one row at 390 px, and the long run-budget section caption wraps instead of
 squeezing the row.
+
+### Upgrading outdated agents (run Overview)
+
+Each row in the **Agent tree** block of the run **Overview** reads `usage_json` from
+`GET /api/runs/:id` → `subnet_agents`. When `usage_json.outdated` is truthy the row shows an
+amber **outdated** pill (`.agent-outdated-pill`, alert icon) next to the role/status and a dim
+hint (`.agent-outdated-hint`, row `data-agent-outdated="1"`) reading
+`older type/tools version — not resumed until upgraded`; the hub does not resume outdated
+agents until they are moved onto the current cluster version. When `usage_json.superseded_by`
+is present the row shows a subtle dim note `superseded by <short id>` (`.agent-superseded`,
+title with the full new id) instead of the outdated pill/hint (a superseded agent is history —
+its work moved to the new root); if the row status is itself `superseded`, the status text is
+omitted so it is not repeated.
+
+When the run is non-terminal (`queued`/`planning`/`running`/`paused`) **and** an agent in
+the run's **current tree** has `usage_json.outdated`, the Agent tree header
+(`.agent-tree-head`) shows **Upgrade agents** (`data-run-action="upgrade-agents"`, refresh
+icon, title "Move outdated agents (and their workers) onto the current cluster version —
+history is copied, old agents are superseded"). The current tree is computed client-side the
+same way the backend selects it: the run's active planner (`run.subnet_planner_id` when
+present and not cancelled/superseded, else the latest live planner root), a live `goals`
+root, and all their descendants; outdated agents from **earlier attempts** (old planners /
+workers from previous trees) keep their amber pill as history but do **not** show the
+button. Terminal runs (`completed`/`failed`/`cancelled`) never show the button (the outdated
+pill may still render); runs with no outdated agents show neither the button nor the pill.
+The button is the operator fallback for a hot cluster change — the backend also
+auto-upgrades on restart recovery and on token/wall grants for active runs. Outdated agents
+are identified client-side from `usage_json` (a JSON string is tolerated); the button is
+driven by `!local.terminal && outdatedAgents.some(a => currentTree.has(a.agent_id))`.
+
+Clicking it runs `withBusy` (`Upgrading…`) and sends `POST /api/runs/:id/upgrade` with `{}`
+(no required body). On success the response (`ok`, `run_id`, `cluster_version`, `upgraded[]`
+with `old_root`/`new_root`/`old_agents`/`new_agents`/`count`, `skipped[]`, `mapping`,
+`message`) drives a success toast **Agents upgraded** with the server `message`, then a run
+refresh: the payload shows new agent ids with no `outdated` flags, any old rows carrying
+`superseded_by` get the dim superseded note, and the pill + button disappear. A non-2xx
+`{error}` (e.g. `400` because the run finished between render and
+click) shows the error toast **Could not upgrade agents** with the server error; `withBusy`
+restores the button so it stays usable. The server emits a `run` SSE event with
+`action: "agents_upgraded"` (`upgraded`, `mapping`, `cluster_version`), rendered in the feed
+as **Agents upgraded** — `run <shortId> — 2 agents upgraded to cluster v5` (N = sum of
+`upgraded[].count`, falling back to `new_agents`/`old_agents` lengths), linking to the run.
+The run page refreshes on the `run` event, so the tree updates for auto-upgrades too.
+At ≤760 px the Goal tree + Agent tree grid stacks to one column so the outdated hints and
+the Upgrade agents button stay readable.
 
 ### Global chrome
 
@@ -257,7 +302,10 @@ adding components, prefer the tokens and append to that section.
   `.token-preset`, `.token-amount-wrap`/`.token-amount-suffix`) and wall-clock modal
   (`.wall-grant-summary`, `.wall-arith-hint`); run error-banner CTA
   (`.run-note-actions`); run wall progress entry (`.run-wall-meta`, `.is-over`);
-  create-run Max shortcuts (`.field-input-row`, `.input-max-btn`).
+  create-run Max shortcuts (`.field-input-row`, `.input-max-btn`); agent-tree status
+  (`.agent-row` + `.is-outdated`/`.is-superseded`, `.agent-tree-head`,
+  `.agent-upgrade-btn`, `.agent-outdated-pill`, `.agent-outdated-hint`,
+  `.agent-superseded`, `.run-auto-grid`).
   `.hero`/`.how-*` rules
   remain only as the overridden legacy layer.
 
@@ -406,6 +454,7 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 - `POST /api/runs` → `{goal, vector_ids, planner, autonomy, worker_count, max_steps}` + optional `target_testnet_id`, `target_instance_id`.
 - `POST /api/runs/:id/fork` → `{goal, vector_ids}` + optional `target_testnet_id`, `target_instance_id`.
 - `POST /api/runs/:id/wall` → `{seconds}` (positive whole seconds, computed from the hours input; the server also accepts `"1h"`-style strings and `hours`, which the UI does not send).
+- `POST /api/runs/:id/upgrade` → `{}` (no required body; upgrades outdated agent trees on an active run).
 - `PATCH /api/findings/:id` → `{status}`.
 - `PUT /api/settings` → object with `llm_base_url`, `llm_model`, `autonomy`, `default_gateways`, `default_peers`, `default_workers`, `default_max_steps`, `freenet_binary`, plus `llm_api_key` **only when a new key was typed** (masked/blank keys are never sent).
 - `POST /api/reports` → `{format}` + optional `title`, `run_id`.
@@ -538,7 +587,7 @@ route change).
 | --- | --- | --- |
 | `agent_event` | `AgentEvent` in `data` | Title from event kind (finding/tool/plan/fact/completed/failed/pause/resume/…) + message; links to the run |
 | `finding` | `Finding` in `data` | "Finding · <severity>", title; links to `#/findings/:id` |
-| `run` | `Run` in `data`; also action payloads `tokens_added` and `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`) | goal + status; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; links to `#/runs/:id` |
+| `run` | `Run` in `data`; also action payloads `tokens_added`, `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`) and `agents_upgraded` (`upgraded`, `mapping`, `cluster_version`) | goal + status; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; **Agents upgraded** — `run <shortId> — 2 agents upgraded to cluster v5`; links to `#/runs/:id` |
 | `testnet` | `{action, testnet, ws_urls?, alive_nodes?}` (also tolerates a flat `Testnet`); `action` ∈ `running`, `failed`, `instance_imported`, … | e.g. "ui-real-verify — running · 3 node(s) alive", "… — instance imported: name", "… — failed: error" |
 | `instance` | `{action, instance}` | name + action; links to Test network |
 | `contract` | `{action, artifact}` | artifact name + action; links to Contracts |
@@ -863,6 +912,23 @@ Exercised in headless Chromium (Playwright) against the real release server:
   (vector), which the mock server accepts; at 390×844 each Max button stays beside its input
   within the viewport with no horizontal overflow; in dark theme the Max buttons keep their
   token styling and alignment. Real-backend E2E is re-run by the lead after the rebuild.
+- **Outdated-agent badges + Upgrade agents (2026-12-27, mock E2E)** — verified in headless
+  Chromium (Playwright) against a local **mock** API serving the real `web/` SPA: **23/23
+  checks passed**, zero console/page errors. With a run payload containing one outdated agent
+  (`usage_json.outdated: true`) + one current agent, the Agent tree shows the amber
+  **outdated** pill + dim `older type/tools version — not resumed until upgraded` hint (with
+  title) on the outdated row only, and **Upgrade agents** in the Agent tree header (refresh
+  icon, help title); clicking it disables the button with a spinner (`Upgrading…`), POSTs `{}`
+  to `/api/runs/:id/upgrade`, shows the **Agents upgraded** toast with the server message and
+  refreshes the run: the refreshed payload has new agents with new ids and `outdated: false`,
+  old rows with `superseded_by` notes, and the pill + button disappear; the `run` SSE
+  `agents_upgraded` event renders **Agents upgraded** (`run run_d85d4081… — 2 agents upgraded
+  to cluster v5`) in the feed. A forced 400 `{error}` shows the **Could not upgrade agents**
+  error toast, leaves the pill/agents unchanged and restores the button (a second click
+  issues another POST); a completed run and a failed run with an outdated agent show the pill
+  but no button; an active run with no outdated agents shows neither; at 390×844 the
+  Goal/Agent tree grid stacks and the button/pill/hint fit with no horizontal overflow.
+  Real-backend E2E is re-run by the lead after the rebuild.
 - Earlier API/fixture/real-end-to-end checks (pages, forms, SSE toasts, triage, graph
   pan/zoom, report preview, settings PUT) still apply: the redesign changed presentation, theme
   tokens, overview markup and copy only.

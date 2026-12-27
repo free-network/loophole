@@ -868,16 +868,62 @@ impl Sup {
             self.upsert_agent(a)?;
             match a.role().as_str() {
                 "planner" => {
-                    if self.planner_id.is_none() && !a.is_terminal() {
+                    if self.planner_id.is_none() && !a.is_terminal() && a.superseded_by.is_none() {
                         self.planner_id = Some(a.id.clone());
                     }
                 }
                 "goals" => {
-                    if self.goals_id.is_none() && !a.is_terminal() {
+                    if self.goals_id.is_none() && !a.is_terminal() && a.superseded_by.is_none() {
                         self.goals_id = Some(a.id.clone());
                     }
                 }
                 _ => {}
+            }
+        }
+        // An operator/auto upgrade (or any other replacement) moves the tree onto new agent
+        // ids: pick up the live replacement root so the supervisor keeps driving the upgraded
+        // tree instead of holding a superseded/cancelled id. Keep the old id when no live
+        // replacement exists so the existing failure handling still sees the failed agent.
+        let planner_live = self.planner_id.as_deref().is_some_and(|pid| {
+            mine.iter()
+                .any(|a| a.id == pid && a.superseded_by.is_none() && !a.is_terminal())
+        });
+        if !planner_live {
+            if let Some(p) = mine
+                .iter()
+                .filter(|a| {
+                    a.parent.is_none()
+                        && a.role() == "planner"
+                        && a.superseded_by.is_none()
+                        && !a.is_terminal()
+                })
+                .max_by_key(|a| a.seq)
+            {
+                if self.planner_id.as_deref() != Some(p.id.as_str()) {
+                    tracing::info!(run = %self.run_id, old = ?self.planner_id, new = %p.id, "adopting upgraded planner");
+                    self.planner_id = Some(p.id.clone());
+                }
+            }
+        }
+        let goals_live = self.goals_id.as_deref().is_some_and(|gid| {
+            mine.iter()
+                .any(|a| a.id == gid && a.superseded_by.is_none() && !a.is_terminal())
+        });
+        if !goals_live {
+            if let Some(g) = mine
+                .iter()
+                .filter(|a| {
+                    a.parent.is_none()
+                        && a.role() == "goals"
+                        && a.superseded_by.is_none()
+                        && !a.is_terminal()
+                })
+                .max_by_key(|a| a.seq)
+            {
+                if self.goals_id.as_deref() != Some(g.id.as_str()) {
+                    tracing::info!(run = %self.run_id, old = ?self.goals_id, new = %g.id, "adopting upgraded goals agent");
+                    self.goals_id = Some(g.id.clone());
+                }
             }
         }
         // Keep run.subnet_planner_id mirrored once known.
@@ -925,6 +971,7 @@ impl Sup {
             "node": s.node,
             "compactions": s.compactions,
             "outdated": s.outdated,
+            "superseded_by": s.superseded_by,
             "paused": s.paused,
             "last": s.last,
         });
@@ -2648,6 +2695,24 @@ pub async fn resume(state: &Arc<AppState>, run_id: &str) -> Result<String> {
         return Ok("run already finished".into());
     }
     state.resume_run(run_id);
+    // A paused run whose tree became outdated (e.g. paused across a restart with a changed
+    // cluster) must be upgraded before the hub can place its resumed agents on the current
+    // cluster. A supervised paused run is upgraded through the operator action instead (the
+    // live supervisor adopts the upgraded planner; see refresh_agents).
+    if !is_supervised(run_id) {
+        if let Ok(hub) = sidecar::client(state).await {
+            match super::upgrade::upgrade_outdated_for_run(state, &hub, run_id).await {
+                Ok(Some(report)) => tracing::info!(
+                    run = %run_id,
+                    "resume: {}",
+                    report["message"].as_str().unwrap_or("upgraded outdated agents")
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(run = %run_id, error = %format!("{e:#}"), "resume: could not upgrade outdated agents"),
+            }
+        }
+    }
+    let run = state.db.get_run(run_id)?.unwrap_or(run);
     let target = resolve_run_target(state, &run);
     let mut msg = "resumed".to_string();
     if let Some(id) = target.as_deref() {
@@ -3272,7 +3337,31 @@ pub async fn resume_active_runs(state: &Arc<AppState>) {
         if is_supervised(&run.id) {
             continue;
         }
-        let mine: Vec<&AgentSummary> = agents
+        // A workbench restart after a cluster change (new prompts/tools/budgets) leaves the
+        // run's agents `outdated`: the hub never places or resumes them until they are
+        // upgraded. Upgrade the run's live outdated tree(s) so the run continues on the new
+        // cluster (history copied into new agents; old ones superseded; ids remapped in the
+        // workbench) instead of stalling on agents no node offers.
+        let agents_now = match super::upgrade::upgrade_outdated_for_run(state, &hub, &run.id).await {
+            Ok(Some(report)) => {
+                tracing::info!(
+                    run = %run.id,
+                    "recovery: {}",
+                    report["message"].as_str().unwrap_or("upgraded outdated agents")
+                );
+                hub.list_agents().await.unwrap_or_else(|_| agents.clone())
+            }
+            Ok(None) => agents.clone(),
+            Err(e) => {
+                let reason = format!(
+                    "workbench restarted with a changed cluster and the run's outdated agents could not be upgraded: {e:#} (workspace and transcripts are preserved; resume with a fresh planner or start a fresh run)"
+                );
+                tracing::error!(run = %run.id, "{reason}");
+                mark_interrupted(state, &run.id, &reason).await;
+                continue;
+            }
+        };
+        let mine: Vec<&AgentSummary> = agents_now
             .iter()
             .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
             .collect();
@@ -3285,7 +3374,7 @@ pub async fn resume_active_runs(state: &Arc<AppState>) {
             continue;
         }
         tracing::info!(run = %run.id, agents = mine.len(), "recovery: reattaching autonomous supervisor to live sidecar agents");
-        reconcile_after_restart(state, &run.id, &agents, &hub).await;
+        reconcile_after_restart(state, &run.id, &agents_now, &hub).await;
         if let Err(e) = start_autonomous_run(state, &run.id).await {
             let reason = format!("workbench restarted and the supervisor could not reattach: {e:#}");
             tracing::error!(run = %run.id, "{reason}");

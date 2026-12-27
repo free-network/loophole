@@ -543,6 +543,21 @@ runtime instead of the deterministic planner:
   and runs that failed on another limit (max rounds, etc.) are left alone and the API explains
   why; a run that failed on its **wall clock** is resumed by **Extend wall clock** instead (next
   bullet). The new budget is shown on the run header (`tokens used / budget`).
+- **Outdated agents are upgraded when needed.** Agent types are versioned by prompt + tools, so
+  changing prompts/tools/budgets (a workbench upgrade or a hot cluster change) makes existing
+  agents `outdated` — subagent-net never resumes or places them until they are moved onto the
+  current cluster version. The workbench upgrades the run's **current** tree (active planner +
+  its workers, and a live goals agent) automatically on restart recovery, on token/wall grants
+  for active runs and when resuming a run that has no live supervisor (e.g. paused across a
+  restart); the hub copies the whole tree's history into
+  new agents on the current cluster (new ids, budgets/tenant kept, old agents superseded), and
+  the workbench remaps the run's rows (planner id, intents, tool calls, facts, approvals, events,
+  code artifacts) to the new ids so the run continues seamlessly. A manual **Upgrade agents**
+  button in the run Overview's Agent tree header (shown on active runs whose current tree is
+  outdated, with amber `outdated` pills on those agents) calls `POST /api/runs/:id/upgrade` for
+  hot changes. Historical agents from earlier attempts keep an `outdated` pill as history but are
+  never upgraded; a tree cancelled by a failed/stopped run cannot be revived by an upgrade, so a
+  resumed failed run still starts with a fresh planner.
 - **Extend wall clock.** When a run stops with `wall-clock budget exhausted (Ns > Ms)`, the run
   error banner carries an **Extend wall clock** button (and the run header has one for active
   runs with a finite wall-clock budget). The modal offers presets **+1h / +2h / +4h** or a custom

@@ -109,6 +109,7 @@ pub fn router(state: App) -> Router {
         .route("/api/runs/{id}/steer", post(steer_run))
         .route("/api/runs/{id}/tokens", post(add_run_tokens))
         .route("/api/runs/{id}/wall", post(extend_run_wall))
+        .route("/api/runs/{id}/upgrade", post(upgrade_run_agents))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/transcript", get(run_transcript))
         .route("/api/runs/{id}/goals", get(run_goals).post(add_run_goal))
@@ -1709,6 +1710,35 @@ async fn extend_run_wall(
         }
     }
     let value = crate::subnet::grant_run_wall(&state, &id, secs).await?;
+    Ok(Json(value))
+}
+
+/// `POST /api/runs/:id/upgrade` — upgrade the run's outdated agent tree(s) onto the current
+/// cluster version: the hub copies the root's and its workers' history into new agents on the
+/// current prompts/tools (old agents superseded; ids remapped across the workbench rows), so an
+/// active run continues on the new cluster instead of being stuck on agents no node offers.
+/// Only active runs; a failed/finished run has no live tree to move (resuming a failed run
+/// starts a fresh planner).
+async fn upgrade_run_agents(
+    State(state): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let run = state
+        .db
+        .get_run(&id)?
+        .ok_or_else(|| ApiError::not_found(format!("unknown run {id}")))?;
+    if run.kind != RunKind::Autonomous {
+        return Err(ApiError::bad(format!(
+            "run {id} is not an autonomous run; only autonomous runs have an agent tree to upgrade"
+        )));
+    }
+    if run.status.is_terminal() {
+        return Err(ApiError::bad(format!(
+            "run {id} has finished (status={}); outdated agents are only upgraded for active runs (resuming a failed run starts a fresh planner)",
+            run.status.as_str()
+        )));
+    }
+    let value = crate::subnet::upgrade_run_agents(&state, &id).await?;
     Ok(Json(value))
 }
 
