@@ -2089,3 +2089,185 @@ transcript on the right).
   new release binary (see §21.5): the live freetunes run page now shows the named sessions side
   panel (`Goals`, `Planner`, `Planner 2`, `Planner 3`, `Worker 1`–`Worker 8`, `Reverse 1`,
   `Reverse 2`) with the current planner default.
+
+## 21. Follow-up (same day): restore the missing freetunes findings (FT-02/FT-03/FT-04) and harden the oracle pipeline so good findings are not buried
+
+User: "there are more than FT-01 freetunes issues but i only see the finding FT-01 not FT-02 etc
+can you fix that?" and "also update the related code/skills to make sure the freetunes issue does
+not reoccur (by that i mean good findings being buried due to oracle script problems)". A
+transcript side-panel UI + named agents were requested in the same turn (§20).
+
+### 21.1 What actually buried the findings
+
+The FT-02 (labels squatting), FT-03 (directory takeover) and FT-04 (reports flooding) issues had
+been analysed in `run_d85d4081b3ec`, but produced **no confirmed findings** because of four
+oracle-script/target problems, none of which was "the issue is not real":
+
+1. **The run's pinned target testnet died.** After the 09:31 workbench restart the old primary
+   `tn_a16cfd66147f` was stopped; the run was pinned to it, its oracle vector runs failed with
+   `target testnet 'tn_a16cfd66147f' is not running (status stopped)` / WS handshake errors, and
+   the agents had no way to re-pin the run or restart the testnet. The goals were abandoned as
+   "BLOCKED by lab infrastructure".
+2. **FT-02/FT-03 oracle scripts could not find their WASM in a vector-run sandbox.** A vector-run
+   sandbox gets a fresh, empty `/workspace`; the scripts looked in `/workspace/target/ui/src/…`
+   (the run workspace) and aborted with `oracle aborted: RuntimeError('could not locate
+   labels.wasm …')`. Those aborts were written as `proven:false` and recorded as completed runs
+   with "0 proven finding(s)" — indistinguishable from a real negative result.
+3. **FT-03's successful verdict was rejected over schema.** The oracle proved the issue and wrote
+   `proven:true`, but `observations` was an object instead of an array of strings; the workbench
+   rejected the whole verdict (`verdict field 'observations' must be an array of strings`) and
+   recorded a failed run with no finding — a good finding discarded over a cosmetic field type.
+4. **FT-04 had no oracle at all.** The reports oracle was never authored (the reverse worker hit
+   its token limit after reconstructing the ante proof format); `custom.ft04-reports-evict` did
+   not exist. On top of that, the reports contract's `State` uses `#[serde(default)]`, so a delta
+   sent as a bare map silently deserializes as an empty State and `update_state` succeeds as a
+   no-op — an oracle bug that looks like a passing update.
+
+### 21.2 The findings are now confirmed and visible
+
+All four freetunes findings now exist on the live workbench (`GET /api/findings`; Findings page
+shows FT-01, FT-02, FT-03, FT-04, all `confirmed`, high severity):
+
+| Finding | Vector | Run | Result |
+|---|---|---|---|
+| **FT-01** comments `ts=u64::MAX` flood evicts honest comments/owner removals | `custom.ft01-comments-evict` (existing; `comments.wasm` resource added for self-containment) | `run_d85d4081b3ec` (`finding_8665d7dc3a60`), `run_75c47ff89232` (`finding_12ee8887302a`) | confirmed high (unchanged) |
+| **FT-02** labels: permanent name squatting by any self-minted persona | `custom.ft02-labels-squat` (+ `labels.wasm` resource) | `run_504d46b65ee6` on live primary `tn_0d0d87b70f39` | `proven=true` in **7.1 s**; finding `FT-02` confirmed high/high |
+| **FT-03** directory: arbitrary instance-id listing takeover + 500-entry prune eviction | `custom.ft03-directory-takeover` (+ `directory.wasm` resource; verdict `observations` fixed to an array of strings, raw obs moved to `details.observations`) | `run_bea41609e88d` on `tn_0d0d87b70f39` | `proven=true` in **25.2 s**; finding `FT-03` confirmed high/high |
+| **FT-04** reports: arbitrary-target reports + 2000-entry `ts=u64::MAX` prune eviction | `custom.ft04-reports-evict` (new; `reports.wasm`, `ante.js`, `grind2.js`, `reports_node.js` resources; 900 s timeout) | `run_fc3e67b71ef5` (first proven: `run_d2e46d3168cd`; finding `FT-04` reused, updated) | `proven=true`; **26/26 checks**; finding `FT-04` confirmed high/high; sandbox **17.1 s** / wall ~22.5 s |
+
+- **FT-02/FT-03 method:** attached the contract WASM to each vector as a `/vector` resource (the
+  oracles PUT their own contract, so no pre-deployed instance / `asset_import` was needed) and
+  ran them on the running primary testnet via `POST /api/vectors/:id/run {"testnet_id":
+  "tn_0d0d87b70f39"}`. FT-02: 18-bit PoW claims, honest re-claim ignored at any ts, squatter
+  `removed` never frees the name, peer readback identical, negative controls (bad PoW, tampered
+  sig, foreign owner). FT-03: honest-listing overwrite at `ts=u64::MAX`, arbitrary/third-party
+  ids, 500-entry eviction on gateway + peer, 17-bit PoW / tampered sig / stale ts / non-admin
+  blocklist rejected, admin blocklist enforced.
+- **FT-04 method (new oracle, `custom.ft04-reports-evict`, script 58,205 B sha256 `9e7106…`,
+  timeout 900 s):** PUT `reports.wasm` (empty parameters, canonical instance `5LW4BkZ…`), two
+  honest reports stored byte-identical, arbitrary target `NoSuchRelease` stored without any
+  directory instance existing, first-writer-wins (a valid second report on the same key ignored),
+  then **2000 attacker reports at `ts=u64::MAX`** (one self-generated ed25519 ante identity, 2000
+  unique arbitrary targets `a000..a999`/`b000..b999`, track 0, all with valid 18-bit blake3 ante
+  proofs; 16-worker unrolled grinder; two 1000-report deltas of ~910 KB each) fill
+  `MAX_REPORTS=2000` and evict H1/H2/A1/F1 from the gateway state; honest re-submission is
+  accepted by `update_state` without error but pruned in the same update (state sha identical,
+  keys absent); all 2000 stored reports re-verified as valid ante proofs; peer readback identical
+  on attempt 1; **14 negative controls** each rejected with state unchanged (bad PoW 2 bits,
+  tampered signature, proof for another report, `proof.identity_vk != r.a`, empty / 65-char /
+  non-alnum target, track 50/254, unknown kind, note 301 chars/newline, contact 101 chars,
+  `other` with empty note). Source nuance recorded: `check_report` does not compare `proof.ts` to
+  `r.ts` (the oracle sets them equal anyway; the purpose commits to `r.ts`).
+- The reports-oracle work also produced the reconstruction (facts `fact_1631cacb28cf`,
+  `fact_9e39823b8d4f`): purpose `freetunes:report:v1:` + hex(blake3(`ftr1\n…`)), CBOR `AnteProof`
+  `{identity_vk, purpose, nonce, ts, signature}`, challenge `ante:pow-challenge:v1` + lengths,
+  18-bit leading-zero digest, ed25519 over `ante:proof-signature:v1` + lengths; helpers bundled
+  as vector resources (`ante.js` pure-JS blake3/CBOR/proof, `grind2.js`, `reports_node.js`).
+  Lab side effects on the (now stopped) primary `tn_0d0d87b70f39`: canonical reports instance
+  `5LW4…` holds the 2000 attacker reports (the demonstrated eviction), plus fresh-params
+  instances `B7qy…` (2000) and `BrkZ…` (empty); the oracle auto-falls back to a fresh-params
+  instance when the canonical one is polluted (reports ignores params).
+
+### 21.3 Code hardening: an oracle problem must never look like a negative result
+
+- **Verdict parser leniency** (`src/custom_vectors.rs::parse_result_json`): a proven verdict is
+  kept even if the script's JSON is cosmetically off — `observations`/`facts`/`exploit_steps`
+  accept a string or object (coerced to strings, objects flattened to `key: value`), `proven`
+  accepts `"true"`/`"false"`, invalid `severity`/`confidence` fall back to defaults, malformed
+  evidence items are skipped (unknown kinds stored as `note`, missing label skipped, oversized
+  items truncated, too many items capped) and `details` non-object/oversize is wrapped/truncated.
+  Every coercion is visible as a `verdict note: …` observation and in `details.verdict_notes`.
+  Only invalid JSON, a non-object verdict, or a missing/non-boolean `proven` remain hard errors
+  (with the verdict keys in the message).
+- **Aborted oracles are errors, not `proven=false`** (`oracle_abort_reason`, `run_custom_vector`):
+  an explicit `"aborted": true`/string or `"error"` (top level or in `details`), or legacy
+  markers (`oracle aborted`, `oracle errored`, `could not locate`, `could not fetch`, `no testnet
+  ports`, `handshake not finished`, `is not running (status`, `connection refused`, traceback /
+  `RuntimeError(`), make the oracle run **fail** with
+  `oracle '…' aborted before reaching a verdict: <reason> — this is NOT a negative result (the
+  hypothesis was not tested)…`; the intent is `failed`, the run summary/fact carry the reason,
+  `vector_run` returns a tool **error** and `POST /api/vectors/:id/run` errors. A genuine negative
+  (`proven=false` with observations, no abort markers) stays a completed run.
+- **Script linting before running** (`oracle_script_warnings`): `/workspace/...` references
+  (not mounted in vector runs) and `.wasm` names not bundled as resources; returned as
+  `warnings` by `vector_validate` (with an explanatory note) and by `vector_create`/
+  `vector_update` replies.
+- **Protocol/tool docs**: `RESULT_PROTOCOL_DOC` and the `vector_run` description now state the
+  fresh `/workspace` + `/vector` resources rule, the `aborted: true` contract and the
+  "tool error = not a negative result; fix and re-run" rule.
+- **`POST /api/runs/:id/retarget {testnet_id}`** (`src/server/mod.rs::retarget_run`): operator
+  re-pin of an active (incl. paused) run to a running lab testnet when its pinned one is stopped
+  (the dead-testnet blocker): updates `run.target_testnet_id`, clears a target instance that
+  belongs to another testnet, emits a `run` SSE `retargeted` event and records a planner `note`
+  with re-provisioning guidance; rejects unknown/non-running testnets, empty id and terminal
+  runs. Verified in the real-backend E2E (§20.3: 17/17 incl. pause→retarget→note + 400/404
+  checks) and used on the live FH run during deploy (§21.5).
+- **Wall-grant re-anchor** (`grant_run_wall`): a slow resume (`ensure_supervisor_started` can
+  take seconds under load) used to shrink the "full extension as headroom from now"; the cap is
+  now re-anchored after the supervisor is up (only raises). Fixed the flaky
+  `grant_wall_resumes_a_wall_clock_failed_run` (`new_max=3603` vs `elapsed=18`); it now passes.
+- **Tests:** `custom_vectors` parser/abort/warning tests (9 passed + 1 ignored), `vector_`
+  tests (14 passed + 1 ignored), `agent_display_names_are_assigned_per_role_and_backfilled`,
+  remap/upgrade tests, and the full suite: **261 passed; 0 failed; 12 ignored** (273 tests,
+  183.34 s; `/tmp/full-tests-final2.log`). (One full-suite run before the re-anchor fix failed
+  only `grant_wall_resumes_a_wall_clock_failed_run` for the timing reason above.)
+
+### 21.4 Skills, prompts and docs updated so it does not recur
+
+- `skills/target-provisioning/SKILL.md` + `resources/vector-template.py`: fresh/empty vector
+  `/workspace`; **bundle the target WASM/fixtures as `/vector` resources** (or fetch them);
+  `vector_validate` warnings; check the pinned testnet is running; **aborted ≠ not proven** (use
+  `"aborted": true`; aborts are tool errors; fix/re-run or record an infra blocker with resume
+  steps); genuine negatives include observations; include negative controls + gateway/peer
+  readback; persist vectors/resources early; record reusable recipes. The template's exception
+  handler now sets `aborted: true`/`error`; `observations` are strings.
+- `skills/agent-toolbox/SKILL.md` and `skills/freenet-vector-catalog/SKILL.md`: same oracle
+  pitfalls (fresh `/workspace`/bundled WASM, testnet check, abort semantics, forgiving schema,
+  non-vacuous proofs, persist early) and the `vector_run` error semantics.
+- `prompts/agent/worker.md`, `reverse.md`, `planner.md`: oracle-run rules — verify the pinned
+  testnet is running; bundle WASM resources; an aborted oracle is not a negative result (fix &
+  re-run; infra blocker → resume steps for the operator, never "not vulnerable"/abandoned while
+  the oracle never ran); persist work early; reuse proven vectors/findings before re-authoring.
+- **New bundled skill `skills/freetunes-target-playbook/SKILL.md`** (33 bundled skills now):
+  target map + WASM hashes, assets and params for comments/labels/directory/reports, the proven
+  FT-01..FT-04 oracle vectors (resources, codes, findings, runs), how to run them
+  (`vector_run`/`POST /api/vectors/:id/run`), the ante proof format, the `{"reports": …}` State
+  envelope / silent no-op trap, stopped-testnet re-pin recovery, and the other pitfalls above;
+  `docs/SKILLS.md` index + counts updated.
+- `docs/API.md` (custom-vector semantics, leniency/abort rules, `retarget` endpoint/row),
+  `README.md` (oracle hardening + retarget + sessions/names; 33 skills), `docs/UI.md` (sessions
+  side panel + names; §20).
+
+### 21.5 Deployment and live verification
+
+- Committed and pushed `8f6e2cc` (code, tests, skills, prompts, docs, report §20); release binary
+  rebuilt at 12:13 (33.56 MB). Live DBs backed up first: `/tmp/loophole-backup-pre-deploy.db`,
+  `/tmp/hub-backup-pre-deploy.db`. The old server (PID 404171, 10:31 binary) needed SIGKILL after
+  20 s on SIGTERM; the new server (PID 515647) started at 12:14:03 CET, terminated the orphaned
+  old sidecar, and is at **cluster v6** (hash `a72cbed8…`, new prompts), sidecar PID 515828 port
+  40521, new primary testnet **`tn_aad614caa015`** (3 nodes, root `20261227-111405`); previous
+  testnets stopped. On boot the recovery log shows
+  `recovery: upgraded 1 agent tree (3 agents) to the current cluster version; history preserved
+  run=run_3424bfdbf24b` and `reattaching autonomous supervisor … agents=12` — the new
+  restart-recovery auto-upgrade worked live on the paused FH run.
+- **Agent names backfilled live:** `run_d85d4081b3ec` now has `Goals`, `Planner`, `Planner 2`,
+  `Planner 3`, `Worker 1`–`Worker 8`, `Reverse 1`, `Reverse 2`; the FH run's current tree was
+  upgraded to `Planner 4` + `Worker 3` + `Reverse 5` (old agents superseded by `a71be375`).
+- **Retargeted the paused FH run** (`run_3424bfdbf24b`) from dead `tn_a16cfd66147f` to the new
+  primary `tn_aad614caa015` via `POST /api/runs/run_3424bfdbf24b/retarget` (200; note recorded
+  under `Planner 4`; run still paused at 42,652,984/50,058,666 tokens — the operator can resume it
+  when ready; its FH instances were only on the dead testnet and need re-importing on the new
+  primary).
+- **Live UI verification (7/7 passed, 0 console/page errors, `/tmp/live-deploy-verify.js`):**
+  - freetunes run page → Transcript: 14 named sessions in PLANNER (Planner, Planner 2, Planner 3
+    `CURRENT`), GOALS, WORKERS (Worker 1–8), REVERSE (Reverse 1, Reverse 2); default session
+    **Planner 3** (current planner `a6598aae`) with 200 messages / 85 tool calls loaded; clicking
+    historical Planner 2 loads its transcript (10 messages); screenshot `/tmp/live-run-sessions.png`.
+  - Findings page lists **FT-01, FT-02, FT-03, FT-04** (all confirmed, high); screenshot
+    `/tmp/live-findings-ft.png`.
+  - FH run page: **paused**, current session `Planner 4` (71 messages / 44 tool calls) with the
+    "run target testnet re-pinned by the operator …" note visible; screenshot
+    `/tmp/live-fh-paused.png`.
+- Notes: the old primary `tn_0d0d87b70f39` is stopped, so its FT-02/03/04 evidence/testnet links
+  refer to a stopped cluster (findings/evidence persist); FT-04's lab side effects are recorded
+  above; the new primary is empty and ready for new runs/vectors.
