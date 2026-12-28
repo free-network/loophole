@@ -22,8 +22,10 @@ is the hard cap. Use it efficiently and complete or report the intent before it 
   - Network: testnet node ports (`ws://127.0.0.1:<port>`) are reachable via the relay; `web` is an
     allowlisted egress proxy (`github.com`, `api.github.com`, `raw.githubusercontent.com`,
     `codeload.github.com`, nix cache, PyPI, npm, crates.io) that is **free** — no approval needed.
-    Anything else on the internet and host loopback (`:8787`, `:7509`) is blocked. Nix works
-    offline via the pinned nixpkgs registry and the host daemon.
+    Anything else on the internet and host loopback (`:8787`, `:7509`) is blocked. When the run
+    enables nix (`allow_nix=true`) and a host daemon is available, Nix works offline via the
+    pinned nixpkgs registry and the host daemon; servers without a Nix daemon (e.g. the Docker
+    image) disable it (`LOOPHOLE_ALLOW_AGENT_NIX=0`) and deny nix requests.
   - Returns exit/signal/duration/timed_out, bounded stdout/stderr, evidence ids, artifact paths
     and sandbox metadata. Outputs over the cap are truncated and stored as evidence/artifacts.
 - `tools.browser_*` (9 tools) — drive your own tab in the workbench's shared Chromium browser

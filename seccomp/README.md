@@ -1,138 +1,109 @@
 # Seccomp profile for bubblewrap in the Nix-built Docker image
 
-`seccomp/loophole-bwrap.json` is a Docker seccomp profile that lets the non-setuid
-nixpkgs `bubblewrap` create its sandbox inside the Nix-built Loophole container.
-Use it **together with `--security-opt systempaths=unconfined`**:
+`seccomp/loophole-bwrap.json` is a Docker seccomp profile that lets the non-setuid nixpkgs
+`bubblewrap` create its sandbox inside the Nix-built Loophole container. Normal sandboxes need
+**only the profile**:
 
 ```console
 docker run --rm \
   --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-  --security-opt systempaths=unconfined \
   -p 8787:8787 -v loophole-data:/data \
   freenet-loophole:latest
 ```
 
-**Both options are required; neither works alone.** Do **not** add
-`--cap-add SYS_ADMIN`, `--privileged`, `--device` or `--sysctl` — none are
-needed, and `--cap-add SYS_ADMIN` does not fix the problem anyway (see the
-matrix below).
+**No `--cap-add`, `--privileged`, `--device`, `--sysctl` or `--security-opt systempaths=unconfined`
+is needed for normal sandboxes.** (`systempaths=unconfined` is only needed for `allow_nix`
+sandboxes, which mount `/proc`; see §3. The image disables agent `nix` by default, so normal
+sandboxes — including the Docker image — never mount `/proc`.)
 
-This was verified on NixOS with Docker 29.10.1 (moby), Linux 6.18.67, using the
-nixpkgs `bubblewrap` shipped by this repo's Nix image (0.13.1) and, for
-comparison, the host's 0.12.0. The repo's `nix build .#dockerImage` archive was
-loaded and tested as well: under the two flags above, the workbench's own
-`freenet-loophole sandbox check` reports `{"ok": true}` with all nine checks
-passing and the workbench starts and serves `/api/health` (§7.1). The full
-`dockerImage` + NixOS test wiring lives in `nix/tests/docker-sandbox.nix`; this
-file documents the flags, the reasons and the evidence.
+This was verified on NixOS with Docker 29.10.1 (moby), Linux 6.18.67, using the nixpkgs
+`bubblewrap` 0.13.1 shipped by this repo's Nix image and the repo toolbox
+(`/nix/store/2csgnhm…-loophole-toolbox`). The full `dockerImage` + NixOS test wiring lives in
+`nix/tests/docker-sandbox.nix`; this file documents the flags, the reasons and the evidence.
 
 ---
 
 ## 1. What fails with Docker's default seccomp
 
 nixpkgs `bubblewrap` is **not setuid**. With the sandbox argv built by
-`src/sandbox/exec.rs` (`--unshare-all`, bind mounts, `--proc`, `--dev`, …) it
-creates a user namespace and gets `CAP_SYS_ADMIN` inside that new namespace for
-the mount setup.
+`src/sandbox/exec.rs` (`--unshare-all`, bind mounts, `--dev`, …) it creates a user namespace and
+gets `CAP_SYS_ADMIN` inside that new namespace for the mount setup.
 
 Docker 29's default seccomp profile is **capability-aware** (the `includes.caps` /
-`excludes.caps` rules in `moby/profiles`). A default container has no
-`CAP_SYS_ADMIN`, so the effective profile:
+`excludes.caps` rules in `moby/profiles`). A default container has no `CAP_SYS_ADMIN`, so the
+effective profile:
 
 - blocks `clone(2)` with namespace flags (the `clone` masked rule only allows
   `(flags & 0x7E020000) == 0`), and makes `clone3` return `ENOSYS`;
-- drops the `CAP_SYS_ADMIN`-gated rules for `unshare`, `mount`, `umount`,
-  `umount2`, `setns`, `mount_setattr`, `move_mount`, `open_tree`, …;
-- never allows `pivot_root` (it is not in the allowlist at all, even with
-  `CAP_SYS_ADMIN`).
+- drops the `CAP_SYS_ADMIN`-gated rules for `unshare`, `mount`, `umount`, `umount2`, `setns`,
+  `mount_setattr`, `move_mount`, `open_tree`, …;
+- never allows `pivot_root` (it is not in the allowlist at all, even with `CAP_SYS_ADMIN`).
 
-So the first failure is `bwrap: No permissions to create a new namespace …`;
-adding `--cap-add SYS_ADMIN` only moves the failure to
-`bwrap: pivot_root: Operation not permitted`.
+So the first failure is `bwrap: No permissions to create a new namespace …`; adding
+`--cap-add SYS_ADMIN` only moves the failure to `bwrap: pivot_root: Operation not permitted`.
 
-`bubblewrap` 0.13.x (the version in this repo's nixpkgs) additionally applies
-recursive bind-mount attributes with **`mount_setattr(2)`** instead of remounting
-via `mount(2)`. That syscall is also in Docker's `CAP_SYS_ADMIN`-gated group, so
-the profile must allow it as well; without it 0.13.1 fails with
-`mount_setattr() failed at "/newroot": Operation not permitted`.
+`bubblewrap` 0.13.x (the version in this repo's nixpkgs/image) additionally applies recursive
+bind-mount attributes with **`mount_setattr(2)`** instead of remounting via `mount(2)`. That syscall
+is also in Docker's `CAP_SYS_ADMIN`-gated group, so the profile must allow it as well; without it
+0.13.1 fails with `mount_setattr() failed at "/newroot": Operation not permitted`.
 
-Because bwrap creates its own user namespace, kernel permission checks for
-mount/pivot_root are satisfied there; **seccomp filters are checked
-independently of capabilities**, so the syscalls must be explicitly allowlisted.
+Because bwrap creates its own user namespace, kernel permission checks for mount/pivot_root are
+satisfied there; **seccomp filters are checked independently of capabilities**, so the syscalls
+must be explicitly allowlisted.
 
-## 2. Why `--security-opt systempaths=unconfined` is also required
+## 2. `/proc` and `--security-opt systempaths=unconfined`
 
-Docker's default OCI spec creates **masked / read-only child mounts** under
-`/proc` and `/sys`:
-
-- masked (tmpfs): `/proc/acpi`, `/proc/asound`, `/proc/interrupts`,
-  `/proc/kcore`, `/proc/keys`, `/proc/scsi`, `/proc/timer_list`,
-  `/sys/firmware`, `/sys/devices/virtual/powercap` (plus `/proc/bus`,
-  `/proc/fs`, `/proc/irq`, `/proc/sys`, `/proc/sysrq-trigger` are read-only
-  bind mounts).
-
-`bubblewrap` always recursively bind-mounts the parent `/proc` into its staging
-root (`bubblewrap.c`: *"Bind-mount proc so /proc/self/fd/N paths work for
-fd-based mount() calls"*) and then mounts a fresh procfs for `--proc /proc` in
-its new user/mount/PID namespace.
-
-Recent kernels (including the tested 6.18.67) mark procfs as
-`FS_USERNS_MOUNT_RESTRICTED` (`fs/proc/root.c`). Mounting a fresh procfs from a
-non-initial user namespace is
-rejected with `EPERM` when the existing visible proc mount has child mounts that
-would be revealed (`mount_too_revealing()` / `mnt_already_visible()` in
-`fs/namespace.c`); the masked/read-only mounts inherited into bwrap's
-less-privileged mount namespace are locked and cover non-empty directories. The
-result is:
+Normal `sandbox_exec` sandboxes do **not** mount `/proc`: `build_bwrap_args` emits `--proc /proc`
+only when the run enables agent `nix` (`allow_nix: true`), because the `nix` client reads
+`/proc/self/exe`. Docker's default OCI spec creates masked/read-only child mounts under `/proc`
+and `/sys`; mounting a **fresh procfs** from a non-initial user namespace is rejected by the
+kernel's `mount_too_revealing()` check when those locked child mounts would be revealed. With
+`--proc /proc` this produces:
 
 ```text
 bwrap: Can't mount proc on /proc: Operation not permitted
 ```
 
-This is a kernel/mount-namespace check, **not** a seccomp or capability check.
-It is independent of the profile:
+That check is independent of seccomp/capabilities. `--security-opt systempaths=unconfined` (a
+Docker **CLI** option that sets `HostConfig.MaskedPaths=[]`/`ReadonlyPaths=[]`) is required **only
+when `/proc` is mounted**. Without `--proc /proc`, the seccomp profile alone is sufficient
+(verified: profile-only passes; profile-only + `--proc` fails; profile + `systempaths=unconfined`
++ `--proc` passes). See §7 for the matrix.
 
-- `--security-opt seccomp=unconfined --cap-add SYS_ADMIN --security-opt apparmor=unconfined`
-  still fails at the proc mount;
-- `--privileged` works only because it drops the masked/read-only paths (and
-  everything else);
-- `--security-opt systempaths=unconfined` removes the masked/read-only paths and
-  makes the proc mount succeed.
+Consequences:
 
-`systempaths=unconfined` is a **client-side** Docker CLI option for
-`docker run`/`docker create` (`parseSystemPaths` in `docker/cli`
-`cli/command/container/opts.go`): it sets `HostConfig.MaskedPaths = []` and
-`HostConfig.ReadonlyPaths = []`. It is not a seccomp feature and cannot be
-expressed by the seccomp JSON. Hence the profile cannot replace it, and
-`systempaths=unconfined` alone leaves the namespace/mount syscalls blocked.
+- **Docker image / CapRover / Swarm:** the image sets `LOOPHOLE_ALLOW_AGENT_NIX=0`; normal
+  sandboxes have no `/proc`, so the seccomp profile alone works — including via the Swarm Service
+  Update Override (§5), where `systempaths=unconfined` is not available.
+- **Hosts with a Nix daemon:** `allow_nix: true` sandboxes still mount `/proc` (needed by nix) and
+  `--bind /nix /nix` + the daemon socket. When the workbench itself runs directly on the host (the
+  NixOS module), Docker's masked paths do not exist, so this works with the profile alone. If you
+  run such a workbench inside Docker, add `--security-opt systempaths=unconfined`.
+
+Docker image details: the container has no `/nix/var/nix` (no daemon socket, no store DB), so
+`nix eval/build` cannot work in the image even with `/proc`; `allow_nix: true` requests are rejected
+with a clear error. `nix --version` works when `/proc` is mounted, but `nix store ping` fails with
+`cannot connect to socket at '/nix/var/nix/daemon-socket/socket'`.
 
 ## 3. What the profile contains
 
-`seccomp/loophole-bwrap.json` is an allowlist profile (default action
-`SCMP_ACT_ERRNO`, errno `EPERM`), derived from Docker's default seccomp profile
-as shipped in **moby v27.5.1** (`profiles/seccomp/default.json`), with the
-default `defaultAction`, `defaultErrnoRet`, `archMap`, socket/personality rules
-and `includes`/`excludes` capability filtering preserved.
-
-The v27.5.1 base is a subset of Docker 29.10.1's default base syscall list
-(Docker 29 adds `getxattrat`, `listmount`, `listxattrat`, `mseal`,
-`removexattrat`, `setxattrat`, `statmount`, `uretprobe` — none are needed by
-bwrap or the toolbox), and the `archMap` + `includes`/`excludes` format has been
-understood by Docker since at least 20.10, so the profile also loads on older
-Docker versions used by CapRover hosts. It was verified with Docker 29.10.1.
+`seccomp/loophole-bwrap.json` is an allowlist profile (default action `SCMP_ACT_ERRNO`, errno
+`EPERM`), derived from Docker's default seccomp profile as shipped in **moby v27.5.1**
+(`profiles/seccomp/default.json`), with `defaultAction`, `defaultErrnoRet`, `archMap`,
+socket/personality rules and `includes`/`excludes` capability filtering preserved.
 
 Added unconditional `SCMP_ACT_ALLOW` rules:
 
 | Syscall(s) | Why |
 | --- | --- |
 | `clone` | bwrap creates its namespaces with `clone(CLONE_NEWUSER\|CLONE_NEWNS\|CLONE_NEWPID\|CLONE_NEWIPC\|CLONE_NEWUTS\|CLONE_NEWNET\|CLONE_NEWCGROUP\|SIGCHLD)`. Docker's default only allows non-namespace `clone` without `CAP_SYS_ADMIN`. |
-| `mount`, `umount`, `umount2` | bwrap mounts the read-only rootfs, tmpfs, proc and dev inside its mount namespace and unmounts the old root. |
-| `mount_setattr` | bwrap ≥ 0.13 (nixpkgs bubblewrap **0.13.1** in this repo's image) applies recursive read-only/nosuid/nodev bind-mount attributes with `mount_setattr(2)`. Not needed by 0.12.0, required by 0.13.1. |
+| `mount`, `umount`, `umount2` | bwrap mounts the read-only rootfs, tmpfs, dev and (for `allow_nix`) proc inside its mount namespace and unmounts the old root. |
+| `mount_setattr` | bwrap ≥ 0.13 (nixpkgs bubblewrap **0.13.1** in this repo's image) applies recursive read-only/nosuid/nodev bind-mount attributes with `mount_setattr(2)`. Not needed by 0.12.0; required by 0.13.1. |
 | `pivot_root` | bwrap switches into the assembled sandbox root with `pivot_root(2)`. Never allowed by Docker's default profile. |
 | `unshare` | bwrap has `unshare(CLONE_NEWUSER)` / `unshare(CLONE_NEWPID)` code paths; not exercised by the current `--unshare-all` argv. Included for robustness. |
 | `setns` | bwrap uses `setns(2)` only with `--userns` / `--pidns`; not exercised by the current argv. Included for robustness. |
 
-Empirically required by the current sandbox argv (removing any one fails):
+Empirically required by the current argv (removing any one fails):
 
 | Rule removed | Failure |
 | --- | --- |
@@ -142,355 +113,226 @@ Empirically required by the current sandbox argv (removing any one fails):
 | `pivot_root` | `bwrap: pivot_root: Operation not permitted` |
 | `mount_setattr` (0.13.1 only) | `bwrap: Can't bind mount / on /: mount_setattr() failed at "/newroot": Operation not permitted` |
 
-`clone3` is intentionally left at Docker's default (`ENOSYS` without
-`CAP_SYS_ADMIN`); bwrap 0.12/0.13 uses `clone(2)`, and glibc falls back to
-`clone(2)` on `ENOSYS`. The profile does not add any Linux capabilities and does
-not make Docker's capability-gated rules unconditional (for example `bpf`,
-`perf_event_open`, `kallsyms`-style syscalls stay gated; `chroot` stays gated on
-`CAP_SYS_CHROOT`, which default Docker containers have).
+`clone3` is intentionally left at Docker's default (`ENOSYS` without `CAP_SYS_ADMIN`); bwrap
+0.12/0.13 uses `clone(2)`, and glibc falls back to `clone(2)` on `ENOSYS`. The profile does not add
+Linux capabilities and does not make Docker's capability-gated rules unconditional.
 
 ## 4. Exact flags and host requirements
 
 ```console
 docker run --rm \
   --security-opt seccomp=/etc/loophole/seccomp.json \
-  --security-opt systempaths=unconfined \
   -p 8787:8787 -v loophole-data:/data \
   freenet-loophole:latest
 ```
 
-- **`--cap-add` / `--privileged` / `--device`: not needed.** The default Docker
-  capability set is sufficient; bwrap gets `CAP_SYS_ADMIN` in its own user
-  namespace. Adding `--cap-add SYS_ADMIN` is not a substitute for the profile
-  (`pivot_root` still fails) and is not a substitute for
-  `systempaths=unconfined` (`proc` mount still fails).
-- **`--sysctl`: not needed.** The `kernel.unprivileged_userns_clone` mentioned in
-  bubblewrap's error text is a Debian/Ubuntu sysctl; it does not exist on
-  current NixOS kernels. NixOS allows unprivileged user namespaces by default
-  (`security.allowUserNamespaces = true`, `user.max_user_namespaces > 0`).
-  On older Debian/Ubuntu hosts ensure `kernel.unprivileged_userns_clone=1`; on
-  Ubuntu 24.04+ also check `kernel.apparmor_restrict_unprivileged_userns`.
-- **AppArmor hosts (typical Ubuntu/Debian CapRover VPS):** Docker's
-  `docker-default` AppArmor profile contains `deny mount,`, so bwrap cannot
-  mount anything. Add `--security-opt apparmor=unconfined` there. On NixOS
-  AppArmor is not enabled by default (`docker info` Security Options shows only
-  `seccomp` and `cgroupns`), so neither the NixOS host nor the NixOS test VM
-  needs it.
-- **No daemon configuration is required:** no `daemon.json` change and no
-  daemon-level userns-remap / `--userns` configuration. The host kernel must
-  permit unprivileged user namespaces.
-- **Profile path:** for `docker run`/`docker create` (and Compose), the Docker
-  **CLI** reads the profile file from the path given to `seccomp=`, compacts the
-  JSON and sends the content to the daemon. The path therefore has to exist
-  where the CLI runs (in the NixOS test: inside the VM, where the test installs
-  it at `/etc/loophole/seccomp.json`). For Swarm services see §5 (the profile is
-  sent inline).
-- **Docker Compose:** Compose 5.8.1 accepts both entries and applies them the
-  same way (verified with the profile + bwrap 0.13.1):
+- **`--cap-add` / `--privileged` / `--device` / `--sysctl`: not needed.** bwrap gets
+  `CAP_SYS_ADMIN` in its own user namespace. Adding `--cap-add SYS_ADMIN` is not a substitute for
+  the profile (`pivot_root` still fails) and is not a substitute for `systempaths=unconfined` when
+  `/proc` is mounted (`proc` mount still fails).
+- **`--security-opt systempaths=unconfined`: only for `allow_nix` sandboxes that mount `/proc`.**
+  Normal sandboxes (and the Docker image, which disables agent nix) do not need it. It is parsed
+  by the Docker CLI (`docker run`/`docker create`) and cannot be set on Docker Swarm services.
+- **AppArmor hosts (typical Ubuntu/Debian CapRover VPS):** Docker's `docker-default` AppArmor
+  profile contains `deny mount,`, so bwrap cannot mount anything. Add
+  `--security-opt apparmor=unconfined` there (Swarm: `Privileges.AppArmor.Mode=disabled`). On
+  NixOS AppArmor is not enabled by default (`docker info` Security Options shows only `seccomp`
+  and `cgroupns`), so neither the NixOS host nor the NixOS test VM needs it.
+- **Verified on:** Docker 29.10.1 on NixOS (Linux 6.18.67), and the NixOS test VM (Docker 29.10.2,
+  NixOS test kernel). The profile base (moby v27.5.1) is understood by Docker ≥ 20.10; the Swarm
+  seccomp override needs Docker ≥ 25 / CapRover ≥ 1.14.1.
+- **Profile path:** for `docker run`/`docker create` (and Compose), the Docker **CLI** reads the
+  profile file from the path given to `seccomp=`, compacts the JSON and sends the content to the
+  daemon. The path therefore has to exist where the CLI runs (in the NixOS test: inside the VM,
+  where the test installs it at `/etc/loophole/seccomp.json`). For Swarm services see §5 (the
+  profile is sent inline).
+- **Docker Compose:** Compose 5.8.1 accepts `seccomp=...` under `security_opt` (verified):
   ```yaml
   security_opt:
     - seccomp=/etc/loophole/seccomp.json
-    - systempaths=unconfined
   ```
-  `systempaths=unconfined` is not a daemon option, so older Compose releases
-  that forward `security_opt` verbatim to the daemon may reject it; test on
-  your Compose version or use `docker run`.
-- **Image requirement — `/tmp`:** bwrap mounts its staging tmpfs on `/tmp`, so
-  the image root must contain `/tmp`. The repo's `dockerImage` creates it in
-  `extraCommands` (`mkdir -p app data tmp root`). A bare `dockerTools` image
-  without `/tmp` fails with `bwrap: Failed to mount tmpfs: No such file or
-  directory` even when seccomp/systempaths are correct.
-- Resource limits do not interact with the profile: the full sandbox test also
-  passes with `--memory 512m --pids-limit 128 --cpus 1`.
+- **Image requirement — `/tmp`:** bwrap mounts its staging tmpfs on `/tmp`, so the image root must
+  contain `/tmp`. The repo's `dockerImage` creates it in `extraCommands`
+  (`mkdir -p app data tmp root`). A bare `dockerTools` image without `/tmp` fails with
+  `bwrap: Failed to mount tmpfs: No such file or directory` even when seccomp is correct.
+- **No daemon configuration is required:** no `daemon.json` change, no `userns-remap`, no
+  `--userns=host` change. The host kernel must permit unprivileged user namespaces (NixOS default
+  `security.allowUserNamespaces = true`; on older Debian/Ubuntu ensure
+  `kernel.unprivileged_userns_clone=1`; on Ubuntu 24.04+ check
+  `kernel.apparmor_restrict_unprivileged_userns`).
+- **Resource limits** do not interact with the profile: sandbox probes pass with
+  `--memory 512m --pids-limit 128 --cpus 1`.
 
-## 5. CapRover / Docker Swarm caveat
+## 5. CapRover / Docker Swarm
 
-CapRover deploys apps as **Docker Swarm services**, not `docker run` containers.
-This matters for both options:
-
-1. **Seccomp can be set in Swarm** via the service's
-   `TaskTemplate.ContainerSpec.Privileges.Seccomp` (Docker ≥ 25, CapRover ≥
-   1.14.1; older CapRover versions may drop the override silently — see
-   [caprover/one-click-apps#1413](https://github.com/caprover/one-click-apps/pull/1413)).
-   The Swarm API takes the profile **inline** (`Profile` is `[]byte`, i.e.
-   base64 in the update JSON). Paste this into **App Configs → Service Update
-   Override**:
-
-   ```console
-   # one-line base64 of the profile (Linux)
-   base64 -w0 seccomp/loophole-bwrap.json
-   ```
-
-   ```json
-   {
-     "TaskTemplate": {
-       "ContainerSpec": {
-         "Privileges": {
-           "Seccomp": {
-             "Mode": "custom",
-             "Profile": "<base64 output above>"
-           },
-           "AppArmor": { "Mode": "disabled" }
-         }
-       }
-     }
-   }
-   ```
-
-   `AppArmor: {"Mode": "disabled"}` maps to `apparmor=unconfined` and is only
-   needed on AppArmor-enabled hosts.
-
-2. **`systempaths=unconfined` cannot be set in Swarm.** It is parsed only by the
-   Docker CLI's `docker run`/`docker create` path (`parseSystemPaths` in
-   `docker/cli`, `cli/command/container/opts.go`), which translates it into
-   `HostConfig.MaskedPaths=[]` / `HostConfig.ReadonlyPaths=[]`. The Swarm API's
-   `TaskSpec.ContainerSpec` has no `MaskedPaths`/`ReadonlyPaths`/`HostConfig`
-   fields; `ContainerSpec.Privileges` only exposes `CredentialSpec`,
-   `SELinuxContext`, `Seccomp`, `AppArmor` and `NoNewPrivileges`. In Docker
-   29.10.1 `docker service create --help` has no `--security-opt`/`--seccomp`
-   flag either.
-
-**Consequence:** on a stock CapRover/Swarm deployment, even with the seccomp
-override above, bwrap's `--proc /proc` mount fails with
-`Can't mount proc on /proc: Operation not permitted` (the masked paths are still
-applied). **Documentation for CapRover/Swarm must say that the bwrap sandbox is
-not supported there with these flags until Docker exposes masked/read-only path
-control for Swarm services (or CapRover adds a way to set it).** Standalone
-`docker run` / `docker compose` on the VPS works with the two flags in §4.
-
-Advanced workaround (verified only outside Swarm, **not recommended**): if the
-service is given `CAP_SYS_ADMIN` via
-`TaskTemplate.ContainerSpec.CapabilityAdd: ["CAP_SYS_ADMIN"]` (or `--cap-add
-SYS_ADMIN` with `docker run`), the container can unmount Docker's masked /
-read-only paths before bwrap runs (entrypoint or `BWRAP_BIN` wrapper), after
-which the profile alone is enough even without `systempaths=unconfined`:
+CapRover deploys apps as **Docker Swarm services**. Swarm has no `--security-opt` CLI flag, but
+it can set the seccomp profile inline through the service's
+`TaskTemplate.ContainerSpec.Privileges.Seccomp` (Docker ≥ 25, CapRover ≥ 1.14.1; older CapRover
+versions may drop the override — see
+[caprover/one-click-apps#1413](https://github.com/caprover/one-click-apps/pull/1413)). The Swarm
+API takes the profile **inline** (`Profile` is `[]byte`, i.e. base64 in the update JSON). Paste
+this into **App Configs → Service Update Override**:
 
 ```console
-docker run --rm --cap-add SYS_ADMIN \
-  --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-  freenet-loophole:latest sh -c '
-    for p in /proc/acpi /proc/asound /proc/interrupts /proc/kcore /proc/keys \
-             /proc/scsi /proc/timer_list /proc/sys /proc/bus /proc/fs /proc/irq \
-             /proc/sysrq-trigger /sys/firmware /sys/devices/virtual/powercap; do
-      umount "$p" 2>/dev/null || true
-    done
-    exec ...   # start the workbench; bwrap then works
-  '
+# one-line base64 of the profile (Linux)
+base64 -w0 seccomp/loophole-bwrap.json
 ```
 
-This grants the container `CAP_SYS_ADMIN` in the initial user namespace, which
-substantially weakens container isolation for an internet-facing workbench, and
-requires an entrypoint/wrapper change. Prefer `systempaths=unconfined` with
-`docker run` / Compose, or wait for Swarm support.
+```json
+{
+  "TaskTemplate": {
+    "ContainerSpec": {
+      "Privileges": {
+        "Seccomp": {
+          "Mode": "custom",
+          "Profile": "<base64 output above>"
+        },
+        "AppArmor": { "Mode": "disabled" }
+      }
+    }
+  }
+}
+```
+
+`AppArmor: {"Mode": "disabled"}` maps to `apparmor=unconfined` and is required on AppArmor-enabled
+hosts (typical Ubuntu VPS); NixOS does not need it.
+
+**The bwrap sandbox works under this override** with the default image: normal sandboxes do not
+mount `/proc`, so the profile alone is enough. `systempaths=unconfined` is not needed. The only
+remaining Swarm limitation is agent `nix`: `allow_nix` sandboxes mount `/proc` and would need
+`systempaths=unconfined`, which Swarm cannot set — and the image has no Nix daemon/store DB, so
+agent `nix` is disabled there anyway (`LOOPHOLE_ALLOW_AGENT_NIX=0`, `allow_nix` requests
+rejected).
+
+Caveats:
+
+- If the CapRover version silently drops the Service Update Override, bwrap fails with
+  `No permissions to create a new namespace`; check `docker service inspect` / the service update
+  response and upgrade CapRover/Docker.
+- An advanced workaround for hosts that cannot set the seccomp override at all (not recommended):
+  `TaskTemplate.ContainerSpec.CapabilityAdd: ["CAP_SYS_ADMIN"]` (or `docker run --cap-add
+  SYS_ADMIN`) plus a wrapper that unmounts Docker's masked/read-only paths before bwrap runs. That
+  grants `CAP_SYS_ADMIN` in the initial user namespace and substantially weakens container
+  isolation; prefer the seccomp override.
 
 ## 6. NixOS test notes (`nix/tests/docker-sandbox.nix`)
 
-- VM: `virtualisation.docker.enable = true` and `docker.storageDriver =
-  "overlay2"` are enough. NixOS's kernel allows unprivileged user namespaces by
-  default; no `--sysctl`, `--cap-add`, `--privileged` or AppArmor disable is
-  needed. AppArmor is off in the VM.
+- VM: `virtualisation.docker.enable = true` and `docker.storageDriver = "overlay2"` are enough.
+  NixOS's kernel allows unprivileged user namespaces by default; no `--sysctl`, `--cap-add`,
+  `--privileged` or AppArmor disable is needed. AppArmor is off in the VM.
 - The test installs the profile at `/etc/loophole/seccomp.json` via
   `environment.etc."loophole/seccomp.json".source = seccompProfile;` and runs:
 
   ```console
   docker run --detach --name loophole-docker-sandbox --network host \
     --security-opt seccomp=/etc/loophole/seccomp.json \
-    --security-opt systempaths=unconfined \
-    --volume /var/lib/loophole:/data ... freenet-loophole:latest
+    --volume /var/lib/loophole:/data \
+    --env LOOPHOLE_ALLOW_AGENT_NIX=0 ... freenet-loophole:latest
   ```
 
-  `--network host` is only used so the container can reach the mock LLM on the
-  VM's loopback; it is unrelated to bwrap/seccomp. bwrap still creates its own
-  network namespace due to `--unshare-all`.
-- The test loads the image with `docker load --input <dockerImage tar>` and
-  exercises a real `tools.sandbox_exec` (bwrap + Nix FHS toolbox, nixpkgs
-  bubblewrap 0.13.1) end-to-end, which also covers the `mount_setattr` rule.
-- If the test fails with `Can't mount proc on /proc`, the `systempaths` option
-  is missing; if it fails with `No permissions to create a new namespace`, the
-  seccomp profile was not applied/read (check the path on the VM).
+  No `systempaths=unconfined` (the sandbox does not mount `/proc`), no capabilities and no
+  privileged mode. `--network host` is only used so the container can reach the mock LLM on the
+  VM's loopback; bwrap still creates its own network namespace due to `--unshare-all`.
+- The test loads the image with `docker load --input <dockerImage tar>`, asserts
+  `/api/health.agent_nix_enabled == false`, and exercises a real `tools.sandbox_exec` (bwrap + Nix
+  FHS toolbox, nixpkgs bubblewrap 0.13.1) end-to-end, which also covers the `mount_setattr` rule.
+- If the test fails with `No permissions to create a new namespace`, the seccomp profile was not
+  applied/read (check the path on the VM). `Can't mount proc on /proc` means an `allow_nix`
+  sandbox is mounted `/proc` without `systempaths=unconfined` — normal runs should not hit this.
 
 ## 7. Reproduction and observed results
 
-Test setup: Docker 29.10.1 on NixOS (Linux 6.18.67); a minimal Nix
-`dockerTools.buildLayeredImage` containing nixpkgs `bubblewrap` 0.13.1 (+ busybox,
-bash, coreutils, fakeNss) and, for the 0.12.0 checks, the host `/nix/store`
-bind-mounted into `busybox:latest`. In the commands below `BWRAP` is the image's
-`pkgs.bubblewrap/bin/bwrap` (`/nix/store/…-bubblewrap-0.13.1/bin/bwrap`); the
-tiny image needs `mkdir -p /tmp` first (the repo image ships `/tmp`). The repo
-image sets `BWRAP_BIN` to the same binary.
+Test setup: Docker 29.10.1 on NixOS (Linux 6.18.67); the Nix-built `freenet-loophole:latest`
+image (nixpkgs bubblewrap 0.13.1, repo toolbox). `BWRAP` is `$BWRAP_BIN`
+(`/nix/store/…-bubblewrap-0.13.1/bin/bwrap`).
 
 ```console
-# 1. Docker default seccomp (no security opts) — FAILS
-$ docker run --rm loophole-bwrap-seccomp-test:latest \
-    sh -c 'mkdir -p /tmp && $BWRAP --unshare-all --ro-bind / / --dev /dev \
-           --proc /proc --die-with-parent /bin/true'
-bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. ...
-exit=1
-
-# 2. Default seccomp + systempaths=unconfined — FAILS (namespaces still blocked)
-$ docker run --rm --security-opt systempaths=unconfined loophole-bwrap-seccomp-test:latest ...
+# 1. Docker default seccomp — FAILS (namespaces still blocked)
+$ docker run --rm --entrypoint /bin/bash freenet-loophole:latest -c \
+    'exec "$BWRAP_BIN" --unshare-all --ro-bind / / --dev /dev --die-with-parent /bin/true'
 bwrap: No permissions to create a new namespace, ...
 exit=1
 
-# 3. Default seccomp + --cap-add SYS_ADMIN (no profile) — FAILS
-$ docker run --rm --cap-add SYS_ADMIN -v /nix/store:/nix/store:ro busybox:latest \
-    /nix/store/...-bubblewrap-0.12.0/bin/bwrap --unshare-all --ro-bind / / \
-    --dev /dev --proc /proc --die-with-parent /bin/true
-bwrap: pivot_root: Operation not permitted
-exit=1
-
-# 4. seccomp=unconfined + SYS_ADMIN + apparmor=unconfined (no systempaths) — FAILS
-bwrap: Can't mount proc on /proc: Operation not permitted
-exit=1
-
-# 5. Profile alone (no systempaths) — FAILS at proc
-$ docker run --rm --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    loophole-bwrap-seccomp-test:latest \
-    sh -c 'mkdir -p /tmp && $BWRAP --unshare-all --ro-bind / / --dev /dev \
-           --proc /proc --die-with-parent /bin/true'
-bwrap: Can't mount proc on /proc: Operation not permitted
-exit=1
-
-# 6. Profile + systempaths=unconfined, NO caps — PASSES
-$ docker run --rm --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    --security-opt systempaths=unconfined loophole-bwrap-seccomp-test:latest \
-    sh -c 'mkdir -p /tmp && $BWRAP --unshare-all --ro-bind / / --dev /dev \
-           --proc /proc --die-with-parent /bin/true'
-exit=0
-
-# 7. Same with --cap-add SYS_ADMIN — PASSES (capability unnecessary)
-exit=0
-
-# 8. Same with seccomp=unconfined (no caps) — PASSES (diagnostic only)
-exit=0
-```
-
-Full sandbox-equivalent test with the real toolbox layout — the argv generated by
-`src/sandbox/exec.rs::build_bwrap_args` (`--die-with-parent --new-session
---unshare-all`, toolbox `usr`/`etc` read-only, `/nix/store` read-only, tmpfs
-`/tmp`, `--proc /proc`, `--dev /dev`, rw `/workspace`, ro `/skills`,
-`/freenet-src`, `/crate-src`, `/run/loophole`, `-- /usr/bin/sandbox-entry …`)
-under `--security-opt seccomp=… --security-opt systempaths=unconfined` (no caps):
-
-```text
-uid=0 gid=0 groups=0,65534
-0          0          1              # /proc/self/uid_map
-hello-from-sandbox                   # /workspace write
-ro-binds-ok
-Freenet version: 1.0.0 (7907b3fce619)
-Freenet Development Tool 0.3.344
-python-ok 3.14.10
-v24.22.3
-git version 2.56.1
-jq-1.8.2
-socat by Gerhard Rieger and contributors ...
-nix (Nix) 2.35.6
-NSpid:	38
-Seccomp:	2
-Seccomp_filters:	1
-SANDBOX-TOOLBOX-OK
-```
-
-The same layout also passes with the repo-built toolbox (`nix build .#toolbox`)
-and bwrap 0.13.1 (`REPO-TOOLBOX-0131-OK`; `node v26.15.1`, `nix 2.35.6+1`), and
-the sandbox loopback works under the profile (`ip -o link show lo` shows
-`LOOPBACK,UP,LOWER_UP`, `127.0.0.1/8`, python can bind a loopback port). It also
-passes with bubblewrap 0.12.0 (host store + busybox) and under resource limits:
-
-```console
-$ docker run --rm --memory 512m --pids-limit 128 --cpus 1 \
+# 2. Profile alone, NORMAL sandbox args — PASSES (no /proc, no systempaths, no caps)
+$ docker run --rm --entrypoint /bin/bash \
     --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    --security-opt systempaths=unconfined ...
+    freenet-loophole:latest -c \
+    'exec "$BWRAP_BIN" --die-with-parent --new-session --unshare-all --ro-bind / / --dev /dev -- /bin/true'
+exit=0
+
+# 3. Profile alone, WITH --proc — FAILS at the fresh procfs mount (expected)
+$ docker run --rm --entrypoint /bin/bash \
+    --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
+    freenet-loophole:latest -c \
+    'exec "$BWRAP_BIN" --die-with-parent --new-session --unshare-all --ro-bind / / --dev /dev --proc /proc -- /bin/true'
+bwrap: Can't mount proc on /proc: Operation not permitted
+exit=1
+
+# 4. Profile + systempaths=unconfined, WITH --proc — PASSES (allow_nix path)
+$ docker run --rm --entrypoint /bin/bash \
+    --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
+    --security-opt systempaths=unconfined \
+    freenet-loophole:latest -c \
+    'exec "$BWRAP_BIN" --die-with-parent --new-session --unshare-all --ro-bind / / --dev /dev --proc /proc -- /bin/true'
+exit=0
+
+# 5. Default seccomp + systempaths=unconfined — FAILS (namespaces still blocked)
+bwrap: No permissions to create a new namespace, ...
+exit=1
+
+# 6. Profile + --cap-add SYS_ADMIN (no systempaths), WITH --proc — FAILS at proc
+bwrap: Can't mount proc on /proc: Operation not permitted
+exit=1
+
+# 7. Profile + --cap-add SYS_ADMIN + systempaths=unconfined — PASSES (capability unnecessary)
+exit=0
 ```
+
+What works without `/proc` (profile only): a full toolbox-equivalent bwrap sandbox (toolbox
+`usr`/`etc` ro, `/nix/store` ro, tmpfs `/tmp`, `--dev /dev`, `/workspace`, `/skills`,
+`/freenet-src`, `/crate-src`, `-- /usr/bin/sandbox-entry …`) ran:
 
 ```text
-constrained-bwrap-ok
-Seccomp:	2
-Seccomp_filters:	1
-128
+freenet --version        Freenet version: 1.0.0 (7907b3fce619)          exit 0
+fdev --version           Freenet Development Tool 0.3.344             exit 0
+python3 --version        Python 3.14.11                               exit 0
+node --version           v26.15.1                                     exit 0
+git --version            git version 2.56.1                           exit 0
+jq --version             jq-1.8.2                                     exit 0
+socat -V                 socat version 1.8.1.3                        exit 0
+nix --version            error: reading symbolic link "/proc/self/exe": No such file or directory  exit 1
+ps aux                   Error, do this: mount -t proc proc /proc     exit 47
 ```
 
-The minimal Nix test image used for the 0.13.1 runs was built with
-`dockerTools.buildLayeredImage` from the repo's nixpkgs, containing
-`pkgs.bubblewrap` (0.13.1), `pkgs.busybox`, `pkgs.bashInteractive`,
-`pkgs.coreutils`, `pkgs.cacert`, `pkgs.dockerTools.fakeNss` and
-`config.Cmd = [ "/bin/sh" ]`; the repo's `nix build .#dockerImage` image contains
-the same nixpkgs bubblewrap and toolbox and is the subject of the NixOS test in
-§6.
+With `--proc /proc` + `systempaths=unconfined` (the `allow_nix` layout) the full toolbox works:
+`freenet`, `fdev`, `python3`, `node`, `git`, `jq`, `socat`, `nix --version` (`Nix 2.35.6+1`), plus
+`/workspace` writes, loopback relay, and env scrub; `nix store ping` still fails in the container
+(`cannot connect to socket at '/nix/var/nix/daemon-socket/socket'`) because the image has no Nix
+daemon/store DB — hence agent nix is disabled there. The earlier full probe under
+`--security-opt seccomp=… --security-opt systempaths=unconfined` (no caps) covered the full
+`build_bwrap_args` layout and resource limits (`--memory 512m --pids-limit 128 --cpus 1`).
 
 ### 7.1 Real `dockerImage` verification
 
-The repo's Nix-built image (`nix build .#dockerImage`, `dockerTools.buildLayeredImage`,
-3.25 GB loaded; `BWRAP_BIN` = nixpkgs bubblewrap 0.13.1,
-`LOOPHOLE_TOOLBOX` = the repo toolbox) was loaded and tested on the host:
+The rebuilt image (`nix build .#dockerImage`, with `LOOPHOLE_ALLOW_AGENT_NIX=0` and no `/proc` in
+normal sandboxes) was verified on the host and in the NixOS VM:
 
-```console
-$ docker load -i /nix/store/…-freenet-loophole.tar.gz
-Loaded image: freenet-loophole:latest
-
-# exact bwrap probe in the image, profile + systempaths, NO caps -> exit 0
-$ docker run --rm --entrypoint /bin/bash \
-    --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    --security-opt systempaths=unconfined freenet-loophole:latest \
-    -c 'exec "$BWRAP_BIN" --unshare-all --ro-bind / / --dev /dev --proc /proc \
-        --die-with-parent /bin/true'
-$ echo $?
-0
-```
-
-The workbench's own sandbox doctor, run in the image with a Freenet source
-checkout mounted read-only (the `sandbox check` JSON was elided to the check
-names):
-
-```console
-$ docker run --rm --entrypoint /bin/bash \
-    --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    --security-opt systempaths=unconfined \
-    -v /path/to/freenet-core:/data/freenet-source:ro \
-    -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory \
-    -e GIT_CONFIG_VALUE_0='*' \
-    freenet-loophole:latest -c 'freenet-loophole sandbox check'
-{
-  "ok": true,
-  "checks": [
-    {"name": "toolbox", "ok": true},
-    {"name": "bwrap", "ok": true, "detail": "…-bubblewrap-0.13.1/bin/bwrap (bubblewrap 0.13.1)"},
-    {"name": "freenet_source", "ok": true},
-    {"name": "host_loopback_blocked", "ok": true},
-    {"name": "env_scrubbed", "ok": true},
-    {"name": "toolbox_tools", "ok": true},
-    {"name": "freenet_source_mount", "ok": true},
-    {"name": "crate_src_mount", "ok": true},
-    {"name": "probe", "ok": true, "detail": "exit=Some(0) timed_out=false duration=…"}
-  ]
-}
-```
-
-Same image, same source mount, **profile only (no `systempaths=unconfined`)**:
-exit 1 with `ok: false`; the bwrap probe fails (`host_loopback_blocked`,
-`env_scrubbed`, `toolbox_tools`, `freenet_source_mount`, `crate_src_mount`,
-`probe` all fail). **Docker default seccomp** (no flags): same failures; the
-probe exits immediately (`No permissions to create a new namespace`). The
-`git safe.directory` env in the command above is only needed because the test
-bind-mounted a host checkout owned by another uid; a checkout cloned into the
-data volume by `scripts/fetch-freenet-source.sh` does not need it. Without any
-source checkout, only `freenet_source` / `freenet_source_mount` fail; all
-seccomp-related checks still pass.
-
-With the two flags, the workbench itself starts and serves under the profile:
-
-```console
-$ docker run -d --name loophole \
-    --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-    --security-opt systempaths=unconfined \
-    -p 18791:8787 -v loophole-data:/data freenet-loophole:latest
-$ curl -fsS http://127.0.0.1:18791/api/health
-{"ok":true,"version":"0.1.0","uptime_secs":1,"llm_configured":false,…,"data_dir":"/data",…}
-```
-
-Logs show `freenet-loophole listening on http://0.0.0.0:8787`, `UI`/`API`/`MCP`
-URLs and the `subnet sidecar ready` line. No capabilities, privileged mode or
-devices were used.
+- **Host, profile only** (`docker run --rm --entrypoint /bin/bash --security-opt
+  seccomp="$PWD/seccomp/loophole-bwrap.json" -v <freenet-core>:/data/freenet-source:ro …`):
+  `freenet-loophole sandbox check` → `"ok": true`, all 9 checks pass (toolbox, bwrap 0.13.1,
+  freenet source, host loopback blocked, env scrubbed, toolbox tools, freenet source mount,
+  crate-src mount, probe). No `systempaths=unconfined`, no `--cap-add`, no `--privileged`.
+- **Host, workbench under the profile only**: `/api/health` → `"ok":true,
+  "agent_nix_enabled":false`; `POST /api/runs` with `"allow_nix":true` is rejected with
+  `agent nix (allow_nix) is disabled on this server (LOOPHOLE_ALLOW_AGENT_NIX=0); …`.
+- **NixOS test** (`nix build .#checks.x86_64-linux.docker-sandbox`): **passed** (`EXIT=0`);
+  container started with only `--security-opt seccomp=/etc/loophole/seccomp.json`; image load
+  ~246 s, container start + health ~5 s, full autonomous run 6.1 s:
+  `FULL_RUN_OK run=run_0a649d4964cb status=completed goals_proven=1 goals_abandoned=1
+  sandbox_ok=1 facts=1 marker=LOOPHOLE_SANDBOX_OK`. The test asserts
+  `/api/health.agent_nix_enabled == false`.
+- The image's own `docker inspect` env contains `LOOPHOLE_ALLOW_AGENT_NIX=0`; it has no
+  `/nix/var/nix` (no daemon socket/store DB), which is why agent nix is disabled.
 
 ## 8. Files and versions
 
@@ -498,25 +340,23 @@ devices were used.
   x86_64/x86/x32, aarch64/arm and others). SHA-256:
   `3a02a7ad240f351b875ce82872b750d64e45e75047c9ee7e4aaeb525f9a5db70`.
 - `seccomp/README.md` — this file.
-- `nix/tests/docker-sandbox.nix` — NixOS test using the profile +
-  `systempaths=unconfined`; `nix build .#checks.x86_64-linux.docker-sandbox`.
+- `nix/tests/docker-sandbox.nix` — NixOS test using the profile alone;
+  `nix build .#checks.x86_64-linux.docker-sandbox`.
 
 Caveats / version notes:
 
-- Kernel: the procfs userns mount restriction (`FS_USERNS_MOUNT_RESTRICTED`) is
-  present in the tested 6.18.67 kernel. On kernels without it the
-  `systempaths=unconfined` flag is still harmless (and still recommended for
-  consistency); on kernels with it, it is required.
-- Docker: verified on 29.10.1. The profile base is moby v27.5.1's default
-  profile; Docker ≥ 20.10 understands the `archMap`/`includes`/`excludes`
-  format. Docker 29's own default profile additionally allows a few newer
-  syscalls (see §3) and narrows socket domains; none are needed by bwrap or the
-  tested toolbox (`bash`, `freenet`, `fdev`, `python3`, `node`, `git`, `jq`,
-  `socat`, `nix`).
-- bubblewrap: 0.12.0 and 0.13.1 tested. 0.13.1 requires `mount_setattr`; older
-  versions use `mount` only. The profile allows both.
-- AppArmor: not enabled on the tested NixOS host; `apparmor=unconfined` is
-  documented for AppArmor-enabled hosts but was not exercised here.
-- CapRover/Swarm: Swarm seccomp override requires Docker ≥ 25 / CapRover ≥
-  1.14.1; not tested against a live Swarm cluster here. `systempaths=unconfined`
-  is not representable in the Swarm service API — see §5.
+- Kernel: the procfs userns mount restriction (`FS_USERNS_MOUNT_RESTRICTED`) is present in the
+  tested 6.18.67 kernel. `systempaths=unconfined` is only required when `/proc` is mounted
+  (`allow_nix`); normal sandboxes are unaffected.
+- Docker: verified on 29.10.1/29.10.2. The profile base is moby v27.5.1's default profile; Docker
+  ≥ 20.10 understands the `archMap`/`includes`/`excludes` format. Docker 29's own default profile
+  additionally allows a few newer syscalls (none needed by bwrap or the tested toolbox).
+- bubblewrap: 0.12.0 and 0.13.1 tested. 0.13.1 requires `mount_setattr`; older versions use
+  `mount` only. The profile allows both.
+- AppArmor: not enabled on the tested NixOS host; `apparmor=unconfined` (Swarm:
+  `Privileges.AppArmor.Mode=disabled`) is documented for AppArmor-enabled hosts but was not
+  exercised here.
+- CapRover/Swarm: the seccomp Service Update Override requires Docker ≥ 25 / CapRover ≥ 1.14.1 and
+  was not tested against a live Swarm cluster here; the NixOS test covers `docker run` with the
+  same profile and sandbox argv. Agent `nix` is disabled in the image and rejected when
+  `LOOPHOLE_ALLOW_AGENT_NIX=0`.

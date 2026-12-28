@@ -344,6 +344,9 @@ Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default
 `asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
 planner context to those assets — an unscoped run sees the whole catalog), and budgets
 (`token_budget`, `max_wall_secs`, `max_rounds`; `worker_count` applies to **vector** runs only).
+`allow_nix: true` is rejected with a clear error when the server disables agent nix
+(`LOOPHOLE_ALLOW_AGENT_NIX=0`; the Docker image default: no Nix daemon/store DB and no `/proc` in
+normal sandboxes). `GET /api/health` reports `agent_nix_enabled`.
 **Autonomous runs have no subagent-spawn limit and no tool-call limit**: `max_tool_calls`,
 `max_agents` and `worker_count` are accepted for backward compatibility but ignored (stored as
 `0`), the generated cluster's planner `max_children` is unlimited (`4294967295`), and new runs get

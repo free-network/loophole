@@ -378,6 +378,18 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
             "unsupported network_default '{network_default}' (expected none|lab|web|lab+web)"
         ));
     }
+    // Agent `nix` self-serve tooling needs a Nix daemon/store DB *and* a
+    // `/proc` mount in the sandbox (nix reads /proc/self/exe). Hosts with a Nix
+    // daemon allow it; the Docker image disables it (`LOOPHOLE_ALLOW_AGENT_NIX=0`)
+    // because the container has neither a daemon nor `/proc` in normal sandboxes.
+    let requested_nix = autonomous && req.allow_nix.unwrap_or(false);
+    if requested_nix && !state.config.allow_agent_nix {
+        return Err(anyhow!(
+            "agent nix (allow_nix) is disabled on this server (LOOPHOLE_ALLOW_AGENT_NIX=0); \
+             it needs a Nix daemon/store DB and a /proc mount in the sandbox, which the Docker \
+             container does not provide"
+        ));
+    }
     // Run budgets: for autonomous runs 0 = unlimited (supervisor skips the cap);
     // defaults come from the persisted Settings and can be overridden per run.
     // Tool calls and subagent spawns are deliberately NOT capped: legacy
@@ -425,7 +437,7 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
             None
         },
         goal_mode: if autonomous { Some(goal_mode.clone()) } else { None },
-        allow_nix: autonomous && req.allow_nix.unwrap_or(false),
+        allow_nix: requested_nix,
         network_default: if autonomous { Some(network_default.clone()) } else { None },
         tool_profile: if autonomous {
             Some(req.tool_profile.clone().unwrap_or_else(|| "default".into()))
@@ -1375,7 +1387,10 @@ mod tests {
     // fork persistence + graph linking, run controls and recovery.
     // -----------------------------------------------------------------------
 
-    fn temp_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+    fn temp_state_with(
+        tag: &str,
+        mutate: impl FnOnce(&mut crate::config::Config),
+    ) -> (Arc<AppState>, std::path::PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -1389,8 +1404,13 @@ mod tests {
         cfg.data_dir = dir.clone();
         cfg.assets_dir = dir.join("assets");
         cfg.skills_dir = dir.join("skills");
+        mutate(&mut cfg);
         let state = AppState::new(cfg).unwrap();
         (state, dir)
+    }
+
+    fn temp_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+        temp_state_with(tag, |_| {})
     }
 
     fn seed_testnet(state: &Arc<AppState>, id: &str, status: TestnetStatus) -> Testnet {
@@ -1509,6 +1529,27 @@ mod tests {
         // Restore settings and clean up.
         if let Some(k) = saved_key { state.db.set_setting("llm_api_key", &k).unwrap(); } else { let _ = state.db.set_setting("llm_api_key", ""); }
         if let Some(u) = saved_url { state.db.set_setting("llm_base_url", &u).unwrap(); } else { let _ = state.db.set_setting("llm_base_url", ""); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_nix_is_disabled_when_allow_agent_nix_is_false() {
+        let (state, dir) = temp_state_with("nix_off", |cfg| cfg.allow_agent_nix = false);
+        state.db.set_setting("llm_api_key", "test-key").unwrap();
+        state.db.set_setting("llm_base_url", "http://127.0.0.1:9/v1").unwrap();
+        let mut req = CreateRunRequest {
+            goal: "Agent nix policy".into(),
+            mode: Some("autonomous".into()),
+            allow_nix: Some(true),
+            network_default: Some("none".into()),
+            ..Default::default()
+        };
+        let err = create_run(&state, req.clone()).unwrap_err().to_string();
+        assert!(err.contains("LOOPHOLE_ALLOW_AGENT_NIX"), "unexpected error: {err}");
+        // Opting out (or not asking for nix) still creates a normal run.
+        req.allow_nix = None;
+        let run = create_run(&state, req).unwrap();
+        assert!(!run.allow_nix);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

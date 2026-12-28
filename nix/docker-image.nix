@@ -16,18 +16,22 @@
 #   docker load -i result              # -> freenet-loophole:latest
 #   docker run --rm -p 8787:8787 \
 #     --security-opt seccomp=./seccomp/loophole-bwrap.json \
-#     --security-opt systempaths=unconfined \
 #     -v loophole-data:/data freenet-loophole:latest
 #
-# The sandbox needs BOTH security options:
-#   --security-opt seccomp=seccomp/loophole-bwrap.json \
-#   --security-opt systempaths=unconfined
+# The sandbox needs `--security-opt seccomp=seccomp/loophole-bwrap.json`:
 # nixpkgs bubblewrap is not setuid and creates unprivileged user namespaces
-# (blocked by Docker's default seccomp profile), and Docker's default masked
-# /proc+/sys submounts make bwrap's fresh procfs mount fail with EPERM even
-# with a custom seccomp profile. No --cap-add and no --privileged are needed.
-# See `seccomp/README.md` and `docs/NIX.md` §Docker. On AppArmor-enabled hosts
-# (typical Ubuntu VPS / CapRover) also pass `--security-opt apparmor=unconfined`.
+# (blocked by Docker's default seccomp profile). No --cap-add and no
+# --privileged are needed. Normal sandboxes do not mount `/proc`, so no
+# `--security-opt systempaths=unconfined` is required; Docker Swarm/CapRover
+# can therefore run the sandbox via the seccomp Service Update Override (see
+# seccomp/README.md §5). Agent `nix` self-serve is disabled in this image
+# (`LOOPHOLE_ALLOW_AGENT_NIX=0`): the container has no Nix daemon/store DB and
+# normal sandboxes have no `/proc` (nix needs /proc/self/exe). If you enable it
+# (`LOOPHOLE_ALLOW_AGENT_NIX=1` + a Nix daemon mount), allow_nix sandboxes mount
+# `/proc` again and you must add `--security-opt systempaths=unconfined` for
+# `docker run` (not settable in Swarm). On AppArmor-enabled hosts (typical
+# Ubuntu VPS / CapRover) also pass `--security-opt apparmor=unconfined` (Swarm:
+# `Privileges.AppArmor.Mode=disabled`).
 { pkgs
 , # `freenet-loophole` package (the default one includes Chromium).
   freenet-loophole
@@ -132,6 +136,10 @@ let
     SUBNET_BIN = "${subnet}/bin/subnet";
     BWRAP_BIN = "${pkgs.bubblewrap}/bin/bwrap";
     LOOPHOLE_TOOLBOX = "${toolbox}";
+    # Docker/CapRover: no Nix daemon/store DB and normal sandboxes have no
+    # /proc, so agent `nix` (allow_nix) is disabled; requests asking for it are
+    # rejected. See seccomp/README.md and docs/NIX.md.
+    LOOPHOLE_ALLOW_AGENT_NIX = "0";
     RUST_LOG = "info,freenet_loophole=info";
   };
 

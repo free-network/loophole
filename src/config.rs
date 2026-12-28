@@ -53,6 +53,13 @@ pub struct Config {
     /// Shared browser viewport (`LOOPHOLE_BROWSER_WIDTH` / `LOOPHOLE_BROWSER_HEIGHT`).
     pub browser_width: u32,
     pub browser_height: u32,
+    /// Allow autonomous runs to opt into agent `nix` self-serve tooling
+    /// (`allow_nix`: rw `/nix`, Nix daemon socket env and a `/proc` mount in the
+    /// tool sandbox). Defaults to true on a host with a Nix daemon; set
+    /// `LOOPHOLE_ALLOW_AGENT_NIX=0`/`false` to disable it. The Docker image sets
+    /// `LOOPHOLE_ALLOW_AGENT_NIX=0`: the container has no Nix daemon/store DB and
+    /// normal sandboxes do not mount `/proc`, so agent `nix` cannot work there.
+    pub allow_agent_nix: bool,
 }
 
 /// Generate or load a random bearer token persisted with 0600 permissions.
@@ -82,6 +89,14 @@ pub fn load_or_create_token(path: &Path) -> String {
 
 fn env_or(name: &str, default: impl Into<String>) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
+}
+
+/// Parse `LOOPHOLE_ALLOW_AGENT_NIX` (default enabled; disabled only for explicit falsy values).
+fn parse_allow_agent_nix(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
 }
 
 /// First non-empty variable among `names`, else `default`. Provider aliases let both
@@ -167,6 +182,10 @@ impl Config {
             .parse::<u32>()
             .unwrap_or(900)
             .clamp(240, 4096);
+        // Agent `nix` is enabled by default on hosts (requires a Nix daemon);
+        // `0`/`false`/`no`/`off` disables it server-wide (Docker image).
+        let allow_agent_nix =
+            parse_allow_agent_nix(std::env::var("LOOPHOLE_ALLOW_AGENT_NIX").ok().as_deref());
         Self {
             data_dir,
             bind,
@@ -218,6 +237,7 @@ impl Config {
             browser_disabled,
             browser_width,
             browser_height,
+            allow_agent_nix,
         }
     }
 
@@ -500,6 +520,17 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn allow_agent_nix_defaults_on_and_honors_falsy_values() {
+        assert!(parse_allow_agent_nix(None));
+        assert!(parse_allow_agent_nix(Some("1")));
+        assert!(parse_allow_agent_nix(Some("true")));
+        assert!(parse_allow_agent_nix(Some("")));
+        for v in ["0", "false", "FALSE", "no", "off", " off "] {
+            assert!(!parse_allow_agent_nix(Some(v)), "{v} must disable agent nix");
+        }
+    }
 
     #[test]
     fn parse_dotenv_handles_comments_quotes_escapes_and_exports() {

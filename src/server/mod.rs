@@ -215,6 +215,7 @@ fn health_view(state: &AppState) -> Health {
         freenet_binary: state.config.resolve_binary(Some(&s.freenet_binary)),
         data_dir: state.config.data_dir.to_string_lossy().to_string(),
         autonomy: s.autonomy,
+        agent_nix_enabled: state.config.allow_agent_nix,
     }
 }
 

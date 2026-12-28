@@ -350,8 +350,17 @@ pub fn build_bwrap_args(toolbox: &Toolbox, spec: &SandboxSpec, cwd_rel: &str) ->
 
     a.push("--tmpfs".into());
     a.push("/tmp".into());
-    a.push("--proc".into());
-    a.push("/proc".into());
+    // `/proc` is mounted ONLY for `allow_nix` sandboxes: the `nix` client reads
+    // /proc/self/exe and process-related tooling benefits from a PID-namespace
+    // procfs. Normal sandboxes deliberately do not mount /proc: mounting a fresh
+    // procfs inside Docker requires `--security-opt systempaths=unconfined`
+    // (Docker's masked /proc+/sys submounts make the userns proc mount fail),
+    // which Docker Swarm/CapRover cannot set. Without /proc the seccomp profile
+    // alone is sufficient (see seccomp/README.md).
+    if spec.nix_enabled {
+        a.push("--proc".into());
+        a.push("/proc".into());
+    }
     a.push("--dev".into());
     a.push("/dev".into());
 
@@ -756,6 +765,8 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--unshare-all"));
         assert!(joined.contains("--die-with-parent"));
+        assert!(joined.contains("--proc /proc"), "allow_nix sandbox mounts /proc: {joined}");
+        assert!(joined.contains("--dev /dev"));
         assert!(joined.contains("--unshare-net") == false, "unshare-all includes net");
         assert!(joined.contains("/run/loophole/relay"));
         assert!(joined.contains("/run/loophole/egress.sock"));
@@ -783,6 +794,10 @@ mod tests {
         assert!(!j2.contains("/run/loophole/egress.sock"));
         assert!(!j2.contains("--bind /nix /nix"));
         assert!(j2.contains("--ro-bind /nix/store /nix/store"));
+        assert!(
+            !j2.contains("--proc"),
+            "normal sandboxes must not mount /proc (Docker seccomp-only path): {j2}"
+        );
         assert!(j2.contains("--chdir /workspace/sub"));
         // still mounted under `network: none` (crate sources are local/read-only)
         assert!(j2.contains("/crate-src"), "{j2}");

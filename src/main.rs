@@ -401,7 +401,8 @@ enum RunCmd {
         /// Autonomous goal handling: decompose (default) | operator | autonomous.
         #[arg(long)]
         goal_mode: Option<String>,
-        /// Allow nix inside agent sandboxes (pinned nixpkgs via host daemon).
+        /// Allow nix inside agent sandboxes (pinned nixpkgs via host daemon; needs a
+        /// Nix daemon + /proc; disabled when LOOPHOLE_ALLOW_AGENT_NIX=0).
         #[arg(long)]
         allow_nix: bool,
         /// Default agent sandbox network profile: lab+web (default) | lab | web | none.

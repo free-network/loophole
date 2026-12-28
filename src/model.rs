@@ -1307,6 +1307,9 @@ pub struct Health {
     pub freenet_binary: String,
     pub data_dir: String,
     pub autonomy: Autonomy,
+    /// Whether autonomous runs may opt into agent `nix` self-serve tooling
+    /// (`LOOPHOLE_ALLOW_AGENT_NIX`; false in the Docker image).
+    pub agent_nix_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

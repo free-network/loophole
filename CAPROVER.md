@@ -81,33 +81,27 @@ The server listens on `0.0.0.0:8787` inside the container (`LOOPHOLE_ADDR=0.0.0.
 4. Under **App Configs → Persistent Directories**, mount a persistent path at `/data` (SQLite DB,
    evidence blobs, contract assets, subnet state, crate cache, browser profile, generated tokens).
 
-### Sandbox caveat: bubblewrap does not work in Docker Swarm / CapRover
+### Bubblewrap sandbox in CapRover / Docker Swarm
 
-Full **`sandbox_exec` / autonomous agent tool sandbox** runs need Linux user namespaces and two
-Docker options, as documented in [`seccomp/README.md`](seccomp/README.md):
+The agent tool sandbox (`sandbox_exec`, autonomous runs, custom vectors) needs Linux unprivileged
+user namespaces and the shipped seccomp profile, as documented in
+[`seccomp/README.md`](seccomp/README.md):
 
 ```bash
 --security-opt seccomp=/etc/loophole/seccomp.json
---security-opt systempaths=unconfined
 ```
 
-`systempaths=unconfined` is parsed **only by the Docker CLI** (`docker run` / `docker create`); it
-turns off Docker's masked/read-only `/proc` + `/sys` submounts that otherwise make bubblewrap's
-fresh procfs mount fail with `Can't mount proc on /proc: Operation not permitted`. CapRover deploys
-apps as Docker Swarm services, and the Swarm `TaskSpec.ContainerSpec` API has no
-`MaskedPaths`/`ReadonlyPaths` fields and no `--security-opt` flag. Setting the seccomp profile
-through a *Service Update Override* (see below) is possible, but the masked paths remain, so the
-bubblewrap sandbox still fails on a stock CapRover/Swarm deployment as of Docker 29.
+Normal sandboxes do **not** mount `/proc` and the image disables agent `nix`
+(`LOOPHOLE_ALLOW_AGENT_NIX=0`: no Nix daemon/store DB), so the seccomp profile alone is sufficient
+— no `systempaths=unconfined`, no `--cap-add`, no `--privileged`. (Only `allow_nix` sandboxes mount
+`/proc`; those would additionally need `systempaths=unconfined`, which Swarm cannot set — agent
+`nix` is not supported in Docker/CapRover anyway.)
 
-What **does** work in CapRover: the web UI, REST/SSE API, asset catalog, deterministic vector
-pipeline, embedded lab testnets, live read-only contract capture, report exports, the shared
-Chromium browser and browser tools. For autonomous runs that execute `sandbox_exec` (or any
-bubblewrap-based custom vector), run the container with `docker run`/Docker Compose on a VPS
-instead (§2), or wait until Docker exposes masked/read-only path control for Swarm services.
-
-If you still want the seccomp profile applied to a CapRover service, set it in **App Configs →
-Service Update Override** (Docker ≥ 25, CapRover ≥ 1.14.1; older CapRover versions may drop the
-override — see [caprover/one-click-apps#1413](https://github.com/caprover/one-click-apps/pull/1413)):
+CapRover deploys apps as Docker Swarm services. Swarm has no `--security-opt` CLI flag, but it can
+set the seccomp profile inline through a **Service Update Override** (Docker ≥ 25, CapRover ≥
+1.14.1; older CapRover versions may silently drop the override — see
+[caprover/one-click-apps#1413](https://github.com/caprover/one-click-apps/pull/1413)). Set it in
+**App Configs → Service Update Override**:
 
 ```bash
 # base64-encode the profile (Linux)
@@ -127,8 +121,9 @@ base64 -w0 seccomp/loophole-bwrap.json
 }
 ```
 
-`AppArmor: {"Mode": "disabled"}` maps to `--security-opt apparmor=unconfined` and is only needed on
-AppArmor-enabled hosts (typical Ubuntu VPS); NixOS does not enable AppArmor by default.
+`AppArmor: {"Mode": "disabled"}` maps to `--security-opt apparmor=unconfined` and is required on
+AppArmor-enabled hosts (typical Ubuntu VPS; Docker's `docker-default` profile denies `mount`).
+NixOS does not enable AppArmor by default.
 
 ## 2. Standalone Docker / VPS with full sandbox support
 
@@ -139,7 +134,6 @@ docker run -d --name loophole --restart unless-stopped \
   -p 8787:8787 \
   -v loophole-data:/data \
   --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-  --security-opt systempaths=unconfined \
   -e LOOPHOLE_LLM_BASE_URL=https://api.deepseek.com/v1 \
   -e LOOPHOLE_LLM_API_KEY=sk-... \
   -e LOOPHOLE_LLM_MODEL=deepseek-chat \
@@ -149,10 +143,8 @@ docker run -d --name loophole --restart unless-stopped \
 - On **AppArmor-enabled hosts** (typical Ubuntu/Debian VPS) add `--security-opt apparmor=unconfined`;
   Docker's `docker-default` AppArmor profile contains `deny mount,`. NixOS does not need it.
 - Keep the container unprivileged: **do not** add `--cap-add SYS_ADMIN` or `--privileged`; they are
-  not a substitute for either option and weaken isolation.
-- `systempaths=unconfined` is a Docker-CLI option. Docker Compose 5.8.1 accepts both entries under
-  `security_opt` (verified); older Compose releases that forward unknown options to the daemon may
-  reject it — use `docker run` or test your Compose version.
+  not a substitute for the seccomp profile and weaken isolation.
+- Docker Compose 5.8.1 accepts `seccomp=...` under `security_opt` (verified).
 - Optional Freenet source reference (mounted read-only at `/freenet-src` in agent sandboxes):
 
   ```bash
@@ -161,9 +153,10 @@ docker run -d --name loophole --restart unless-stopped \
   ```
 
   `sandbox check` should report `ok: true` (toolbox, bwrap, user namespaces, source mount).
-- For agent `nix` inside the sandbox (`allow_nix: true`), a Nix daemon must be reachable in the
-  container (mount the host `/nix` + `/nix/var/nix/daemon-socket` or run `nix-daemon` inside); the
-  default sandbox runs (`allow_nix: false`) work without it.
+- Agent `nix` inside the sandbox is **disabled** in the image (`LOOPHOLE_ALLOW_AGENT_NIX=0`): the
+  container has no Nix daemon/store DB and normal sandboxes have no `/proc` (nix reads
+  `/proc/self/exe`). Requests with `allow_nix: true` are rejected. To use it on a host, run the
+  NixOS module/workbench directly (not this image) with a Nix daemon.
 
 ## 3. Configuration (environment variables)
 
@@ -173,7 +166,7 @@ Chromium, so only the LLM key/node URL/optional tuning need setting. Real enviro
 win over `.env`; the image sets `LOOPHOLE_DATA_DIR=/data`, `LOOPHOLE_ADDR=0.0.0.0:8787`,
 `LOOPHOLE_SUBNET_DIR=/data/subnet`, `LOOPHOLE_CRATE_CACHE=/data/crate-cache`,
 `LOOPHOLE_FREENET_SRC=/data/freenet-source`, `FREENET_BIN`, `FDEV_BIN`, `SUBNET_BIN`,
-`BWRAP_BIN`, `LOOPHOLE_TOOLBOX`, and a safe `PATH`.
+`BWRAP_BIN`, `LOOPHOLE_TOOLBOX`, `LOOPHOLE_ALLOW_AGENT_NIX=0`, and a safe `PATH`.
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -190,6 +183,7 @@ win over `.env`; the image sets `LOOPHOLE_DATA_DIR=/data`, `LOOPHOLE_ADDR=0.0.0.
 | `LOOPHOLE_DATA_DIR` | No | `/data` | Persistent data directory |
 | `LOOPHOLE_FREENET_SRC` | No | `/data/freenet-source` | Freenet source reference checkout (mounted ro at `/freenet-src`) |
 | `LOOPHOLE_BROWSER_DISABLED` | No | `0` | Set `1` to disable the shared Chromium browser |
+| `LOOPHOLE_ALLOW_AGENT_NIX` | No | `0` (image) / `true` (host) | Allow runs to opt into agent `nix` self-serve tooling (`allow_nix`). Keep `0` in Docker: no Nix daemon and no `/proc` in normal sandboxes; `allow_nix` requests are rejected. |
 | `RUST_LOG` | No | `info,freenet_loophole=info` | Tracing log filter |
 | `LOOPHOLE_AGENT_MCP_TOKEN` | No | auto-generated in `/data/subnet/` | Internal bearer token for agent MCP bridge |
 | `LOOPHOLE_AGENT_HOOK_TOKEN` | No | auto-generated in `/data/subnet/` | Internal bearer token for subagent-net policy hook |
@@ -228,7 +222,7 @@ Loophole distinguishes between two Freenet roles:
   nix build .#checks.x86_64-linux.docker-sandbox
   ```
 
-  It loads the Nix-built image into a NixOS VM with Docker, runs it with the seccomp profile and
-  `systempaths=unconfined`, and drives a full autonomous run under a mock LLM that calls
+  It loads the Nix-built image into a NixOS VM with Docker, runs it with only the seccomp profile
+  (no `systempaths`, caps or privileged mode), and drives a full autonomous run under a mock LLM that calls
   `tools.sandbox_exec` (bubblewrap + Nix toolbox) and asserts the sandbox marker.
   See [`docs/NIX.md`](docs/NIX.md) and [`seccomp/README.md`](seccomp/README.md).

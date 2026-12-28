@@ -48,11 +48,12 @@
 , diskSize ? 12288
 , cores ? 4
 # Extra `--security-opt` values (the seccomp profile itself is always added
-# below). `systempaths=unconfined` is required together with the profile:
-# Docker's masked/read-only /proc submounts otherwise make bwrap's `--proc
-# /proc` mount fail with "Can't mount proc on /proc: Operation not permitted".
-# See seccomp/README.md; no extra capabilities or privileged mode are needed.
-, extraSecurityOpts ? [ "systempaths=unconfined" ]
+# below). The default sandbox does not mount `/proc` and the image disables
+# agent `nix` (`LOOPHOLE_ALLOW_AGENT_NIX=0`), so the seccomp profile alone is
+# sufficient -- no `systempaths=unconfined`, capabilities or privileged mode.
+# (`allow_nix` sandboxes mount `/proc`; on Docker they would additionally need
+# `systempaths=unconfined`, which Swarm/CapRover cannot set.)
+, extraSecurityOpts ? [ ]
 , extraDockerArgs ? [ ]
 , dataDir ? "/var/lib/loophole"
 }:
@@ -79,6 +80,7 @@ let
     "LOOPHOLE_LLM_MODEL=mock"
     "LOOPHOLE_SUPERVISOR_POLL_MS=200"
     "LOOPHOLE_WRAPUP_GRACE_MS=1000"
+    "LOOPHOLE_ALLOW_AGENT_NIX=0"
   ];
 
   securityOpts =
@@ -205,10 +207,11 @@ pkgs.testers.nixosTest {
         health = machine.succeed("curl -fsS " + WORKBENCH + "/api/health")
         print("workbench health: " + health)
         machine.succeed(
-            "curl -fsS " + WORKBENCH + "/api/health | jq -e '.ok == true and .llm_configured == true'"
+            "curl -fsS " + WORKBENCH + "/api/health | jq -e '.ok == true and .llm_configured == true and .agent_nix_enabled == false'"
         )
         assert '"llm_model":"mock"' in health, "unexpected llm_model in health: " + health
         assert '"data_dir":"/data"' in health, "unexpected data_dir in health: " + health
+        assert '"agent_nix_enabled":false' in health, "agent nix must be disabled in the image: " + health
 
     with subtest("full autonomous run calls sandbox_exec inside the container"):
         try:

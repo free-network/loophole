@@ -135,21 +135,22 @@ there is no `Dockerfile`). It bundles the workbench, Chromium, the `subnet` side
 `freenet`/`fdev` and the Nix FHS toolbox, so full autonomous sandbox runs work. GitHub Actions
 (`.github/workflows/docker.yml`) builds `linux/amd64` + `linux/arm64` images and publishes a
 multi-arch manifest to `ghcr.io/free-network/loophole` (`latest` and `main` from `main`, `X.Y.Z`
-from `v*` tags, `sha-<short>` for every pushed commit; PRs build only).
+from `v*` tags, `sha-<short>` for every pushed commit; PRs build only). Agent `nix` is disabled in
+the image (`LOOPHOLE_ALLOW_AGENT_NIX=0`): it has no Nix daemon/store DB and normal sandboxes do
+not mount `/proc`.
 
 ```bash
 nix build .#dockerImage && docker load -i result     # -> freenet-loophole:latest
 docker run -d --name loophole -p 8787:8787 -v loophole-data:/data \
   --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-  --security-opt systempaths=unconfined \
   freenet-loophole:latest
 ```
 
-The two `security-opt` flags (and `apparmor=unconfined` on AppArmor hosts) are required for
-bubblewrap to create the agent sandbox inside Docker; see [`seccomp/README.md`](seccomp/README.md)
-and [`CAPROVER.md`](CAPROVER.md). `systempaths=unconfined` is a Docker CLI option and cannot be set
-on Docker Swarm/CapRover services, so the bwrap sandbox is unavailable in CapRover until Docker adds
-masked-path control there (the rest of the workbench works). The NixOS test
+The `seccomp` flag (and `apparmor=unconfined` on AppArmor hosts) is required for bubblewrap to
+create the agent sandbox inside Docker; see [`seccomp/README.md`](seccomp/README.md) and
+[`CAPROVER.md`](CAPROVER.md). Because normal sandboxes do not mount `/proc`, the profile alone is
+enough — no `systempaths=unconfined` — so Docker Swarm/CapRover can run the sandbox via its seccomp
+Service Update Override (see `seccomp/README.md` §5). The NixOS test
 `nix build .#checks.x86_64-linux.docker-sandbox` loads the image into a VM with Docker, runs it
 with the seccomp profile and a mock LLM, and verifies a full autonomous run calls
 `tools.sandbox_exec` (bwrap + toolbox) successfully.
@@ -466,10 +467,13 @@ runtime instead of the deterministic planner:
   budgets, re-prompts, approvals and controls.
 - **Sandbox.** Every tool call runs in a fresh **bubblewrap** sandbox from the pinned **Nix FHS
   toolbox** (`nix/toolbox`, `src/sandbox/`): read-only rootfs/toolbox, rw per-run `/workspace`,
-  ro `/skills`, `/freenet-src` and `/crate-src` (`CRATE_SRC=/crate-src`), tmpfs `/tmp`, fresh `/proc`, minimal `/dev`, env scrub (no LLM
-  keys/tokens), timeout/kill, output caps, no host home/etc/loopback. Testnet access goes through
-  a per-run Unix-socket relay; web access through an allowlisted CONNECT proxy; nix via the host
-  daemon with a pinned nixpkgs registry.
+  ro `/skills`, `/freenet-src` and `/crate-src` (`CRATE_SRC=/crate-src`), tmpfs `/tmp`, minimal
+  `/dev`, env scrub (no LLM keys/tokens), timeout/kill, output caps, no host home/etc/loopback.
+  `/proc` is mounted only for `allow_nix` runs (needed by nix); normal sandboxes omit it (which
+  also lets Docker/CapRover run the sandbox with just the seccomp profile). Testnet access goes
+  through a per-run Unix-socket relay; web access through an allowlisted CONNECT proxy; nix via
+  the host daemon with a pinned nixpkgs registry (disabled in the Docker image, which has no
+  Nix daemon).
 - **Operator target first.** The planner/goals prompts treat the operator goal as the only source
   of target scope: when it names an external target (repository/URL/app/contract/asset) that is
   not in the built-in catalog, the first wave is target intake — a `reverse`/`worker` agent

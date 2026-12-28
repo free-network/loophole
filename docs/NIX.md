@@ -26,7 +26,7 @@ See the plan/contract in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix
 | `subnet` sidecar (vendored `subagent-net`) | `packages.subnet` (`nix/subnet.nix`) **or** `scripts/build-subnet.sh`; set `SUBNET_BIN` / `subnetBin` |
 | `freenet`, `fdev` binaries (pinned static 1.0.0 builds) | `packages.freenet` / `packages.fdev` (`nix/freenet.nix`, hash-pinned GitHub release tarballs for `x86_64-linux`/`aarch64-linux`). Host binaries are still supported via `FREENET_BIN`/`FDEV_BIN` (`freenetBinary`/`fdevBinary`) or `PATH`. |
 | Nix FHS toolbox (`rootfs` + `manifest.json`) | `packages.toolbox` (`nix/toolbox` built with the pinned `freenet`/`fdev` above), **or** `scripts/build-toolbox.sh` / `nix-build nix/toolbox` with host binaries. Set `LOOPHOLE_TOOLBOX` / `toolboxDir` (the Docker image bakes it in). |
-| Docker image (Chromium + toolbox + subnet + freenet/fdev) | `packages.dockerImage` (`nix/docker-image.nix`, nixpkgs `dockerTools.buildLayeredImage`; no Dockerfile). Published as `ghcr.io/free-network/loophole` by `.github/workflows/docker.yml`; see §4.1 and [`CAPROVER.md`](../CAPROVER.md). The seccomp/systempaths flags for bubblewrap are documented in [`seccomp/README.md`](../seccomp/README.md). |
+| Docker image (Chromium + toolbox + subnet + freenet/fdev; agent nix disabled) | `packages.dockerImage` (`nix/docker-image.nix`, nixpkgs `dockerTools.buildLayeredImage`; no Dockerfile). Published as `ghcr.io/free-network/loophole` by `.github/workflows/docker.yml`; see §4.1 and [`CAPROVER.md`](../CAPROVER.md). The seccomp profile and flags for bubblewrap are documented in [`seccomp/README.md`](../seccomp/README.md). |
 | Freenet source reference (`/freenet-src` in tool sandboxes) | a checkout of `freenet/freenet-core` (`scripts/fetch-freenet-source.sh`), `LOOPHOLE_FREENET_SRC` / `freenetSrcDir` |
 | LLM key | your own; `envFile` (systemd `EnvironmentFile=`) or `.env`, never the Nix store |
 | Tests (`cargo test --lib`) | not run by the Nix build (`doCheck = false`: they need `freenet`, live loopback testnets and the toolbox). CI runs `cargo test --lib --locked`; `checks.docker-sandbox` is a NixOS VM test of the Docker image + seccomp + mock-LLM full run. |
@@ -54,9 +54,9 @@ The flake outputs:
   provided because Nix deprecates it (`nix flake check` warns); use `nixosModules.default`.
 - `checks.freenet-loophole` / `checks.docker-image` — build the package / Docker archive.
 - `checks.docker-sandbox` — NixOS VM test: loads the Nix-built image into Docker, runs it with
-  `seccomp/loophole-bwrap.json` + `--security-opt systempaths=unconfined`, serves a scripted mock
+  only `--security-opt seccomp=seccomp/loophole-bwrap.json`, serves a scripted mock
   OpenAI-compatible LLM, and verifies a full autonomous run completes after a successful
-  `tools.sandbox_exec` (real bubblewrap + Nix toolbox inside the container).
+  `tools.sandbox_exec` (real bubblewrap + Nix toolbox inside the container; agent nix disabled).
 
 ## 2. Prerequisites
 
@@ -180,21 +180,25 @@ nix build .#dockerImage                  # -> ./result (freenet-loophole.tar.gz)
 docker load -i result                    # -> freenet-loophole:latest
 docker run -d --name loophole -p 8787:8787 -v loophole-data:/data \
   --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
-  --security-opt systempaths=unconfined \
   freenet-loophole:latest
 ```
 
-**Sandbox flags.** The `sandbox_exec` sandbox needs both `--security-opt` options above. nixpkgs
-bubblewrap is not setuid; it creates unprivileged user namespaces (blocked by Docker's default
-seccomp profile), and Docker's default masked `/proc`+`/sys` submounts make bwrap's fresh procfs
-mount fail with `EPERM`. No `--cap-add`/`--privileged` is needed. On AppArmor-enabled hosts (typical
-Ubuntu VPS) also add `--security-opt apparmor=unconfined`. NixOS does not enable AppArmor by
-default. See [`seccomp/README.md`](../seccomp/README.md) for the profile contents, the matrix of
-what fails without each option, and the **CapRover/Swarm caveat** (`systempaths=unconfined` is a
-Docker CLI option and cannot be set on Swarm services, so the bwrap sandbox does not work in
-CapRover until Docker exposes masked-path control there; the rest of the workbench does). Docker
-Compose 5.8.1 accepts the same two entries under `security_opt`; older Compose releases may reject
-`systempaths=unconfined` (fall back to `docker run`).
+**Sandbox flags.** Normal `sandbox_exec` sandboxes need only
+`--security-opt seccomp=seccomp/loophole-bwrap.json`: nixpkgs bubblewrap is not setuid; it creates
+unprivileged user namespaces, which Docker's default seccomp profile blocks. No
+`--cap-add`/`--privileged` is needed. Normal sandboxes do **not** mount `/proc`; the fresh procfs
+mount was what required `--security-opt systempaths=unconfined` (Docker's masked `/proc`+`/sys`
+submounts make it fail with `EPERM`). `/proc` is mounted only for `allow_nix` sandboxes (nix reads
+`/proc/self/exe`), and the Docker image disables agent nix
+(`LOOPHOLE_ALLOW_AGENT_NIX=0`) at startup because it has no Nix daemon/store DB; requests with
+`allow_nix: true` are rejected. See [`seccomp/README.md`](../seccomp/README.md) for the profile
+contents, the failure matrix, and the Docker Swarm/CapRover Service Update Override (the profile
+alone is enough now, so the sandbox works in Swarm/CapRover too). On AppArmor-enabled hosts
+(typical Ubuntu VPS) also add `--security-opt apparmor=unconfined` (Swarm:
+`Privileges.AppArmor.Mode=disabled`); NixOS does not enable AppArmor by default. Docker Compose
+5.8.1 accepts `seccomp=...` under `security_opt`. If you enable `allow_nix` on a Docker host, add
+`--security-opt systempaths=unconfined` and provide a Nix daemon/store DB (not possible in
+Swarm).
 
 **Publishing.** `.github/workflows/docker.yml` builds `dockerImage` natively on `ubuntu-24.04`
 (amd64) and `ubuntu-24.04-arm` (arm64), loads/validates the image, pushes per-architecture
@@ -204,9 +208,11 @@ pushing). The first publish creates the package private; change its
 visibility in GitHub package settings. Deployment: [`CAPROVER.md`](../CAPROVER.md).
 
 The image does not include the live Freenet source checkout; fetch it into `/data` (or mount an
-existing checkout) with `/app/scripts/fetch-freenet-source.sh`. Agent `nix` inside the sandbox
-(`allow_nix: true`) additionally needs a Nix daemon (mount `/nix` + the daemon socket or run
-`nix-daemon` in the container); plain sandbox runs and the NixOS test use `allow_nix: false`.
+existing checkout) with `/app/scripts/fetch-freenet-source.sh`. Agent `nix` self-serve is disabled
+in the image (`LOOPHOLE_ALLOW_AGENT_NIX=0`): the container has no `/nix/var/nix` (no daemon socket
+or store DB) and normal sandboxes have no `/proc`, so `nix eval/build` cannot work; `allow_nix`
+requests are rejected. Use the NixOS module/direct workbench with a host Nix daemon if you need
+agent `nix`; plain sandbox runs and the NixOS test use `allow_nix: false`.
 
 ## 5. NixOS module (`services.loophole`)
 
@@ -472,6 +478,7 @@ with their defaults above.
 | `SUBNET_BIN` | `subnet` sidecar binary (default `<repo>/target/subnet-vendor/debug/subnet`; module: `subnetBin`). |
 | `LOOPHOLE_CHROMIUM_BIN` | Chromium/Chrome executable (default: auto-detect; wrapper/module: nixpkgs Chromium). |
 | `LOOPHOLE_BROWSER_DISABLED` | `1`/`true`/`yes`/`on` disables the shared browser feature. |
+| `LOOPHOLE_ALLOW_AGENT_NIX` | Default enabled; `0`/`false`/`no`/`off` rejects `allow_nix: true` runs (needs a host Nix daemon + `/proc`). The Docker image sets `0`. |
 | `LOOPHOLE_BROWSER_WIDTH` / `LOOPHOLE_BROWSER_HEIGHT` | Viewport, default `1440` / `900`. |
 | `BWRAP_BIN` | `bwrap` binary; module pins nixpkgs `bubblewrap`. |
 | `LOOPHOLE_LLM_BASE_URL` / `LOOPHOLE_LLM_API_KEY` / `LOOPHOLE_LLM_MODEL` | LLM endpoint/key/model (aliases `DEEPSEEK_*`, `OPENAI_API_KEY`; defaults DeepSeek). Put the key in `envFile`. |
@@ -501,7 +508,8 @@ with their defaults above.
 | Nix build says `Cargo.lock` / vendored crates mismatch | `cargoLock.lockFile = ../Cargo.lock`; after changing `Cargo.toml`/`Cargo.lock`, re-run `nix build` (or `nix flake update` for nixpkgs only). The `[patch.crates-io] freenet-test-network` path lives in `vendor/freenet-test-network` and is included in the build source. |
 | `nix flake check` runs `cargo test` or needs `freenet` | It should not: `doCheck = false`. `checks.freenet-loophole` builds the package, `checks.docker-image` builds the Docker archive, and `checks.docker-sandbox` runs a NixOS VM test (Docker + seccomp + mock LLM; no host `freenet`/LLM key or network needed). Run library tests in the devshell (`cargo test --lib --locked`) or CI. |
 | `bwrap: No permissions to create a new namespace` in Docker | Docker's default seccomp blocks unprivileged user namespaces. Run with `--security-opt seccomp=seccomp/loophole-bwrap.json`. |
-| `bwrap: Can't mount proc on /proc: Operation not permitted` in Docker | Docker's default masked/read-only `/proc`+`/sys` submounts. Add `--security-opt systempaths=unconfined` (Docker CLI only; not settable on Swarm/CapRover — see [`seccomp/README.md`](../seccomp/README.md)). |
+| `bwrap: Can't mount proc on /proc: Operation not permitted` in Docker | Only `allow_nix` sandboxes mount `/proc`. Either run with `allow_nix: false` (default; Docker image disables it) or add `--security-opt systempaths=unconfined` (Docker CLI only; not settable on Swarm/CapRover — see [`seccomp/README.md`](../seccomp/README.md)). |
+| `agent nix (allow_nix) is disabled on this server` | `LOOPHOLE_ALLOW_AGENT_NIX=0` (the Docker image default). Hosts with a Nix daemon can set it to `true`; Docker/CapRover cannot run agent nix (no daemon/store DB, no `/proc` in normal sandboxes). |
 | `bwrap: mount_setattr() failed at "/newroot"` | The seccomp profile must allow `mount_setattr` for nixpkgs bubblewrap ≥ 0.13; use `seccomp/loophole-bwrap.json` from this repo. |
 | `bwrap: Failed to mount tmpfs: No such file or directory` in a custom image | The image root must contain `/tmp`; the Nix `dockerImage` creates it. |
 | `nix develop` picks up stale OpenSSL paths | The gitignored `.cargo/config.toml` may point at old store paths; the devshell exports `OPENSSL_DIR`/`OPENSSL_LIB_DIR`/`LD_LIBRARY_PATH` which win over Cargo's `[env]` defaults. Delete/regenerate `.cargo/config.toml` if it sets `rustflags` rpaths to paths that no longer exist. |
@@ -592,7 +600,7 @@ then-untracked `skills/web-app-pentesting`. After committing, rebuild `nix build
 `Cargo.lock`, the source files or those packaged directories change (the verified output is
 `/nix/store/d4zcrlqzmysn4h3zzgsfchzsilzshjbk-freenet-loophole-0.1.0`).
 
-### Docker image, seccomp profile and NixOS sandbox test verification (2026-12-28)
+### Docker image, seccomp profile, agent nix and NixOS sandbox test verification (2026-12-28)
 
 Verified on the NixOS workstation (Nix 2.36, Docker 29.10.1 / moby, Linux 6.18.67, flake nixpkgs
 `cdaea047fcab9e534ffff5011e32872ec500665d`):
@@ -602,30 +610,40 @@ Verified on the NixOS workstation (Nix 2.36, Docker 29.10.1 / moby, Linux 6.18.6
   `09d0cd66…`, fdev `d26a74a3…`).
 - **`nix build .#toolbox`** — built `/nix/store/2csgnhm…-loophole-toolbox` from the pinned binaries
   (no host `~/.local/bin` needed); `scripts/build-toolbox.sh` still works separately.
+- **`cargo test --lib --locked`** — `263 passed; 0 failed; 12 ignored` after the agent-nix/`/proc`
+  change, including new tests for `LOOPHOLE_ALLOW_AGENT_NIX` parsing, rejection of
+  `allow_nix: true` when disabled, and the bwrap argv mounting `/proc` only for `allow_nix` runs.
 - **`nix build .#dockerImage`** — built the `dockerTools.buildLayeredImage` archive (~1.1 GiB
-  compressed / 3.25 GB loaded, 100 layers) with Chromium (`chromium-159.0.8154.112` closure ~1.7 GiB
-  NAR / ~1.2 GiB unique), the toolbox, `subnet`, `freenet`/`fdev`, tini entrypoint, `/app/scripts/
-  fetch-freenet-source.sh`, `/etc` CA bundle + `fakeNss`, and the baked env/paths above. `docker
-  load -i` prints `Loaded image: freenet-loophole:latest`; labels are flat strings and the image
-  architecture is `amd64` on x86_64.
-- **Real-image seccomp verification** (`seccomp/README.md` §7.1) — with `--security-opt
-  seccomp=seccomp/loophole-bwrap.json --security-opt systempaths=unconfined` and **no capabilities
-  or privileged mode**: the bwrap probe exits 0; `freenet-loophole sandbox check` reports
-  `"ok": true` with all 9 checks passing (toolbox, bwrap 0.13.1, freenet source, host loopback
-  blocked, env scrubbed, toolbox tools, source/crate mounts, probe) and the workbench serves
-  `/api/health`. Profile-only (no `systempaths`) and default-seccomp runs fail as documented.
-- **`nix build .#checks.x86_64-linux.docker-sandbox`** — **passed** (`EXIT=0`): VM boot ~24 s;
-  `docker load` of the 1.1 GiB archive ~230 s while the host was under load; container start +
-  `/api/health` ~5 s; the full autonomous run ~6 s. The run reached `completed` with
-  `FULL_RUN_OK run=run_ed8ab072b586 status=completed goals_proven=1 goals_abandoned=1
-  sandbox_ok=1 facts=1 marker=LOOPHOLE_SANDBOX_OK`: the real `subnet` sidecar + real `agent-mcp`
-  stdio bridge + `tools.sandbox_exec` (bubblewrap 0.13.1 + Nix toolbox) ran inside the container,
-  and the sandbox command's `LOOPHOLE_SANDBOX_OK` stdout was cited as evidence. No Freenet testnet,
-  oracle vector, LLM key or external network is needed; the mock LLM runs in the VM and the
-  oracle-worded operator root goal is closed with `control__goal_abandon` while the agent-created
-  recon goal is proven with the sandbox evidence. The test node sets `documentation.enable =
-  false` to avoid building unused doc outputs and uses `--network host` only so the container can
-  reach the mock LLM on VM loopback.
+  compressed / 3.25 GB loaded) with Chromium (`chromium-159.0.8154.112` closure ~1.7 GiB NAR /
+  ~1.2 GiB unique), the toolbox, `subnet`, `freenet`/`fdev`, tini entrypoint, `/app/scripts/
+  fetch-freenet-source.sh`, `/etc` CA bundle + `fakeNss`, and the baked env (`LOOPHOLE_DATA_DIR`,
+  `LOOPHOLE_ADDR`, `LOOPHOLE_TOOLBOX`, `LOOPHOLE_ALLOW_AGENT_NIX=0`, …). `docker load -i` prints
+  `Loaded image: freenet-loophole:latest`; labels are flat strings and the image architecture is
+  `amd64` on x86_64.
+- **Real-image profile-only verification** — with **only** `--security-opt
+  seccomp=seccomp/loophole-bwrap.json` (no `systempaths=unconfined`, no capabilities, no privileged
+  mode): the bwrap probe exits 0; `freenet-loophole sandbox check` with a read-only Freenet source
+  mount reports `"ok": true` with all 9 checks passing (toolbox 0.13.1, bwrap 0.13.1, freenet
+  source, host loopback blocked, env scrubbed, toolbox tools, source/crate mounts, probe); the
+  workbench serves `/api/health` with `"agent_nix_enabled":false`; and
+  `POST /api/runs {"allow_nix":true,…}` is rejected with `agent nix (allow_nix) is disabled on
+  this server (LOOPHOLE_ALLOW_AGENT_NIX=0); …`. Default Docker seccomp fails with `No permissions
+  to create a new namespace`; an `allow_nix`-style `/proc` mount without `systempaths=unconfined`
+  fails with `Can't mount proc on /proc: Operation not permitted` (expected).
+- **`nix build .#checks.x86_64-linux.docker-sandbox`** — **passed** (`EXIT=0`): VM boot ~27 s;
+  `docker load` of the 1.1 GiB archive ~246 s while the host was under load; container start +
+  `/api/health` ~5 s; the full autonomous run ~6.1 s. The run reached `completed` with
+  `FULL_RUN_OK run=run_0a649d4964cb status=completed goals_proven=1 goals_abandoned=1
+  sandbox_ok=1 facts=1 marker=LOOPHOLE_SANDBOX_OK`: the container is started with only the seccomp
+  profile (no `systempaths`, caps or privileged mode), `/api/health.agent_nix_enabled == false` is
+  asserted, and the real `subnet` sidecar + real `agent-mcp` stdio bridge + `tools.sandbox_exec`
+  (bubblewrap 0.13.1 + Nix toolbox, no `/proc`) ran inside the container with the sandbox
+  command's `LOOPHOLE_SANDBOX_OK` stdout cited as evidence. No Freenet testnet, oracle vector, LLM
+  key or external network is needed; the mock LLM runs in the VM and the oracle-worded operator
+  root goal is closed with `control__goal_abandon` while the agent-created recon goal is proven
+  with the sandbox evidence. The test node sets `documentation.enable = false` to avoid building
+  unused doc outputs and uses `--network host` only so the container can reach the mock LLM on VM
+  loopback.
 - **`nix flake check --no-build --system x86_64-linux`** — `all checks passed!` (evaluates
   `checks.{freenet-loophole,docker-image,docker-sandbox}`, apps, devshell, NixOS modules and
   packages; `aarch64-linux` is omitted unless `--all-systems`).

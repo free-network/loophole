@@ -119,7 +119,8 @@ are saved in the run workspace (cite the returned relative `path` in facts/findi
   `binutils`/`xxd`, `wasm-tools`, `wabt` (`wasm2wat`, `wat2wasm`, …), `binaryen` (`wasm-opt`),
   `openssl`, `socat`, `nc`, `procps`, `iproute2`.
 - **Mounts:** `/workspace` (rw, per run), `/skills` (ro), `/freenet-src` (ro), `/run/loophole`
-  (relay/egress sockets), tmpfs `/tmp`, fresh `/proc`, minimal `/dev`. There is **no host home,
+  (relay/egress sockets), tmpfs `/tmp`, minimal `/dev`, and `/proc` only when the run enables nix
+  (`allow_nix`). There is **no host home,
   `/etc`, `/var`, Docker socket, or host loopback**.
 - **Env:** cleared and rebuilt from an allowlist. LLM keys and tokens are never present. `HOME`
   is `/workspace`; `TMPDIR` is `/tmp`. CA bundle is the rootfs Nix cacert
@@ -142,10 +143,13 @@ are saved in the run workspace (cite the returned relative `path` in facts/findi
     `crates.io`, `static.crates.io`, `index.crates.io`. Everything else is denied and logged.
   - `network` arg to `sandbox_exec`: `none | lab | web | lab+web` (default `lab+web` when the run
     allows it). `direct` is denied. No approvals are needed for allowlisted web or the relay.
-- **Nix:** when the run allows nix, `/nix` is mounted rw, the host daemon socket is forwarded and
-  a pinned nixpkgs registry is configured (`nix eval --raw nixpkgs#hello.name`,
-  `nix shell nixpkgs#<pkg> -c <cmd>`). Arbitrary flake URLs are denied. Nix fetches go through
-  the host daemon/cache (no sandbox internet needed).
+- **Nix:** only when the run allows nix (`allow_nix=true`) and the server has a Nix daemon; the
+  Docker image sets `LOOPHOLE_ALLOW_AGENT_NIX=0` (no daemon/store DB) and denies nix requests.
+  When enabled, `/nix` is mounted rw, `/proc` is mounted (nix reads `/proc/self/exe`), the host
+  daemon socket is forwarded and a pinned nixpkgs registry is configured
+  (`nix eval --raw nixpkgs#hello.name`, `nix shell nixpkgs#<pkg> -c <cmd>`). Arbitrary flake URLs
+  are denied. Nix fetches go through the host daemon/cache (no sandbox internet needed). Normal
+  sandboxes (no `allow_nix`) do **not** mount `/proc` or open `/nix` rw.
 - **Limits:** default timeout 120 s (max 600 s), output capped (default 1 MiB/stream; excess is
   truncated and stored as evidence), process group killed on timeout. Commands run in a fresh
   PID/IPC/UTS/cgroup/net/mount namespace with `--die-with-parent`.
