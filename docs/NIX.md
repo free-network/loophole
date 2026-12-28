@@ -1,15 +1,16 @@
 # Running Loophole with Nix
 
 `flake.nix` packages the workbench binary, provides a `nix develop` shell for building and running
-from a checkout, and ships a NixOS module (`services.loophole`) that runs `freenet-loophole serve`
-as a systemd service.
+from a checkout, ships a NixOS module (`services.loophole`) that runs `freenet-loophole serve`
+as a systemd service, and builds the Docker image entirely with nixpkgs `dockerTools`
+(`packages.dockerImage`, published to GHCR by `.github/workflows/docker.yml`).
 
-The flake intentionally does **not** try to build everything the workbench can drive. `freenet`,
-`fdev`, the Nix FHS toolbox (which pins the real `freenet`/`fdev` binaries), the
-`subagent-net` sidecar and the Freenet source reference are inputs that differ per host or require
-host-binaries not available in nixpkgs. They are module options (and, where possible, flake
-packages/scripts) so a plain `serve` works from the flake alone and agent/browser features are
-opt-in.
+`freenet`/`fdev` are not in nixpkgs, but the flake hash-pins the upstream 1.0.0 release tarballs
+(`nix/freenet.nix`), builds `packages.freenet`/`packages.fdev`, and uses them for
+`packages.toolbox` (the Nix FHS rootfs) and the Docker image, so agent sandboxes and autonomous
+runs work without host-local `~/.local/bin` binaries. The Freenet source reference (a live
+checkout) and the LLM key deliberately remain per-host/runtime inputs (module options / env /
+`/data` volume).
 
 See the plan/contract in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §6.
 
@@ -19,15 +20,16 @@ See the plan/contract in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix
 | --- | --- |
 | `freenet-loophole` release binary + embedded web UI | `packages.freenet-loophole` (`nix/package.nix`, `rustPlatform.buildRustPackage`, `Cargo.lock` via `cargoLock.lockFile`) |
 | `assets/`, `skills/`, `prompts/agent/` | installed under `$out/share/loophole/` and selected by the wrapper's default env (overridable with `LOOPHOLE_ASSETS_DIR` / `LOOPHOLE_SKILLS_DIR` / `LOOPHOLE_PROMPTS_DIR`) |
-| Chromium for the shared browser | nixpkgs `chromium` (default `LOOPHOLE_CHROMIUM_BIN`; module option `chromiumBinary`) |
+| Chromium for the shared browser | nixpkgs `chromium` (default `LOOPHOLE_CHROMIUM_BIN`; module option `chromiumBinary`; included in the Docker image) |
 | `node` (Radica client-fold vectors, R-01 cross-check) | nixpkgs `nodejs` (on the package, devShell and service PATH) |
 | Build/runtime helpers (`bwrap`, `socat`, `jq`, `curl`, `git`, `coreutils`, `gnugrep`, `gnused`) | nixpkgs; on the package wrapper PATH and service PATH |
 | `subnet` sidecar (vendored `subagent-net`) | `packages.subnet` (`nix/subnet.nix`) **or** `scripts/build-subnet.sh`; set `SUBNET_BIN` / `subnetBin` |
-| `freenet`, `fdev` binaries (pinned static 1.0.0 builds) | **not packaged** (not in nixpkgs). Set `FREENET_BIN`/`FDEV_BIN` (`freenetBinary`/`fdevBinary`) or put them on `PATH` |
-| Nix FHS toolbox (`rootfs` + `manifest.json`) | **not packaged as a flake output**: it embeds the host's pinned `freenet`/`fdev` binaries. Build with `scripts/build-toolbox.sh` / `nix-build nix/toolbox`, then set `LOOPHOLE_TOOLBOX` / `toolboxDir` |
+| `freenet`, `fdev` binaries (pinned static 1.0.0 builds) | `packages.freenet` / `packages.fdev` (`nix/freenet.nix`, hash-pinned GitHub release tarballs for `x86_64-linux`/`aarch64-linux`). Host binaries are still supported via `FREENET_BIN`/`FDEV_BIN` (`freenetBinary`/`fdevBinary`) or `PATH`. |
+| Nix FHS toolbox (`rootfs` + `manifest.json`) | `packages.toolbox` (`nix/toolbox` built with the pinned `freenet`/`fdev` above), **or** `scripts/build-toolbox.sh` / `nix-build nix/toolbox` with host binaries. Set `LOOPHOLE_TOOLBOX` / `toolboxDir` (the Docker image bakes it in). |
+| Docker image (Chromium + toolbox + subnet + freenet/fdev) | `packages.dockerImage` (`nix/docker-image.nix`, nixpkgs `dockerTools.buildLayeredImage`; no Dockerfile). Published as `ghcr.io/free-network/loophole` by `.github/workflows/docker.yml`; see §4.1 and [`CAPROVER.md`](../CAPROVER.md). The seccomp/systempaths flags for bubblewrap are documented in [`seccomp/README.md`](../seccomp/README.md). |
 | Freenet source reference (`/freenet-src` in tool sandboxes) | a checkout of `freenet/freenet-core` (`scripts/fetch-freenet-source.sh`), `LOOPHOLE_FREENET_SRC` / `freenetSrcDir` |
 | LLM key | your own; `envFile` (systemd `EnvironmentFile=`) or `.env`, never the Nix store |
-| Tests (`cargo test --lib`) | not run by the Nix build (`doCheck = false`: they need `freenet`, live loopback testnets and the toolbox). CI runs `cargo test --lib --locked` |
+| Tests (`cargo test --lib`) | not run by the Nix build (`doCheck = false`: they need `freenet`, live loopback testnets and the toolbox). CI runs `cargo test --lib --locked`; `checks.docker-sandbox` is a NixOS VM test of the Docker image + seccomp + mock-LLM full run. |
 | Other NixOS integration (Caddy/TLS auth, secrets management) | out of scope; keep the unauthenticated HTTP API on loopback or front it yourself |
 
 The flake outputs:
@@ -38,12 +40,23 @@ The flake outputs:
   `vendor/subagent-net` with default features off (same as `scripts/build-subnet.sh`; no web UI /
   fastembed router; the web UI is a placeholder page). Verified in this session (`--version` →
   `subnet 0.1.0`); the first build takes ~7 minutes on 16 cores.
+- `packages.freenet` / `packages.fdev` — pinned static 1.0.0 release binaries extracted from the
+  hash-pinned upstream tarballs (`nix/freenet.nix`).
+- `packages.toolbox` — the Nix FHS toolbox (`rootfs` + `manifest.json`) built with those pinned
+  binaries; this is what the Docker image and NixOS module can point at.
+- `packages.dockerImage` (alias `packages.docker`) — the **Nix-built Docker image** archive
+  (`freenet-loophole.tar.gz`, `docker load -i result` → `freenet-loophole:latest`). Includes
+  Chromium, the toolbox, subnet, freenet/fdev and the fetch-freenet-source helper.
 - `apps.default` / `apps.freenet-loophole` — `nix run .# -- …`.
 - `devShells.default` — build + run + browser + sandbox tooling (`nix/devshell.nix`).
 - `nixosModules.default` (aliases `nixosModules.freenet-loophole`, `nixosModules.loophole`) —
   `services.loophole` (`nix/module.nix`). The singular `nixosModule` output is intentionally not
   provided because Nix deprecates it (`nix flake check` warns); use `nixosModules.default`.
-- `checks.freenet-loophole` — builds the package (`nix flake check`).
+- `checks.freenet-loophole` / `checks.docker-image` — build the package / Docker archive.
+- `checks.docker-sandbox` — NixOS VM test: loads the Nix-built image into Docker, runs it with
+  `seccomp/loophole-bwrap.json` + `--security-opt systempaths=unconfined`, serves a scripted mock
+  OpenAI-compatible LLM, and verifies a full autonomous run completes after a successful
+  `tools.sandbox_exec` (real bubblewrap + Nix toolbox inside the container).
 
 ## 2. Prerequisites
 
@@ -93,7 +106,8 @@ cargo build --release
 ./target/release/freenet-loophole sandbox check
 ```
 
-`nix/toolbox/default.nix` is unchanged and `scripts/build-toolbox.sh` keeps working. If your
+`scripts/build-toolbox.sh` still builds the toolbox from host binaries; the flake's
+`packages.toolbox` uses the hash-pinned release binaries (`nix/freenet.nix`) instead. If your
 `freenet`/`fdev` binaries are not at `/home/maciej/.local/bin`, pass
 `--arg freenetBin /path --arg fdevBin /path` to `scripts/build-toolbox.sh`.
 
@@ -105,9 +119,12 @@ and point `FREENET_BIN`/`FDEV_BIN` at them (the shell picks up `~/.local/bin` au
 ```bash
 nix build .#default                       # -> ./result/bin/freenet-loophole
 nix build .#subnet                        # -> ./result/bin/subnet (optional sidecar; ~7 min first build)
+nix build .#toolbox                       # -> Nix FHS toolbox built with pinned freenet/fdev
+nix build .#dockerImage                   # -> ./result (gzip Docker archive; includes Chromium + toolbox)
 nix run .# -- init                        # one-off CLI (wrapper defaults apply)
 nix run .# -- serve --testnet --peers 2   # serve from the store
-nix flake check                           # builds checks.freenet-loophole
+nix flake check                           # builds checks.freenet-loophole + docker-image + docker-sandbox
+nix build .#checks.x86_64-linux.docker-sandbox   # NixOS test of Docker image + seccomp + sandbox run
 ```
 
 Installed layout of `packages.freenet-loophole`:
@@ -141,6 +158,55 @@ devshell's checkout-relative auto-detection): set `FREENET_BIN`, `FDEV_BIN`, `SU
 `--data-dir /tmp/loophole-test` (or set `LOOPHOLE_DATA_DIR`) to keep it elsewhere. Note that the
 binary loads `.env` from the current working directory (and from the repo root for locally built
 binaries); run from a neutral directory or point at a specific file with `LOOPHOLE_ENV_FILE`.
+
+### 4.1 Docker image (`dockerTools`) and GitHub publishing
+
+The image is built **entirely by Nix** with nixpkgs `dockerTools.buildLayeredImage`
+(`nix/docker-image.nix`); there is no `Dockerfile`. `packages.dockerImage` is a reproducible
+`freenet-loophole.tar.gz` archive containing:
+
+- the `freenet-loophole` package (release binary, embedded web UI, assets/skills/prompts);
+- Chromium (nixpkgs `chromium`, so the shared browser and `browser_*` agent tools work);
+- the pinned `freenet`/`fdev` binaries and the **Nix FHS toolbox** (`LOOPHOLE_TOOLBOX`);
+- the `subnet` sidecar (`SUBNET_BIN`), Nix bubblewrap (`BWRAP_BIN`), `tini`, and runtime tools;
+- `/app/scripts/fetch-freenet-source.sh`;
+- baked env: `LOOPHOLE_DATA_DIR=/data`, `LOOPHOLE_ADDR=0.0.0.0:8787`, `LOOPHOLE_SUBNET_DIR=/data/subnet`,
+  `LOOPHOLE_CRATE_CACHE=/data/crate-cache`, `LOOPHOLE_FREENET_SRC=/data/freenet-source`,
+  `FREENET_BIN`, `FDEV_BIN`, `SUBNET_BIN`, `BWRAP_BIN`, `LOOPHOLE_TOOLBOX`, and a `PATH` with
+  bash/coreutils/curl/git/jq/node/socat/openssl plus the package wrapper.
+
+```bash
+nix build .#dockerImage                  # -> ./result (freenet-loophole.tar.gz)
+docker load -i result                    # -> freenet-loophole:latest
+docker run -d --name loophole -p 8787:8787 -v loophole-data:/data \
+  --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
+  --security-opt systempaths=unconfined \
+  freenet-loophole:latest
+```
+
+**Sandbox flags.** The `sandbox_exec` sandbox needs both `--security-opt` options above. nixpkgs
+bubblewrap is not setuid; it creates unprivileged user namespaces (blocked by Docker's default
+seccomp profile), and Docker's default masked `/proc`+`/sys` submounts make bwrap's fresh procfs
+mount fail with `EPERM`. No `--cap-add`/`--privileged` is needed. On AppArmor-enabled hosts (typical
+Ubuntu VPS) also add `--security-opt apparmor=unconfined`. NixOS does not enable AppArmor by
+default. See [`seccomp/README.md`](../seccomp/README.md) for the profile contents, the matrix of
+what fails without each option, and the **CapRover/Swarm caveat** (`systempaths=unconfined` is a
+Docker CLI option and cannot be set on Swarm services, so the bwrap sandbox does not work in
+CapRover until Docker exposes masked-path control there; the rest of the workbench does). Docker
+Compose 5.8.1 accepts the same two entries under `security_opt`; older Compose releases may reject
+`systempaths=unconfined` (fall back to `docker run`).
+
+**Publishing.** `.github/workflows/docker.yml` builds `dockerImage` natively on `ubuntu-24.04`
+(amd64) and `ubuntu-24.04-arm` (arm64), loads/validates the image, pushes per-architecture
+manifests, and assembles multi-arch tags on `ghcr.io/free-network/loophole` (`latest` from `main`,
+`caprover` from the `caprover` branch, `X.Y.Z` from `v*` tags, `sha-<short>` for every pushed
+commit; PRs build without pushing). The first publish creates the package private; change its
+visibility in GitHub package settings. Deployment: [`CAPROVER.md`](../CAPROVER.md).
+
+The image does not include the live Freenet source checkout; fetch it into `/data` (or mount an
+existing checkout) with `/app/scripts/fetch-freenet-source.sh`. Agent `nix` inside the sandbox
+(`allow_nix: true`) additionally needs a Nix daemon (mount `/nix` + the daemon socket or run
+`nix-daemon` in the container); plain sandbox runs and the NixOS test use `allow_nix: false`.
 
 ## 5. NixOS module (`services.loophole`)
 
@@ -433,7 +499,11 @@ with their defaults above.
 | Nix build fails in OpenSSL/pkg-config (`openssl-sys`, `libssh2-sys`) | The package uses `pkg-config` + `openssl` (3.5.x) and ignores the gitignored host `.cargo/config.toml`. In the devshell the OpenSSL env vars are exported; for a manual non-Nix build, install `pkg-config`/OpenSSL headers. |
 | Nix build fails linking `-lsqlite3` / `-lssh2` (`cannot find -lsqlite3`) | nixpkgs' Cargo hook defaults to system libraries (`LIBSQLITE3_SYS_USE_PKG_CONFIG=1`, `LIBSSH2_SYS_USE_PKG_CONFIG=1`, …) while `Cargo.toml` asks for rusqlite's `bundled` feature and libssh2-sys vendors its source. `nix/package.nix` sets `dontCargoUseSystemLibs = true` so upstream feature resolution applies (OpenSSL/zlib still come from `buildInputs` + pkg-config). Do not remove it without also adding `sqlite`/`libssh2` build inputs. |
 | Nix build says `Cargo.lock` / vendored crates mismatch | `cargoLock.lockFile = ../Cargo.lock`; after changing `Cargo.toml`/`Cargo.lock`, re-run `nix build` (or `nix flake update` for nixpkgs only). The `[patch.crates-io] freenet-test-network` path lives in `vendor/freenet-test-network` and is included in the build source. |
-| `nix flake check` runs `cargo test` or needs `freenet` | It should not: `doCheck = false`; `checks.freenet-loophole` only builds the package. Run tests in the devshell (`cargo test --lib --locked`) or CI. |
+| `nix flake check` runs `cargo test` or needs `freenet` | It should not: `doCheck = false`. `checks.freenet-loophole` builds the package, `checks.docker-image` builds the Docker archive, and `checks.docker-sandbox` runs a NixOS VM test (Docker + seccomp + mock LLM; no host `freenet`/LLM key or network needed). Run library tests in the devshell (`cargo test --lib --locked`) or CI. |
+| `bwrap: No permissions to create a new namespace` in Docker | Docker's default seccomp blocks unprivileged user namespaces. Run with `--security-opt seccomp=seccomp/loophole-bwrap.json`. |
+| `bwrap: Can't mount proc on /proc: Operation not permitted` in Docker | Docker's default masked/read-only `/proc`+`/sys` submounts. Add `--security-opt systempaths=unconfined` (Docker CLI only; not settable on Swarm/CapRover — see [`seccomp/README.md`](../seccomp/README.md)). |
+| `bwrap: mount_setattr() failed at "/newroot"` | The seccomp profile must allow `mount_setattr` for nixpkgs bubblewrap ≥ 0.13; use `seccomp/loophole-bwrap.json` from this repo. |
+| `bwrap: Failed to mount tmpfs: No such file or directory` in a custom image | The image root must contain `/tmp`; the Nix `dockerImage` creates it. |
 | `nix develop` picks up stale OpenSSL paths | The gitignored `.cargo/config.toml` may point at old store paths; the devshell exports `OPENSSL_DIR`/`OPENSSL_LIB_DIR`/`LD_LIBRARY_PATH` which win over Cargo's `[env]` defaults. Delete/regenerate `.cargo/config.toml` if it sets `rustflags` rpaths to paths that no longer exist. |
 | `warning: Git tree … is dirty` / `Path 'flake.nix' is not tracked by Git` | Nix flakes in a git repo only see files tracked/staged in the index. `git add` new files (or `git add -N` while developing) before `nix build`/`nix flake check`. |
 
@@ -521,3 +591,45 @@ then-untracked `skills/web-app-pentesting`. After committing, rebuild `nix build
 `share/loophole/skills` reflects the committed tree; the output store path changes whenever
 `Cargo.lock`, the source files or those packaged directories change (the verified output is
 `/nix/store/d4zcrlqzmysn4h3zzgsfchzsilzshjbk-freenet-loophole-0.1.0`).
+
+### Docker image, seccomp profile and NixOS sandbox test verification (2026-12-28)
+
+Verified on the NixOS workstation (Nix 2.36, Docker 29.10.1 / moby, Linux 6.18.67, flake nixpkgs
+`cdaea047fcab9e534ffff5011e32872ec500665d`):
+
+- **`nix build .#freenet .#fdev`** — fetched and hash-checked the pinned v1.0.0 release tarballs
+  (`nix/freenet.nix`, x86_64 hashes match the host's `~/.local/bin` binaries: freenet
+  `09d0cd66…`, fdev `d26a74a3…`).
+- **`nix build .#toolbox`** — built `/nix/store/2csgnhm…-loophole-toolbox` from the pinned binaries
+  (no host `~/.local/bin` needed); `scripts/build-toolbox.sh` still works separately.
+- **`nix build .#dockerImage`** — built the `dockerTools.buildLayeredImage` archive (~1.1 GiB
+  compressed / 3.25 GB loaded, 100 layers) with Chromium (`chromium-159.0.8154.112` closure ~1.7 GiB
+  NAR / ~1.2 GiB unique), the toolbox, `subnet`, `freenet`/`fdev`, tini entrypoint, `/app/scripts/
+  fetch-freenet-source.sh`, `/etc` CA bundle + `fakeNss`, and the baked env/paths above. `docker
+  load -i` prints `Loaded image: freenet-loophole:latest`; labels are flat strings and the image
+  architecture is `amd64` on x86_64.
+- **Real-image seccomp verification** (`seccomp/README.md` §7.1) — with `--security-opt
+  seccomp=seccomp/loophole-bwrap.json --security-opt systempaths=unconfined` and **no capabilities
+  or privileged mode**: the bwrap probe exits 0; `freenet-loophole sandbox check` reports
+  `"ok": true` with all 9 checks passing (toolbox, bwrap 0.13.1, freenet source, host loopback
+  blocked, env scrubbed, toolbox tools, source/crate mounts, probe) and the workbench serves
+  `/api/health`. Profile-only (no `systempaths`) and default-seccomp runs fail as documented.
+- **`nix build .#checks.x86_64-linux.docker-sandbox`** — **passed** (`EXIT=0`): VM boot ~24 s;
+  `docker load` of the 1.1 GiB archive ~230 s while the host was under load; container start +
+  `/api/health` ~5 s; the full autonomous run ~6 s. The run reached `completed` with
+  `FULL_RUN_OK run=run_ed8ab072b586 status=completed goals_proven=1 goals_abandoned=1
+  sandbox_ok=1 facts=1 marker=LOOPHOLE_SANDBOX_OK`: the real `subnet` sidecar + real `agent-mcp`
+  stdio bridge + `tools.sandbox_exec` (bubblewrap 0.13.1 + Nix toolbox) ran inside the container,
+  and the sandbox command's `LOOPHOLE_SANDBOX_OK` stdout was cited as evidence. No Freenet testnet,
+  oracle vector, LLM key or external network is needed; the mock LLM runs in the VM and the
+  oracle-worded operator root goal is closed with `control__goal_abandon` while the agent-created
+  recon goal is proven with the sandbox evidence. The test node sets `documentation.enable =
+  false` to avoid building unused doc outputs and uses `--network host` only so the container can
+  reach the mock LLM on VM loopback.
+- **`nix flake check --no-build --system x86_64-linux`** — `all checks passed!` (evaluates
+  `checks.{freenet-loophole,docker-image,docker-sandbox}`, apps, devshell, NixOS modules and
+  packages; `aarch64-linux` is omitted unless `--all-systems`).
+- **Workflow** — `.github/workflows/docker.yml` publishes multi-arch manifests to
+  `ghcr.io/free-network/loophole`; `.github/workflows/ci.yml` additionally runs on pushes to
+  `caprover`. (GitHub-hosted runner execution is verified by the workflow run on the pushed
+  branch; the local NixOS test above is the reference check.)

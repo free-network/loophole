@@ -17,6 +17,12 @@
   pkg-config,
   openssl,
   zlib,
+  # `chromium` is a normal `callPackage` argument (auto-filled with nixpkgs'
+  # Chromium for the default package). Pass `chromium = null` for builds that
+  # must not pull in the Chromium closure (e.g. a Docker image that
+  # ships without a browser); the wrapper then leaves `LOOPHOLE_CHROMIUM_BIN`
+  # unset so the workbench falls back to its browser auto-detection/disabled
+  # behaviour.
   chromium,
   coreutils,
   bash,
@@ -65,20 +71,27 @@ let
     gnused
   ];
 
-  wrapper = builtins.toFile "freenet-loophole-wrapper.sh" ''
-    #!/bin/sh
-    # Nix wrapper: fill in default runtime paths for the packaged layout.
-    # Variables explicitly set by the caller (systemd, shell, .env loader) win.
-    : "''${LOOPHOLE_DATA_DIR:=''${XDG_DATA_HOME:-$HOME/.local/share}/loophole}"
-    : "''${LOOPHOLE_ASSETS_DIR:=@assets@}"
-    : "''${LOOPHOLE_SKILLS_DIR:=@skills@}"
-    : "''${LOOPHOLE_PROMPTS_DIR:=@prompts@}"
-    : "''${LOOPHOLE_CHROMIUM_BIN:=@chromium@}"
-    export LOOPHOLE_DATA_DIR LOOPHOLE_ASSETS_DIR LOOPHOLE_SKILLS_DIR LOOPHOLE_PROMPTS_DIR LOOPHOLE_CHROMIUM_BIN
-    PATH="@runtimePath@''${PATH:+:$PATH}"
-    export PATH
-    exec "@bin@" "$@"
-  '';
+  wrapper = builtins.toFile "freenet-loophole-wrapper.sh" (
+    ''
+      #!/bin/sh
+      # Nix wrapper: fill in default runtime paths for the packaged layout.
+      # Variables explicitly set by the caller (systemd, shell, .env loader) win.
+      : "''${LOOPHOLE_DATA_DIR:=''${XDG_DATA_HOME:-$HOME/.local/share}/loophole}"
+      : "''${LOOPHOLE_ASSETS_DIR:=@assets@}"
+      : "''${LOOPHOLE_SKILLS_DIR:=@skills@}"
+      : "''${LOOPHOLE_PROMPTS_DIR:=@prompts@}"
+      export LOOPHOLE_DATA_DIR LOOPHOLE_ASSETS_DIR LOOPHOLE_SKILLS_DIR LOOPHOLE_PROMPTS_DIR
+    ''
+    + lib.optionalString (chromium != null) ''
+      : "''${LOOPHOLE_CHROMIUM_BIN:=@chromium@}"
+      export LOOPHOLE_CHROMIUM_BIN
+    ''
+    + ''
+      PATH="@runtimePath@''${PATH:+:$PATH}"
+      export PATH
+      exec "@bin@" "$@"
+    ''
+  );
 in
 rustPlatform.buildRustPackage {
   inherit pname version src;
@@ -130,9 +143,12 @@ rustPlatform.buildRustPackage {
       --subst-var-by assets "$out/share/loophole/assets" \
       --subst-var-by skills "$out/share/loophole/skills" \
       --subst-var-by prompts "$out/share/loophole/prompts/agent" \
-      --subst-var-by chromium "${lib.getExe chromium}" \
       --subst-var-by runtimePath "${runtimePath}" \
       --subst-var-by bin "$out/libexec/freenet-loophole/freenet-loophole"
+    ${lib.optionalString (chromium != null) ''
+      substituteInPlace $out/bin/freenet-loophole \
+        --subst-var-by chromium "${lib.getExe chromium}"
+    ''}
   '';
 
   meta = with lib; {
