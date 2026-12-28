@@ -134,8 +134,8 @@ The container image is built **entirely by Nix** with nixpkgs `dockerTools` (`ni
 there is no `Dockerfile`). It bundles the workbench, Chromium, the `subnet` sidecar, pinned
 `freenet`/`fdev` and the Nix FHS toolbox, so full autonomous sandbox runs work. GitHub Actions
 (`.github/workflows/docker.yml`) builds `linux/amd64` + `linux/arm64` images and publishes a
-multi-arch manifest to `ghcr.io/free-network/loophole` (`latest` from `main`, `caprover` from the
-`caprover` branch, `X.Y.Z` from `v*` tags, `sha-<short>` for every pushed commit; PRs build only).
+multi-arch manifest to `ghcr.io/free-network/loophole` (`latest` and `main` from `main`, `X.Y.Z`
+from `v*` tags, `sha-<short>` for every pushed commit; PRs build only).
 
 ```bash
 nix build .#dockerImage && docker load -i result     # -> freenet-loophole:latest

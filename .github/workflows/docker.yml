@@ -19,13 +19,13 @@ name: Docker Image
 # `<tag>-arm64`. Tags are derived from the pushed ref:
 #
 #   push to main (default branch) : latest, main, sha-<7-char-sha>
-#   push to caprover              : caprover, sha-<7-char-sha>          (no latest)
 #   push of tag vX.Y.Z            : X.Y.Z, X.Y, X, sha-<7-char-sha>     (no latest)
 #   push of tag vX.Y.Z-<pre>      : X.Y.Z-<pre>, sha-<7-char-sha>       (no latest)
 #   push of any other v* tag      : <sanitized tag>, sha-<7-char-sha>   (no latest)
 #   pull_request                  : build + docker load only; nothing is pushed
 #   workflow_dispatch              : same tags as a push of the selected ref;
 #                                    `push: false` builds/loads without pushing
+#                                    (on a non-default branch: <branch>, sha-<7>)
 #
 # `latest` is only ever moved by a push to the default branch (never by tags or
 # other branches).
@@ -44,7 +44,7 @@ name: Docker Image
 
 on:
   push:
-    branches: [main, caprover]
+    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]

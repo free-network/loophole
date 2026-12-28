@@ -14,7 +14,6 @@ Tags are derived from the pushed ref:
 | Ref | Tags |
 | --- | --- |
 | push to `main` (default branch) | `latest`, `main`, `sha-<short>` |
-| push to `caprover` | `caprover`, `sha-<short>` (no `latest`) |
 | tag `vX.Y.Z` | `X.Y.Z`, `X.Y`, `X`, `sha-<short>` |
 | other `v*` tags | sanitized version tag, `sha-<short>` |
 | pull request | build + `docker load` only (nothing is pushed) |
@@ -61,13 +60,13 @@ The server listens on `0.0.0.0:8787` inside the container (`LOOPHOLE_ADDR=0.0.0.
    ```json
    {
      "schemaVersion": 2,
-     "imageName": "ghcr.io/free-network/loophole:caprover"
+     "imageName": "ghcr.io/free-network/loophole:latest"
    }
    ```
 
-   Use `:latest` for images published from `main`, `:caprover` for the `caprover` deployment
-   branch, or a version tag (`:X.Y.Z`) for a pinned release. CapRover does not build a Dockerfile
-   for this app; the image is built and published by GitHub Actions. If the repository is private
+   `:latest` tracks the `main` branch; use a version tag (`:X.Y.Z`) for a pinned release. CapRover
+   does not build a Dockerfile for this app; the image is built and published by GitHub Actions.
+   If the repository is private
    (or the GHCR package is still private), configure registry credentials for
    `ghcr.io` in CapRover first.
 3. Under **HTTP Settings**:
@@ -220,7 +219,7 @@ Loophole distinguishes between two Freenet roles:
 - CI: `.github/workflows/docker.yml` builds on native `ubuntu-24.04` (amd64) and
   `ubuntu-24.04-arm` (arm64) runners, loads the Nix archive, pushes one immutable per-architecture
   manifest `sha-<short>-<arch>`, then assembles the multi-arch tags listed above. The workflow only
-  pushes from `main`, `caprover` and `v*` tags; pull requests build/load without pushing.
+  pushes from `main` and `v*` tags; pull requests build/load without pushing.
 - The image is reproducible (pinned nixpkgs, hash-pinned Freenet release tarballs, fixed
   timestamps). No Docker daemon is needed to *build* it—only to load/push the archive.
 - Verify the sandbox wiring with the NixOS test:

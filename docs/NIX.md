@@ -198,9 +198,9 @@ Compose 5.8.1 accepts the same two entries under `security_opt`; older Compose r
 
 **Publishing.** `.github/workflows/docker.yml` builds `dockerImage` natively on `ubuntu-24.04`
 (amd64) and `ubuntu-24.04-arm` (arm64), loads/validates the image, pushes per-architecture
-manifests, and assembles multi-arch tags on `ghcr.io/free-network/loophole` (`latest` from `main`,
-`caprover` from the `caprover` branch, `X.Y.Z` from `v*` tags, `sha-<short>` for every pushed
-commit; PRs build without pushing). The first publish creates the package private; change its
+manifests, and assembles multi-arch tags on `ghcr.io/free-network/loophole` (`latest` and `main`
+from `main`, `X.Y.Z` from `v*` tags, `sha-<short>` for every pushed commit; PRs build without
+pushing). The first publish creates the package private; change its
 visibility in GitHub package settings. Deployment: [`CAPROVER.md`](../CAPROVER.md).
 
 The image does not include the live Freenet source checkout; fetch it into `/data` (or mount an
@@ -629,7 +629,9 @@ Verified on the NixOS workstation (Nix 2.36, Docker 29.10.1 / moby, Linux 6.18.6
 - **`nix flake check --no-build --system x86_64-linux`** — `all checks passed!` (evaluates
   `checks.{freenet-loophole,docker-image,docker-sandbox}`, apps, devshell, NixOS modules and
   packages; `aarch64-linux` is omitted unless `--all-systems`).
-- **Workflow** — `.github/workflows/docker.yml` publishes multi-arch manifests to
-  `ghcr.io/free-network/loophole`; `.github/workflows/ci.yml` additionally runs on pushes to
-  `caprover`. (GitHub-hosted runner execution is verified by the workflow run on the pushed
-  branch; the local NixOS test above is the reference check.)
+- **GitHub Actions** — `.github/workflows/docker.yml` builds `linux/amd64` + `linux/arm64` images
+  natively, loads/pushes per-architecture manifests and assembles the multi-arch tags on
+  `ghcr.io/free-network/loophole` (`latest`/`main` from `main`, `v*` tags, `sha-<short>`; PRs build
+  only). `.github/workflows/ci.yml` runs the cargo tests + release build on `main` pushes and PRs.
+  Exercised on PR #1 (canonical push + pull_request runs: both architectures built; publish and
+  manifest jobs succeeded; CI green). The local NixOS test above is the reference sandbox check.

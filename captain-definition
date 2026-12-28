@@ -1,4 +1,4 @@
 {
   "schemaVersion": 2,
-  "imageName": "ghcr.io/free-network/loophole:caprover"
+  "imageName": "ghcr.io/free-network/loophole:latest"
 }
