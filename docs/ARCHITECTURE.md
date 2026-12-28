@@ -1472,7 +1472,10 @@ surfaces. Full design: `docs/plans/autonomous-agent-runs.md`.
   scrub, timeout/output caps/process-group kill. `/proc` is mounted only for `allow_nix` runs
   (nix reads `/proc/self/exe`; the Docker image disables agent nix via
   `LOOPHOLE_ALLOW_AGENT_NIX=0` so normal sandboxes have no `/proc` and need only the seccomp
-  profile inside Docker). Network: always `--unshare-net`; testnet via a
+  profile inside Docker). Consequently `/dev/fd` is dangling in normal sandboxes: wrappers and
+  commands must not rely on Bash process substitution (`<(...)`); `sandbox-entry` reads
+  `/workspace/testnet.json` via a here-string so relay setup works with or without `/proc`.
+  Network: always `--unshare-net`; testnet via a
   per-run Unix-socket relay (same ports on sandbox loopback via `sandbox-entry`), web via an
   allowlisted CONNECT/HTTP proxy over a Unix socket (github.com/nix/PyPI/npm/crates listed by
   default, free; private/loopback/metadata IPs never allowed; DNS resolved once and pinned), nix

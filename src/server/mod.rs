@@ -3099,7 +3099,7 @@ mod tests {
             .unwrap();
         assert!(path.exists(), "snapshot file written");
 
-        delete_instance(State(state.clone()), Path("inst_delete_me".into()))
+        let _ = delete_instance(State(state.clone()), Path("inst_delete_me".into()))
             .await
             .unwrap();
         assert!(!path.exists(), "snapshot file removed with the instance record");

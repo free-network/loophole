@@ -125,6 +125,11 @@ are saved in the run workspace (cite the returned relative `path` in facts/findi
   (relay/egress sockets), tmpfs `/tmp`, minimal `/dev`, and `/proc` only when the run enables nix
   (`allow_nix`). There is **no host home,
   `/etc`, `/var`, Docker socket, or host loopback**.
+- **No `/proc` in normal sandboxes:** because `/dev/fd` points at `/proc/self/fd`, Bash process
+  substitution (`<(...)`) fails in non-nix sandboxes with `/dev/fd/63: No such file or directory`.
+  Use pipes, here-strings (`<<<`), command substitution (`$(...)`), or temp files instead; the
+  workbench's own `sandbox-entry` wrapper avoids process substitution so relay setup works in both
+  modes. Only `allow_nix` runs mount `/proc`.
 - **Env:** cleared and rebuilt from an allowlist. LLM keys and tokens are never present. `HOME`
   is `/workspace`; `TMPDIR` is `/tmp`. CA bundle is the rootfs Nix cacert
   (`/etc/ssl/certs/ca-bundle.crt`).

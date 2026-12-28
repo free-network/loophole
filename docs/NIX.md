@@ -193,7 +193,10 @@ submounts make it fail with `EPERM`). `/proc` is mounted only for `allow_nix` sa
 (`LOOPHOLE_ALLOW_AGENT_NIX=0`) at startup because it has no Nix daemon/store DB; requests with
 `allow_nix: true` are rejected. See [`seccomp/README.md`](../seccomp/README.md) for the profile
 contents, the failure matrix, and the Docker Swarm/CapRover Service Update Override (the profile
-alone is enough now, so the sandbox works in Swarm/CapRover too). On AppArmor-enabled hosts
+alone is enough now, so the sandbox works in Swarm/CapRover too). Without `/proc`, `/dev/fd` is a
+dangling symlink, so Bash process substitution (`<(...)`) and `mapfile < <(...)` fail with
+`/dev/fd/63: No such file or directory`; sandbox wrappers and agent commands must use pipes,
+here-strings, command substitution or temp files instead (`sandbox-entry` uses a here-string). On AppArmor-enabled hosts
 (typical Ubuntu VPS) also add `--security-opt apparmor=unconfined` (Swarm:
 `Privileges.AppArmor.Mode=disabled`); NixOS does not enable AppArmor by default. Docker Compose
 5.8.1 accepts `seccomp=...` under `security_opt`. If you enable `allow_nix` on a Docker host, add
@@ -509,6 +512,7 @@ with their defaults above.
 | `nix flake check` runs `cargo test` or needs `freenet` | It should not: `doCheck = false`. `checks.freenet-loophole` builds the package, `checks.docker-image` builds the Docker archive, and `checks.docker-sandbox` runs a NixOS VM test (Docker + seccomp + mock LLM; no host `freenet`/LLM key or network needed). Run library tests in the devshell (`cargo test --lib --locked`) or CI. |
 | `bwrap: No permissions to create a new namespace` in Docker | Docker's default seccomp blocks unprivileged user namespaces. Run with `--security-opt seccomp=seccomp/loophole-bwrap.json`. |
 | `bwrap: Can't mount proc on /proc: Operation not permitted` in Docker | Only `allow_nix` sandboxes mount `/proc`. Either run with `allow_nix: false` (default; Docker image disables it) or add `--security-opt systempaths=unconfined` (Docker CLI only; not settable on Swarm/CapRover — see [`seccomp/README.md`](../seccomp/README.md)). |
+| `/dev/fd/63: No such file or directory` / Bash process substitution fails in a sandbox | Non-nix sandboxes do not mount `/proc`, so `/dev/fd` (a symlink to `/proc/self/fd`) is dangling. Use pipes, here-strings (`<<<`), command substitution (`$(...)`) or temp files instead. Rebuild the toolbox (`scripts/build-toolbox.sh`) if a bundled wrapper still uses process substitution (`<(...)`); only `allow_nix` runs have `/proc`. |
 | `agent nix (allow_nix) is disabled on this server` | `LOOPHOLE_ALLOW_AGENT_NIX=0` (the Docker image default). Hosts with a Nix daemon can set it to `true`; Docker/CapRover cannot run agent nix (no daemon/store DB, no `/proc` in normal sandboxes). |
 | `bwrap: mount_setattr() failed at "/newroot"` | The seccomp profile must allow `mount_setattr` for nixpkgs bubblewrap ≥ 0.13; use `seccomp/loophole-bwrap.json` from this repo. |
 | `bwrap: Failed to mount tmpfs: No such file or directory` in a custom image | The image root must contain `/tmp`; the Nix `dockerImage` creates it. |

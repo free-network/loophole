@@ -57,7 +57,14 @@ let
   sandbox-entry = pkgs.writeShellScriptBin "sandbox-entry" ''
     set -euo pipefail
     if [ -f /workspace/testnet.json ] && [ -d /run/loophole/relay ]; then
-      mapfile -t ports < <(jq -r '.nodes[].ws_port' /workspace/testnet.json 2>/dev/null || true)
+      # Do NOT use process substitution (`mapfile < <(...)`) here: non-nix sandboxes do
+      # not mount /proc (Docker seccomp-only path), so /dev/fd -> /proc/self/fd is a
+      # dangling symlink and bash cannot open /dev/fd/63. A here-string needs no
+      # /dev/fd and works with or without /proc.
+      ports=()
+      while IFS= read -r p; do
+        ports+=("$p")
+      done <<< "$(jq -r '.nodes[].ws_port' /workspace/testnet.json 2>/dev/null || true)"
       i=0
       for p in "''${ports[@]:-}"; do
         [ -n "$p" ] || { i=$((i+1)); continue; }

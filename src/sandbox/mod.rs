@@ -359,6 +359,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Non-nix (default) lab sandbox: `sandbox-entry` must start the testnet relay without
+    /// `/proc` mounted. Regression test for the `/dev/fd/63` process-substitution failure that
+    /// broke every custom-vector oracle run (and any non-nix lab `sandbox_exec`) after normal
+    /// sandboxes stopped mounting `/proc`.
+    ///
+    /// `LOOPHOLE_SANDBOX_TESTS=1 cargo test --lib sandbox::tests::non_nix_lab_relay -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn non_nix_lab_relay_starts_without_proc() {
+        use crate::model::{NodeInfo, Run, RunStatus, Testnet, TestnetStatus};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (state, dir) = temp_state("lab-noproc");
+        let tb = toolbox_for(&state).expect("toolbox");
+        tb.require_ok().expect("toolbox ok");
+
+        // Fake testnet node: answers through the sandbox relay.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nrelay-ok").await;
+                    });
+                }
+            }
+        });
+        let tn = Testnet {
+            id: "tn_fake_proc".into(),
+            name: "fake-proc".into(),
+            status: TestnetStatus::Running,
+            gateways: 1,
+            peers: 0,
+            binary: "freenet".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            nodes: vec![NodeInfo {
+                index: 0,
+                role: "gateway".into(),
+                id: "gw0".into(),
+                ws_url: format!("ws://127.0.0.1:{port}/v1/contract/command"),
+                network_port: 0,
+                data_dir: dir.join("gw").display().to_string(),
+                log_path: dir.join("gw/peer.log").display().to_string(),
+                alive: true,
+                hosted: vec![],
+            }],
+            ..Default::default()
+        };
+        state.db.save_testnet(&tn).unwrap();
+        let run = Run {
+            id: "run_lab_noproc".into(),
+            goal: "non-nix lab relay test".into(),
+            status: RunStatus::Running,
+            target_testnet_id: Some("tn_fake_proc".into()),
+            ..Default::default()
+        };
+        let net = RunNetwork::start(&state, &run).await.expect("network");
+        assert!(net.testnet_json_path().is_file());
+
+        let mut s = SandboxSpec::new(&run.id, &net.workspace, &state.config.skills_dir);
+        s.network = NetworkProfile::Lab; // no egress, no internet needed
+        s.relay_dir = Some(net.relay_dir.clone());
+        s.testnet_id = Some("tn_fake_proc".into());
+        s.gateway_ws_port = Some(port);
+        s.shell = true;
+        s.timeout_secs = 60;
+        s.argv = vec![format!(
+            r#"set -e; test ! -e /proc/1 && echo "proc-missing"; curl --noproxy '*' -sS -m 10 http://127.0.0.1:{port}/"#
+        )];
+        let r = run_sandbox(&tb, &s).await.unwrap();
+        eprintln!("--- stdout ---\n{}\n--- stderr ---\n{}", r.stdout, r.stderr);
+        assert_eq!(r.exit_code, Some(0), "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("proc-missing"), "expected no /proc: {}", r.stdout);
+        assert!(r.stdout.contains("relay-ok"), "relay failed: {}", r.stdout);
+        net.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cheap regression guard for the oracle-run outage: non-nix sandboxes have no `/proc`,
+    /// so `/dev/fd` is dangling and bash process substitution (`<(...)`, e.g.
+    /// `mapfile < <(...)`) fails with `/dev/fd/63: No such file or directory`. The entry
+    /// wrapper must not use it (the real-bwrap test above verifies the behavior).
+    #[test]
+    fn sandbox_entry_avoids_proc_dependent_process_substitution() {
+        // Read the template at runtime: the Nix package source fileset excludes `nix/`,
+        // so a compile-time include would break `nix build`/packaged test sources.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("nix/toolbox/default.nix");
+        let Ok(nix) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let start = nix.find("sandbox-entry = ").expect("sandbox-entry block in nix/toolbox/default.nix");
+        let end = nix[start..]
+            .find("toolboxPkgs")
+            .map(|i| start + i)
+            .unwrap_or(nix.len());
+        let block = &nix[start..end];
+        let offending: Vec<&str> = block
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && l.contains("< <("))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "sandbox-entry must not use process substitution (no /dev/fd without /proc): {offending:?}"
+        );
+        assert!(block.contains("<<<"), "sandbox-entry should read testnet ports via here-string");
+    }
+
     /// Real sandbox checks for timeout, output caps, env scrub, workspace persistence and network denial.
     /// Requires the toolbox + a running testnet for the relay check; this test covers offline pieces.
     #[tokio::test]
