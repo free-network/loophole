@@ -1,0 +1,382 @@
+name: Docker Image
+
+# Build the Nix-packaged container image (`packages.<system>.dockerImage`, a
+# `dockerTools.buildLayeredImage` archive) on native runners for x86_64 and
+# aarch64, then publish a multi-arch manifest list to GitHub Container
+# Registry (GHCR).
+#
+# Image: ghcr.io/<repository-owner, lowercased>/loophole
+#
+# NOTE: the first publish creates the GHCR package as PRIVATE (a GITHUB_TOKEN
+# cannot change package visibility). To let anonymous pulls work, set the
+# package visibility to public in the repository's Packages settings:
+# https://github.com/<owner>?tab=packages  (Package settings -> Danger Zone).
+# The image config carries `org.opencontainers.image.source` so GHCR links the
+# package to this repository.
+#
+# Every published tag is a manifest list covering linux/amd64 and linux/arm64;
+# the per-architecture manifests are also published under `<tag>-amd64` and
+# `<tag>-arm64`. Tags are derived from the pushed ref:
+#
+#   push to main (default branch) : latest, main, sha-<7-char-sha>
+#   push of tag vX.Y.Z            : X.Y.Z, X.Y, X, sha-<7-char-sha>     (no latest)
+#   push of tag vX.Y.Z-<pre>      : X.Y.Z-<pre>, sha-<7-char-sha>       (no latest)
+#   push of any other v* tag      : <sanitized tag>, sha-<7-char-sha>   (no latest)
+#   pull_request                  : build + docker load only; nothing is pushed
+#   workflow_dispatch              : same tags as a push of the selected ref;
+#                                    `push: false` builds/loads without pushing
+#                                    (on a non-default branch: <branch>, sha-<7>)
+#
+# `latest` is only ever moved by a push to the default branch (never by tags or
+# other branches).
+#
+# Only the canonical repository (free-network/loophole, see CANONICAL_REPO in
+# the `meta` job) publishes. Pushes to forks -- including the PR branch when it
+# lives on a fork -- build and load both images but do not attempt a GHCR push
+# (fork tokens are frequently read-only for packages). An explicit
+# workflow_dispatch with `push: true` publishes from any repository.
+#
+# Runners: ubuntu-24.04 (x86_64) and ubuntu-24.04-arm (aarch64). Standard
+# GitHub-hosted arm64 runners are available for public repositories (this
+# repository is public), so both images are built natively -- no QEMU or
+# cross-compilation is involved. If the repository ever becomes private,
+# either use an arm64 larger runner or add a QEMU/binfmt build for aarch64.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Push images and manifests to GHCR (false = build and load only)'
+        type: boolean
+        default: true
+
+# Least privilege at the top level; only the jobs that publish to GHCR get
+# `packages: write`.
+permissions:
+  contents: read
+
+# One run per event + ref. A newer push/dispatch supersedes the previous one;
+# PRs cancel in-flight runs on each update. Tag pushes use a tag-scoped group,
+# so a release is never cancelled by activity on another ref.
+concurrency:
+  group: docker-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  meta:
+    name: Compute image metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tags: ${{ steps.meta.outputs.tags }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      push: ${{ steps.meta.outputs.push }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compute image name, tags and push flag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+
+          # GHCR requires a lowercase repository name. The image is always
+          # `<owner>/loophole`; the owner may contain uppercase characters.
+          image="ghcr.io/$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')/loophole"
+          default_branch="${DEFAULT_BRANCH:-main}"
+
+          # Exact first 7 hex characters of the checked-out commit. Reading
+          # HEAD from git also resolves annotated tags to their commit.
+          short_sha="$(git rev-parse HEAD | cut -c1-7)"
+          sha_tag="sha-${short_sha}"
+
+          # Docker tags allow [A-Za-z0-9_.-] and must not start with '.'/'-'.
+          sanitize_tag() {
+            printf '%s' "$1" \
+              | tr '[:upper:]' '[:lower:]' \
+              | sed -e 's/[^a-z0-9_.-]/-/g' -e 's/^[^a-z0-9_]*//' -e 's/[^a-z0-9_]*$//' \
+              | cut -c1-128
+          }
+
+          # Decide whether this run publishes to GHCR.
+          # - Pull requests never publish (and fork PRs only get a read-only
+          #   token from GitHub anyway).
+          # - Only the canonical repository publishes on push/tag events;
+          #   pushes to forks build and load the images without risking a
+          #   failure on a read-only fork token (or polluting a fork's GHCR).
+          # - A manual dispatch publishes by default and can opt out with
+          #   `push: false`; it is allowed from any repository.
+          canonical_repo="free-network/loophole"
+          push=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            push=false
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "${INPUT_PUSH:-true}" != "true" ]; then
+              push=false
+            fi
+          elif [ "$REPOSITORY" != "$canonical_repo" ]; then
+            push=false
+          fi
+
+          raw_tags=()
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Tags are unused for PRs; keep the output well-formed.
+            raw_tags=("$sha_tag")
+          elif [ "$REF_TYPE" = "tag" ]; then
+            # Version tag vX.Y.Z -> X.Y.Z, X.Y, X. Prereleases keep only their
+            # full suffixed version; other v* tags are published sanitized.
+            # Version tags never move `latest`.
+            version="${REF_NAME#v}"
+            if printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              major="${version%%.*}"
+              rest="${version#*.}"
+              minor="${rest%%.*}"
+              raw_tags=("$version" "${major}.${minor}" "$major" "$sha_tag")
+            elif printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'; then
+              raw_tags=("$version" "$sha_tag")
+            else
+              raw_tags=("$(sanitize_tag "$REF_NAME")" "$sha_tag")
+            fi
+          elif [ "$REF_TYPE" = "branch" ]; then
+            branch_tag="$(sanitize_tag "$REF_NAME")"
+            if [ "$REF_NAME" = "$default_branch" ]; then
+              # Only the default branch moves `latest`.
+              raw_tags=("latest" "$branch_tag" "$sha_tag")
+            else
+              raw_tags=("$branch_tag" "$sha_tag")
+            fi
+          else
+            raw_tags=("$sha_tag")
+          fi
+
+          # Drop empty and duplicate tags while preserving order.
+          tags=()
+          for tag in "${raw_tags[@]}"; do
+            [ -n "$tag" ] || continue
+            duplicate=false
+            for seen in "${tags[@]}"; do
+              if [ "$seen" = "$tag" ]; then
+                duplicate=true
+                break
+              fi
+            done
+            if [ "$duplicate" = false ]; then
+              tags+=("$tag")
+            fi
+          done
+
+          {
+            echo "image=${image}"
+            echo "short_sha=${short_sha}"
+            echo "push=${push}"
+            echo "tags<<__TAGS_EOF__"
+            printf '%s\n' "${tags[@]}"
+            echo "__TAGS_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "#### Docker image metadata"
+            echo ""
+            echo "- Image: \`${image}\`"
+            echo "- Commit: \`${short_sha}\`"
+            echo "- Publish: \`${push}\`"
+            echo "- Tags:"
+            for tag in "${tags[@]}"; do
+              echo "  - \`${tag}\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.arch }} image
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            system: x86_64-linux
+            runner: ubuntu-24.04
+          - arch: arm64
+            system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    env:
+      IMAGE: ${{ needs.meta.outputs.image }}
+      SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+      ARCH: ${{ matrix.arch }}
+      EXPECTED_SYSTEM: ${{ matrix.system }}
+    steps:
+      # The image bundles the full Nix closure of `freenet-loophole`, including
+      # Chromium and its GTK/GStreamer dependencies (~2 GiB), so the runner
+      # needs more headroom than the ~14 GiB baseline: reclaim the unused
+      # preinstalled toolchains before installing Nix and building.
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@v2
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Nix (flakes enabled)
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          # Cache the Nix build dependency closure (Rust toolchain, nixpkgs
+          # packages, vendored crates) keyed by the flake pin and packaging,
+          # not by `src/`: the crates are recompiled whenever the source
+          # changes, so keying on the source would create a new multi-GB cache
+          # per commit and blow the 10 GiB per-repository cache quota.
+          # `runner.arch` keeps the x86_64 and aarch64 stores in separate
+          # caches (the key also feeds the restore prefix below).
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/*.nix', 'nix/**/*.nix') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          # Only pushes to the default branch write caches: at most two caches
+          # (x86_64 + aarch64) are kept, and PR/tag/other-branch runs -- which
+          # can restore the default branch cache but must not evict it -- only
+          # read. Any branch/tag run can restore the default branch's caches
+          # per GitHub's cache scoping rules.
+          save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          # Keep each cache to ~4 GiB so both architecture caches stay well
+          # inside GitHub's 10 GiB per-repository cache quota. GC only deletes
+          # store paths unreachable from a GC root; the image tarball is rooted
+          # by the `result` symlink, so it always survives (unchanged-source
+          # runs can then skip the whole build). Build toolchain paths and the
+          # intermediate layer tars that GC trims are re-fetched/rebuilt as
+          # needed -- the conservative trade-off for staying under quota.
+          gc-max-store-size-linux: 4G
+
+      - name: Build Nix Docker image
+        run: |
+          set -euo pipefail
+          system="$(nix eval --raw --impure --expr builtins.currentSystem)"
+          echo "Nix system: ${system} (expected ${EXPECTED_SYSTEM})"
+          if [ "$system" != "$EXPECTED_SYSTEM" ]; then
+            echo "::error::Expected a ${EXPECTED_SYSTEM} runner, got Nix system ${system}"
+            exit 1
+          fi
+          # packages.<system>.dockerImage is a dockerTools.buildLayeredImage
+          # archive (gzip-compressed tar) tagged `freenet-loophole:latest`.
+          # `.#dockerImage` resolves against the native system of the runner.
+          nix build .#dockerImage --print-build-logs --accept-flake-config
+          ls -lhL result
+
+      - name: Load Docker image
+        id: load
+        run: |
+          set -euo pipefail
+          loaded="$(docker load -i result)"
+          printf '%s\n' "$loaded"
+          # dockerTools archives load as "Loaded image: freenet-loophole:latest";
+          # fall back to the agreed archive name if only an image ID is printed.
+          ref="$(printf '%s\n' "$loaded" | sed -n 's/^Loaded image: //p' | head -n1)"
+          if [ -z "$ref" ]; then
+            ref="freenet-loophole:latest"
+          fi
+          image_os="$(docker image inspect "$ref" --format '{{.Os}}')"
+          image_arch="$(docker image inspect "$ref" --format '{{.Architecture}}')"
+          echo "Loaded ${ref} (${image_os}/${image_arch})"
+          if [ "$image_os" != "linux" ] || [ "$image_arch" != "$ARCH" ]; then
+            echo "::error::Loaded image platform ${image_os}/${image_arch} does not match linux/${ARCH}"
+            exit 1
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ needs.meta.outputs.push == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push per-architecture image
+        if: ${{ needs.meta.outputs.push == 'true' }}
+        env:
+          LOCAL_REF: ${{ steps.load.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Push exactly one immutable per-arch tag per job; its manifest
+          # digest is what the `manifest` job later promotes to the final tags.
+          # Pushing the ~2 GB image once per architecture avoids re-uploading
+          # and re-compressing it for every tag.
+          ref="${IMAGE}:sha-${SHORT_SHA}-${ARCH}"
+          docker tag "$LOCAL_REF" "$ref"
+          docker push "$ref"
+
+  manifest:
+    name: Publish multi-arch manifests
+    needs: [meta, build]
+    if: ${{ needs.meta.outputs.push == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.meta.outputs.image }}
+      TAGS: ${{ needs.meta.outputs.tags }}
+      SHORT_SHA: ${{ needs.meta.outputs.short_sha }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble and publish multi-arch manifests
+        run: |
+          set -euo pipefail
+          base="sha-${SHORT_SHA}"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "::group::Publishing ${IMAGE}:${tag}"
+            # Promote the immutable per-arch manifests to <tag>-amd64 and
+            # <tag>-arm64. The sha tag already has those names from the build
+            # jobs, so only copy for the other tags.
+            if [ "$tag" != "$base" ]; then
+              for arch in amd64 arm64; do
+                docker buildx imagetools create --prefer-index=false \
+                  -t "${IMAGE}:${tag}-${arch}" "${IMAGE}:${base}-${arch}"
+              done
+            fi
+            # Create the multi-arch manifest list covering both architectures.
+            docker buildx imagetools create \
+              -t "${IMAGE}:${tag}" \
+              "${IMAGE}:${tag}-amd64" "${IMAGE}:${tag}-arm64"
+            docker buildx imagetools inspect "${IMAGE}:${tag}"
+            echo "::endgroup::"
+          done <<< "$TAGS"

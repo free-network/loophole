@@ -109,21 +109,50 @@ persist as SQLite overrides and take precedence over environment defaults.
 
 [`flake.nix`](flake.nix) provides a release package, a `nix develop` shell and a NixOS module
 (`services.loophole`) for running the workbench as a systemd service. The flake packages the Rust
-binary, the embedded web UI, `assets/`, `skills/` and `prompts/agent`; host-local inputs that are not
-in nixpkgs (`freenet`/`fdev`, the Nix FHS toolbox, the `subnet` sidecar and the Freenet source
-reference) stay module options or flake outputs so a plain `serve` works from the flake alone.
+binary, the embedded web UI, `assets/`, `skills/` and `prompts/agent`, the vendored `subnet`
+sidecar, hash-pinned `freenet`/`fdev` 1.0.0 release binaries, the Nix FHS toolbox (built from those
+binaries) and the **Nix-built Docker image** (`dockerTools`). The Freenet source reference and the
+LLM key remain runtime inputs (module options / env / `/data`).
 
 ```bash
 nix develop                                  # Rust/OpenSSL, Node.js, Python, bwrap, Chromium, Nix; cargo build --release
 nix build .#default                          # -> result/bin/freenet-loophole (wrapped: assets/skills/prompts + Chromium defaults)
 nix run .# -- serve --testnet --peers 2      # run from the Nix store (state under ~/.local/share/loophole unless overridden)
 nix build .#subnet                           # optional vendored subagent-net sidecar (autonomous runs)
-nix flake check                              # builds checks.freenet-loophole
+nix build .#toolbox                          # Nix FHS toolbox (built with pinned freenet/fdev)
+nix build .#dockerImage                      # Nix-built Docker image archive (Chromium + toolbox + subnet + freenet/fdev)
+nix flake check                              # checks: freenet-loophole, docker-image, docker-sandbox (NixOS test)
 ```
 
 The NixOS module options, example configuration, Chromium/browser requirements, `freenet`/`fdev`/
 toolbox/sidecar paths, sandbox (bwrap/unprivileged userns) prerequisites, data directories and
 troubleshooting are documented in [`docs/NIX.md`](docs/NIX.md).
+
+### Docker image (Nix-built, published from GitHub Actions)
+
+The container image is built **entirely by Nix** with nixpkgs `dockerTools` (`nix/docker-image.nix`;
+there is no `Dockerfile`). It bundles the workbench, Chromium, the `subnet` sidecar, pinned
+`freenet`/`fdev` and the Nix FHS toolbox, so full autonomous sandbox runs work. GitHub Actions
+(`.github/workflows/docker.yml`) builds `linux/amd64` + `linux/arm64` images and publishes a
+multi-arch manifest to `ghcr.io/free-network/loophole` (`latest` and `main` from `main`, `X.Y.Z`
+from `v*` tags, `sha-<short>` for every pushed commit; PRs build only).
+
+```bash
+nix build .#dockerImage && docker load -i result     # -> freenet-loophole:latest
+docker run -d --name loophole -p 8787:8787 -v loophole-data:/data \
+  --security-opt seccomp="$PWD/seccomp/loophole-bwrap.json" \
+  --security-opt systempaths=unconfined \
+  freenet-loophole:latest
+```
+
+The two `security-opt` flags (and `apparmor=unconfined` on AppArmor hosts) are required for
+bubblewrap to create the agent sandbox inside Docker; see [`seccomp/README.md`](seccomp/README.md)
+and [`CAPROVER.md`](CAPROVER.md). `systempaths=unconfined` is a Docker CLI option and cannot be set
+on Docker Swarm/CapRover services, so the bwrap sandbox is unavailable in CapRover until Docker adds
+masked-path control there (the rest of the workbench works). The NixOS test
+`nix build .#checks.x86_64-linux.docker-sandbox` loads the image into a VM with Docker, runs it
+with the seccomp profile and a mock LLM, and verifies a full autonomous run calls
+`tools.sandbox_exec` (bwrap + toolbox) successfully.
 
 ### Shared Chromium browser (agents + in-app Browser page)
 
@@ -684,9 +713,12 @@ web/         dependency-free SPA (embedded into the binary)
 .env.example template for the optional gitignored `.env` (LLM key/model/base URL, runtime settings)
 skills/      32 SKILL.md playbooks
 prompts/agent/ goals, planner and worker system prompts embedded in the generated cluster HCL
-flake.nix    Nix flake: release package, `nix develop` devshell, NixOS module (services.loophole)
-nix/         package/subnet/devshell/module definitions; nix/toolbox/ is the Nix FHS toolbox
-             definition (built by scripts/build-toolbox.sh; output gitignored)
+flake.nix    Nix flake: release package, `nix develop` devshell, NixOS module (services.loophole),
+             pinned freenet/fdev + Nix FHS toolbox + Docker image outputs
+nix/         package/subnet/devshell/module/freenet/docker-image definitions; nix/toolbox/ is the
+             Nix FHS toolbox definition; nix/tests/ holds the mock LLM, full-run driver and NixOS
+             Docker sandbox test
+seccomp/     Docker seccomp profile + flags needed for bubblewrap inside the Nix-built image
 scripts/     fetch-freenet-source.sh, build-toolbox.sh, build-subnet.sh
 vendor/subagent-net/ vendored agent runtime snapshot (MIT; see NOTICE.md)
 assets/      real Calliope/Radica WASM + captured states, pinned Radica client snapshot,

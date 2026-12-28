@@ -42,6 +42,9 @@ pub struct Config {
     pub agent_hook_token: String,
     /// Agent prompt directory (default prompts/agent).
     pub prompts_dir: PathBuf,
+    /// Default live Freenet node WS URL for read-only asset capture
+    /// (`LOOPHOLE_REAL_NODE_URL`, default `ws://127.0.0.1:7509/v1/contract/command`).
+    pub real_node_url: String,
     /// Chromium/Chrome executable for the shared browser (`LOOPHOLE_CHROMIUM_BIN`; default:
     /// auto-detect google-chrome-stable / google-chrome / chromium / chromium-browser).
     pub chromium_bin: Option<String>,
@@ -141,6 +144,10 @@ impl Config {
             manifest_dir().join("prompts/agent").to_string_lossy().to_string(),
         ));
         let crate_cache_dir = crate_cache_dir_from_env(&data_dir);
+        let real_node_url = match std::env::var("LOOPHOLE_REAL_NODE_URL") {
+            Ok(v) if !v.trim().is_empty() => crate::assets::capture::normalize_node_url(Some(&v)),
+            _ => crate::assets::capture::DEFAULT_REAL_NODE_URL.to_string(),
+        };
         let chromium_bin = std::env::var("LOOPHOLE_CHROMIUM_BIN")
             .ok()
             .map(|v| v.trim().to_string())
@@ -206,6 +213,7 @@ impl Config {
             agent_mcp_token,
             agent_hook_token,
             prompts_dir,
+            real_node_url,
             chromium_bin,
             browser_disabled,
             browser_width,

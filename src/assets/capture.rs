@@ -265,7 +265,11 @@ pub async fn capture_real(state: &Arc<AppState>, req: CaptureRealRequest) -> Res
     let (wasm, params, state_bytes) = if fetch_mode {
         let requested = contract_key_in.clone().unwrap_or_default();
         validate_contract_key(&requested)?;
-        let url = normalize_node_url(node_url_in.as_deref());
+        let url = normalize_node_url(
+            node_url_in
+                .as_deref()
+                .or(Some(state.config.real_node_url.as_str())),
+        );
         let mut client = WsClient::connect(&url)
             .await
             .map_err(|e| anyhow!("connect to node {url} for read-only capture failed: {e:#}"))?;
@@ -508,7 +512,7 @@ pub async fn capture_real(state: &Arc<AppState>, req: CaptureRealRequest) -> Res
                 if fetch_mode {
                     format!(
                         "Real-world contract captured read-only from {}",
-                        node_url_used.as_deref().unwrap_or(DEFAULT_REAL_NODE_URL)
+                        node_url_used.as_deref().unwrap_or(&state.config.real_node_url)
                     )
                 } else {
                     "Contract version registered from a manual capture/upload.".to_string()

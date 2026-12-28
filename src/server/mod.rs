@@ -335,6 +335,7 @@ fn settings_view(state: &AppState) -> Value {
             "agent_default_max_wall_secs": run_budget_view(s.agent_default_max_wall_secs),
             "agent_default_max_rounds": run_budget_view(s.agent_default_max_rounds),
             "freenet_binary": s.freenet_binary,
+            "real_node_url": state.config.real_node_url,
             "data_dir": state.config.data_dir.to_string_lossy(),
             "skills_dir": state.config.skills_dir.to_string_lossy(),
             "assets_dir": state.config.assets_dir.to_string_lossy(),

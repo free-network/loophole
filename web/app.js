@@ -1351,9 +1351,11 @@ function openAssetCaptureModal({ assetId = '', onDone = null } = {}) {
   Promise.all([
     api.get('/api/assets').catch(() => ({ assets: [] })),
     api.get('/api/contracts').catch(() => []),
-  ]).then(([assetsRes, contracts]) => {
+    api.get('/api/settings').catch(() => null),
+  ]).then(([assetsRes, contracts, settingsRes]) => {
     const assets = safeArray(assetsRes && assetsRes.assets ? assetsRes.assets : assetsRes);
     const presets = safeArray(contracts).filter((c) => c && c.id);
+    const defaultNodeUrl = (settingsRes && settingsRes.settings && settingsRes.settings.real_node_url) || 'ws://127.0.0.1:7509/v1/contract/command';
     const fixedAsset = !!assetId;
     const modal = openModal({
       kicker: 'REAL-WORLD CAPTURE',
@@ -1380,7 +1382,7 @@ function openAssetCaptureModal({ assetId = '', onDone = null } = {}) {
         </div>
         <div id="ac-fetch-fields" class="stack-sm">
           <div class="field"><label class="field-label" for="ac-key">Contract instance id / key <span class="req">*</span></label><input class="input mono" id="ac-key" type="text" placeholder="e.g. DPZS3nmaS8XRqLufy3cq4t2DWkfG8k22gi8jcbykRzAH" autocomplete="off" spellcheck="false"><p class="hint">Base58 contract instance id or contract key (code hash + params).</p></div>
-          <div class="field"><label class="field-label" for="ac-node">Node WS command URL</label><input class="input mono" id="ac-node" type="text" value="ws://127.0.0.1:7509/v1/contract/command" spellcheck="false"><p class="hint">Read-only GET only. Never point capture at a node you do not control for mutation — capture performs no writes.</p></div>
+          <div class="field"><label class="field-label" for="ac-node">Node WS command URL</label><input class="input mono" id="ac-node" type="text" value="${esc(defaultNodeUrl)}" spellcheck="false"><p class="hint">Read-only GET only. Never point capture at a node you do not control for mutation — capture performs no writes.</p></div>
         </div>
         <div id="ac-manual-fields" class="stack-sm" hidden>
           <div class="form-grid">
