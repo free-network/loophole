@@ -386,6 +386,17 @@ impl HubClient {
             .await
     }
 
+    /// Move a **root** agent (and, with `tree`, its children) onto the current cluster version
+    /// (`POST /v1/agents/{id}/upgrade {tree}`). History is copied into new agents with new ids;
+    /// the old agents are superseded/cancelled. Returns the new root id. An outdated agent is
+    /// never resumed by a node until it is upgraded.
+    pub async fn upgrade(&self, id: &str, tree: bool) -> Result<Spawned> {
+        let id = clean_id(id)?;
+        let body = serde_json::json!({ "tree": tree });
+        self.request(reqwest::Method::POST, &format!("/v1/agents/{id}/upgrade"), Some(&body))
+            .await
+    }
+
     /// Take messages addressed to the caller (`user:root` for the admin token).
     /// `timeout_ms = 0` drains without waiting.
     pub async fn inbox(&self, timeout_ms: u64) -> Result<Vec<Mail>> {

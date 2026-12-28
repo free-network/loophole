@@ -109,7 +109,7 @@ The hard rule that shapes everything: **a finding is only "confirmed" when a vec
 ### 1.2 Non-goals for this session
 
 - Distributed/multi-user/high-availability operation, Postgres, auth RBAC beyond a local token. (Borrow subagent-net's shape, not its HA.)
-- A full MITM traffic proxy, browser automation, sandboxed shell, Android/Ghidra/JEPA/chat-bridge/notifications (artex subsystems not relevant to Freenet contracts).
+- A full MITM traffic proxy, sandboxed shell, Android/Ghidra/JEPA/chat-bridge/notifications (artex subsystems not relevant to Freenet contracts). A **shared headless Chromium browser** was added later for web-application pentesting and browsing lab testnet UIs — see §2.3; it is not a traffic-interception proxy.
 - Reimplementing a WASM runtime. Contracts execute on the real `freenet` node; the engine never executes untrusted wasm in-process (stretch: a local wasm harness only for `get_state_delta`/summary-level unit tests).
 - Attacking the live public Freenet network or the user's node on port 7509. External nodes are **read-only by default** and mutation requires explicit target scope + approval.
 - Proving every historical vector from the prior audit; the catalog marks basis (confirmed by prior RE vs hypothesis) and the tool re-proves on its own testnet where possible.
@@ -182,6 +182,64 @@ Single binary `freenet-loophole`; one process; one SQLite database; optional emb
 5. **Deterministic mode is first-class.** With no LLM key, the same runs, vectors, UI and reports work via the deterministic planner.
 6. **Real WASM on real nodes.** No mocked contract semantics for accepted findings; optional fake backends for engine-loop unit tests only.
 7. **Small dependency surface, one process, one DB.** Avoid sqlx/Postgres/Node build/wasmtime.
+8. **The browser is a shared, policy-gated capability.** Agents drive their own page in one shared Chromium process; all browser egress goes through the workbench's loopback proxy so loopback/private targets are blocked independently of the model. Page content is untrusted data and normal tool-call auditing applies.
+
+### 2.3 Shared Chromium browser (`src/browser/`)
+
+Added after the initial workbench (implementation: `src/browser/{manager,net,policy,http,tools,tests}.rs`; full
+interface contract in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md)).
+
+- **One process, many pages.** `BrowserManager` launches a single headless-new Chromium
+  (`chromiumoxide` 0.9, auto-detected or `LOOPHOLE_CHROMIUM_BIN`) lazily on first use with a
+  persistent profile at `<data>/browser/profile` and viewport 1440×900
+  (`LOOPHOLE_BROWSER_WIDTH/HEIGHT`). Sessions are pages in the shared default context:
+  `operator` (the in-app Browser page) and `agent:<agent_id>` (one per worker/reverse agent).
+  Agent pages for a run are closed when the run becomes terminal.
+- **Egress enforcement.** Chromium is started with
+  `--proxy-server=http://127.0.0.1:<proxy>` + `--proxy-bypass-list=<-loopback>` (the latter
+  removes Chrome's implicit loopback bypass, verified empirically for HTTP, HTTPS CONNECT and
+  WebSocket), so every request — including loopback and WS traffic — hits
+  `BrowserProxy` (`net.rs`). The proxy allows public web (after DNS resolution the target must
+  be public) and loopback **only** on running lab-testnet node WS/HTTP ports (refreshed from
+  the DB, so newly started/stopped testnets take effect); it blocks `:8787`, `:7509`, other
+  loopback ports, private/link-local/CGNAT/metadata and special ranges. It handles CONNECT
+  tunnels (HTTPS/WSS/WS), plain HTTP forward requests and `Upgrade:` tunnels.
+- **Agent tools.** Nine `tools.browser_*` tools (tools role only: worker/reverse; never
+  goals/planner/retester; tool counts 62 control / 71 tools): `browser_navigate`,
+  `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
+  `browser_eval`, `browser_screenshot`, `browser_wait`. `browser_snapshot` assigns fresh
+  `data-lh-ref` (`e1…e150`) refs to visible interactive elements plus page text; clicks/types
+  address those refs or CSS selectors (auto-scrolled into view). Screenshots are saved inside
+  the run workspace under `browser/screenshots/`. Navigation is validated twice:
+  `src/browser/policy.rs` (`validate_agent_navigation`) in the handler and mirrored in the
+  pre-tool hook (`src/subnet/policy.rs::check_browser_navigate`), before the generic
+  `allow_hosts` approval ask. Allowed targets: running lab testnet node ports (node dashboard
+  `/`, web contracts `/v1/contract/web/<instance_id_b58>/`), free web-allowlist hosts, or
+  hosts in `allow_hosts` (operator-approved, max 32, exact / `.suffix` / `*.suffix`);
+  private/link-local/metadata and non-testnet loopback are denied even with `allow_hosts`.
+- **Operator API + Browser page.** `/api/browser/*` (`http.rs`): `GET /api/browser/status`,
+  `POST /api/browser/{session,navigate,history,input,close}`, and
+  `GET /api/browser/stream?session=&fps=1..4` — an SSE stream of JPEG frames (`event: frame`,
+  base64 data) with `status` events for the live view. The SPA's **Browser** page
+  (`#/browser`) renders that stream, has URL bar / back / forward / reload, click / type /
+  key / scroll forwarding, a session selector (operator + agent sessions) and a Testnet
+  quick-open panel for running testnet node dashboards and deployed web contracts. The
+  operator may navigate any public http(s) URL or a running lab-testnet node port; the proxy
+  enforces the same rules for subresources, redirects and page JavaScript.
+- **Safety.** Agent browser sessions are pages of a workbench-managed Chromium outside the
+  agent sandbox; the sandbox's own network isolation is unchanged. `/api/browser/*` is
+  loopback-only operator API; agent use goes through the audited MCP tool path. Disable the
+  feature with `LOOPHOLE_BROWSER_DISABLED=1`.
+
+### 2.4 Nix packaging (`flake.nix`, `nix/`)
+
+`flake.nix` packages the workbench for Nix/NixOS: `packages.default` (wrapped
+`freenet-loophole` with embedded UI and assets/skills/prompts), `packages.subnet`,
+`devShells.default` (Rust, Node, Chromium, bwrap, Nix, sandbox helpers), `checks` and
+`nixosModules.default` (`services.loophole` systemd service with options for the binary,
+data dir, bind address, environment file, embedded testnet, `freenet`/`fdev`/`subnet`/
+toolbox/source paths, Chromium binary and extra args). Host-local inputs not in nixpkgs stay
+module options or flake outputs. Usage is documented in [`docs/NIX.md`](NIX.md).
 
 ---
 
@@ -1319,7 +1377,7 @@ Estimates are agent-hours; parallelize across disjoint modules (model/db | freen
 | `server/engine.go` control: per-task cancel causes, per-intent control, `steerBox`, delete barrier, quiet mode | Pause/steer/one-intent control; no new writes after cancel; debounce planning | §5.7 pause/resume/steer/fork; supervisor cancels in-flight effects |
 | `report/` (claims_test, UTF-8 truncation, findings markdown, severity summary) | Report generation with claim checks, safe truncation, severity ordering | §10.4/§11.3 report generator; deterministic markdown + JSON |
 | `web/src/app/(main)/...` page map (tasks, findings, assets, traffic, skills, intercept, settings) | Page vocabulary, run detail, findings/evidence gallery | §8 page map; static SPA instead of Next.js |
-| **Ignore** | traffic proxy/MITM/egress/rewrite, browser/Android/Ghidra/JEPA, notifications/chat bridges, Postgres/migrations, Next.js, RSI/lessons, sandbox/landlock, LLM pool/policy/recorder, MCP containers, 270 routes, skill generation API | too heavy; not Freenet-contract specific |
+| **Ignore** | traffic proxy/MITM/egress/rewrite, Android/Ghidra/JEPA, notifications/chat bridges, Postgres/migrations, Next.js, RSI/lessons, sandbox/landlock, LLM pool/policy/recorder, MCP containers, 270 routes, skill generation API (a shared Chromium browser for web-application pentesting was added later — see §2.3; artex's traffic interception is still out of scope) | too heavy; not Freenet-contract specific |
 
 ### Attribution / license actions
 
@@ -1388,8 +1446,10 @@ surfaces. Full design: `docs/plans/autonomous-agent-runs.md`.
   The sidecar runs node agents on the local node; the workbench supervisor (`src/subnet/`) spawns
   top-level agents with `tenant = run_id`, polls/mirrors hub state, enforces run budgets, handles
   re-prompts, approvals and controls, and mirrors events into `agent_events`/SSE.
-- **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`, budget-capped),
-  `loophole-worker` (spawns none). Agent types are `isolated = true`; the planner spawns workers
+- **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`/`reverse`; worker and
+  reverse budgets are inherited from the planner tree by default, which the supervisor aligns to
+  the run token budget), `loophole-worker`/`loophole-reverse` (spawn none). Agent types are
+  `isolated = true`; the planner spawns workers
   via subagent-net builtins; workbench MCP `_meta` (`subnet/agent|parent|tenant`) resolves the
   run/intent and validates role/binding.
 - **Tool boundary:** `freenet-loophole agent-mcp --role control|tools` is a stdio MCP bridge

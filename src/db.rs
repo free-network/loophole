@@ -21,6 +21,94 @@ fn from_row<T: for<'a> serde::Deserialize<'a>>(s: String) -> Result<T> {
     Ok(serde_json::from_str(&s)?)
 }
 
+/// Role label used as the base of auto-assigned agent display names.
+pub fn agent_role_label(role: &str) -> &'static str {
+    match role {
+        "planner" => "Planner",
+        "goals" => "Goals",
+        "worker" => "Worker",
+        "reverse" => "Reverse",
+        "retester" => "Retester",
+        _ => "Agent",
+    }
+}
+
+/// The index of an auto-assigned name (`Planner` → 1, `Worker 3` → 3); `None` when `name` is
+/// not an auto name for `role`.
+pub fn auto_agent_number(name: &str, role: &str) -> Option<usize> {
+    let base = agent_role_label(role);
+    if name == base {
+        return Some(1);
+    }
+    let rest = name.strip_prefix(base)?.strip_prefix(' ')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// True when `name` looks auto-assigned for `role` (so a role correction can rename it).
+fn is_auto_agent_name(name: &str, role: &str) -> bool {
+    auto_agent_number(name, role).is_some()
+}
+
+/// Next free display name for an agent of `role` in `run_id` (rows are scoped by run id —
+/// retester rows use the retest id as their run id).
+///
+/// `Planner` and `Goals` are unnumbered while they are the only agent of that role in the run
+/// (`Planner`, `Planner 2`, `Planner 3`, … once a resume/upgrade spawns another); every other
+/// role is always numbered (`Worker 1`, `Worker 2`, …). Names are never reused and never
+/// depend on the agent id, so they stay stable across workbench restarts.
+fn next_agent_name(conn: &Connection, run_id: &str, role: &str, agent_id: &str) -> Result<String> {
+    let base = agent_role_label(role);
+    let mut stmt = conn.prepare("SELECT data FROM subnet_agents WHERE run_id = ?1 AND agent_id != ?2")?;
+    let rows = stmt.query_map(params![run_id, agent_id], |r| r.get::<_, String>(0))?;
+    let mut same_role = 0usize;
+    let mut max_n = 0usize;
+    for r in rows {
+        let row: SubnetAgent = from_row(r?)?;
+        // Rows that do not have a name yet (pre-name rows awaiting backfill) are not counted;
+        // the backfill walks them in creation order and names them one by one.
+        if row.role != role || row.name.is_empty() {
+            continue;
+        }
+        same_role += 1;
+        if let Some(n) = auto_agent_number(&row.name, role) {
+            max_n = max_n.max(n);
+        }
+    }
+    let always_number = !matches!(role, "planner" | "goals");
+    if same_role == 0 && !always_number {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base} {}", max_n.max(same_role) + 1))
+    }
+}
+
+/// Give rows created before display names existed their names, in creation order.
+fn backfill_agent_names(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT agent_id, data FROM subnet_agents ORDER BY created_at ASC, rowid ASC")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+    for (agent_id, data) in rows {
+        let mut row: SubnetAgent = match from_row(data) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !row.name.is_empty() {
+            continue;
+        }
+        row.name = next_agent_name(conn, &row.run_id, &row.role, &row.agent_id)?;
+        conn.execute(
+            "UPDATE subnet_agents SET data = ?2 WHERE agent_id = ?1",
+            params![agent_id, json(&row)?],
+        )?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -194,8 +282,22 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_retests_finding ON retests(finding_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_retests_asset ON retests(asset_id);
             CREATE INDEX IF NOT EXISTS idx_retests_status ON retests(status);
+            CREATE TABLE IF NOT EXISTS code_artifacts (
+                id TEXT PRIMARY KEY, data TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                language TEXT NOT NULL, asset_id TEXT, finding_id TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_updated ON code_artifacts(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_asset ON code_artifacts(asset_id);
+            CREATE INDEX IF NOT EXISTS idx_code_artifacts_finding ON code_artifacts(finding_id);
+            CREATE TABLE IF NOT EXISTS code_artifact_versions (
+                artifact_id TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
+                digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                PRIMARY KEY (artifact_id, version)
+            );
             "#,
         )?;
+        backfill_agent_names(&conn)?;
         Ok(())
     }
 
@@ -917,15 +1019,149 @@ impl Db {
 
     pub fn save_subnet_agent(&self, a: &SubnetAgent) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let created = if a.created_at.is_empty() { now_iso() } else { a.created_at.clone() };
+        let mut row = a.clone();
+        // Assign a stable display name the first time an agent is mirrored (and rename it when
+        // an unmirrored agent's role was guessed wrong — e.g. a reverse agent first registered
+        // as a worker). Existing names are never overwritten.
+        let existing: Option<SubnetAgent> = conn
+            .query_row(
+                "SELECT data FROM subnet_agents WHERE agent_id = ?1",
+                params![row.agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| from_row::<SubnetAgent>(s).ok());
+        let needs_name = row.name.is_empty()
+            || existing
+                .as_ref()
+                .is_some_and(|e| e.role != row.role && is_auto_agent_name(&e.name, &e.role));
+        if needs_name {
+            row.name = next_agent_name(&conn, &row.run_id, &row.role, &row.agent_id)?;
+        }
+        let created = if row.created_at.is_empty() { now_iso() } else { row.created_at.clone() };
         conn.execute(
             "INSERT INTO subnet_agents(agent_id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(agent_id) DO UPDATE SET data = excluded.data,
                run_id = excluded.run_id,
                created_at = CASE WHEN subnet_agents.created_at = '' THEN excluded.created_at ELSE subnet_agents.created_at END",
-            params![a.agent_id, a.run_id, json(a)?, created],
+            params![row.agent_id, row.run_id, json(&row)?, created],
         )?;
         Ok(())
+    }
+
+    /// Remap mirrored subagent-net agent ids after a hub `upgrade`: old→new UUID pairs.
+    ///
+    /// The hub's upgrade copies an agent tree's history into new agents and supersedes the old
+    /// ones; every workbench row that refers to the old agents (the run's planner id, mirrored
+    /// agents, intents, tool calls, facts, approvals, events, code artifacts, ...) must follow
+    /// the copy so the run continues seamlessly. Agent ids are UUIDs, so an exact textual
+    /// replace in the JSON/text columns is unambiguous — the same approach the hub uses to
+    /// remap the copied event log. Returns the number of rows changed.
+    pub fn remap_subnet_agent_ids(&self, pairs: &[(String, String)]) -> Result<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.unchecked_transaction()?;
+        // Tables whose JSON `data` can mention an agent id (run-scoped tables and the shared
+        // asset/code-artifact/retest library).
+        const DATA_TABLES: &[&str] = &[
+            "runs",
+            "intents",
+            "agents",
+            "goals",
+            "constraints",
+            "facts",
+            "findings",
+            "evidence",
+            "tool_calls",
+            "approvals",
+            "assets",
+            "asset_versions",
+            "asset_deployments",
+            "asset_relations",
+            "code_artifacts",
+            "code_artifact_versions",
+            "retests",
+            "custom_vectors",
+            "artifacts",
+            "reports",
+            "finding_assets",
+            "graph_edges",
+            "graph_nodes",
+        ];
+        let mut changed = 0usize;
+        for (old, new) in pairs {
+            if old.is_empty() || new.is_empty() || old == new {
+                continue;
+            }
+            for table in DATA_TABLES {
+                let sql = format!(
+                    "UPDATE {table} SET data = REPLACE(data, ?1, ?2) WHERE data LIKE '%' || ?1 || '%'"
+                );
+                changed += tx.execute(&sql, params![old, new])?;
+            }
+            // agent_events: agent_id column + JSON data.
+            changed += tx.execute(
+                "UPDATE agent_events SET agent_id = ?2, message = REPLACE(message, ?1, ?2), \
+                 data = REPLACE(data, ?1, ?2) \
+                 WHERE agent_id = ?1 OR message LIKE '%' || ?1 || '%' OR data LIKE '%' || ?1 || '%'",
+                params![old, new],
+            )?;
+            // subnet_agents: keep the old row as superseded history (it keeps its display
+            // name and links), and mirror the upgraded copy under the new id with a fresh
+            // name and the remapped parent link. The copy keeps the old row's report and
+            // transcript cursor; its usage snapshot is refreshed by the supervisor (the copy
+            // was built on the current cluster version, so it is not outdated).
+            let old_data: Option<String> = tx
+                .query_row(
+                    "SELECT data FROM subnet_agents WHERE agent_id = ?1",
+                    params![old],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(data) = old_data {
+                let new_exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM subnet_agents WHERE agent_id = ?1",
+                        params![new],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !new_exists {
+                    let mut row: SubnetAgent = from_row(data)?;
+                    row.agent_id = new.clone();
+                    row.parent_agent_id = row.parent_agent_id.and_then(|p| {
+                        pairs
+                            .iter()
+                            .find(|(o, _)| *o == p)
+                            .map(|(_, n)| n.clone())
+                            .or(Some(p))
+                    });
+                    row.name = String::new();
+                    row.created_at = now_iso();
+                    if let Some(u) = row.usage_json.as_object_mut() {
+                        u.insert("outdated".into(), Value::Bool(false));
+                        u.insert("superseded_by".into(), Value::Null);
+                    }
+                    row.name = next_agent_name(&tx, &row.run_id, &row.role, &row.agent_id)?;
+                    changed += tx.execute(
+                        "INSERT INTO subnet_agents(agent_id, run_id, data, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![row.agent_id, row.run_id, json(&row)?, row.created_at],
+                    )?;
+                }
+            }
+            // subnet_events: agent_id column + raw event JSON.
+            changed += tx.execute(
+                "UPDATE subnet_events SET agent_id = CASE WHEN agent_id = ?1 THEN ?2 ELSE agent_id END, \
+                 event_json = REPLACE(event_json, ?1, ?2) \
+                 WHERE agent_id = ?1 OR event_json LIKE '%' || ?1 || '%'",
+                params![old, new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn get_subnet_agent(&self, agent_id: &str) -> Result<Option<SubnetAgent>> {
@@ -1386,6 +1622,135 @@ impl Db {
         let mut out = Vec::new();
         for r in rows {
             out.push(from_row::<Retest>(r?)?);
+        }
+        Ok(out)
+    }
+
+    // ---- shared code artifacts -------------------------------------------
+
+    /// Insert a new artifact and its first version atomically (version 1).
+    pub fn create_code_artifact(&self, a: &CodeArtifact, v: &CodeArtifactVersion) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO code_artifacts(id, data, name, kind, language, asset_id, finding_id, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                a.id, json(a)?, a.name, a.kind, a.language, a.asset_id, a.finding_id,
+                a.created_at, a.updated_at
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO code_artifact_versions(artifact_id, version, data, digest, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![v.artifact_id, v.version, json(v)?, v.digest, v.created_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert artifact metadata (versions live in their own immutable table).
+    pub fn save_code_artifact(&self, a: &CodeArtifact) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO code_artifacts(id, data, name, kind, language, asset_id, finding_id, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, name = excluded.name,
+                kind = excluded.kind, language = excluded.language, asset_id = excluded.asset_id,
+                finding_id = excluded.finding_id, updated_at = excluded.updated_at",
+            params![
+                a.id, json(a)?, a.name, a.kind, a.language, a.asset_id, a.finding_id,
+                a.created_at, a.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_code_artifact(&self, id: &str) -> Result<Option<CodeArtifact>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row("SELECT data FROM code_artifacts WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_code_artifacts(&self) -> Result<Vec<CodeArtifact>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare("SELECT data FROM code_artifacts ORDER BY updated_at DESC, id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifact>(r?)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete an artifact and all of its version rows atomically. Returns whether it existed.
+    pub fn delete_code_artifact(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM code_artifact_versions WHERE artifact_id = ?1", params![id])?;
+        let removed = tx.execute("DELETE FROM code_artifacts WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Allocate the next immutable version number for an artifact and insert it atomically.
+    /// Returns the allocated version. The artifact row itself is not rewritten on version
+    /// adds (effective `updated_at` is derived from the latest version by the store).
+    pub fn append_code_artifact_version(&self, v: &mut CodeArtifactVersion) -> Result<u32> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM code_artifact_versions WHERE artifact_id = ?1",
+            params![v.artifact_id],
+            |r| r.get(0),
+        )?;
+        let next = u32::try_from(next).map_err(|_| anyhow::anyhow!("code artifact version overflow"))?;
+        v.version = next;
+        tx.execute(
+            "INSERT INTO code_artifact_versions(artifact_id, version, data, digest, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![v.artifact_id, v.version, json(v)?, v.digest, v.created_at],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn get_code_artifact_version(&self, artifact_id: &str, version: u32) -> Result<Option<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let s: Option<String> = conn
+            .query_row(
+                "SELECT data FROM code_artifact_versions WHERE artifact_id = ?1 AND version = ?2",
+                params![artifact_id, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        s.map(from_row).transpose()
+    }
+
+    pub fn list_code_artifact_versions(&self, artifact_id: &str) -> Result<Vec<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT data FROM code_artifact_versions WHERE artifact_id = ?1 ORDER BY version ASC",
+        )?;
+        let rows = stmt.query_map(params![artifact_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifactVersion>(r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_code_artifact_versions(&self) -> Result<Vec<CodeArtifactVersion>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT data FROM code_artifact_versions ORDER BY artifact_id ASC, version ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(from_row::<CodeArtifactVersion>(r?)?);
         }
         Ok(out)
     }

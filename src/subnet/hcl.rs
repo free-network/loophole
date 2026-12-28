@@ -100,6 +100,13 @@ pub const CONTROL_TOOLS: &[&str] = &[
     "skill_delete",
     "skill_resource_write",
     "lab_instance_state",
+    // shared code artifacts (workbench-wide code library; read + author)
+    "artifact_list",
+    "artifact_get",
+    "artifact_materialize",
+    "artifact_create",
+    "artifact_version_add",
+    "artifact_update",
 ];
 
 pub const TOOLS_TOOLS: &[&str] = &[
@@ -164,6 +171,24 @@ pub const TOOLS_TOOLS: &[&str] = &[
     "skill_resource_write",
     "evidence_write",
     "lab_instance_state",
+    // shared code artifacts (workbench-wide code library; read + author)
+    "artifact_list",
+    "artifact_get",
+    "artifact_materialize",
+    "artifact_create",
+    "artifact_version_add",
+    "artifact_update",
+    // shared Chromium browser (tools role only: worker/reverse; denied to the
+    // retester, goals and planner by policy; see src/browser/tools.rs)
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "browser_scroll",
+    "browser_eval",
+    "browser_screenshot",
+    "browser_wait",
 ];
 
 /// Read-only / idempotent tools: safe to re-run after a crash interrupted them.
@@ -193,6 +218,8 @@ pub const CONTROL_IDEMPOTENT: &[&str] = &[
     "vector_get",
     "vector_validate",
     "lab_instance_state",
+    "artifact_list",
+    "artifact_get",
 ];
 
 pub const TOOLS_IDEMPOTENT: &[&str] = &[
@@ -221,12 +248,14 @@ pub const TOOLS_IDEMPOTENT: &[&str] = &[
     "vector_get",
     "vector_validate",
     "lab_instance_state",
+    "artifact_list",
+    "artifact_get",
 ];
 
 // Token budgets (per agent type; the workbench's run token budget is enforced
 // separately by the supervisor). The planner budget must be large enough to
 // reserve its workers' budgets out of it.
-pub const GOALS_MAX_TOKENS: u64 = 150_000;
+pub const GOALS_MAX_TOKENS: u64 = 1_000_000;
 pub const PLANNER_MAX_TOKENS: u64 = 8_000_000;
 pub const WORKER_MAX_TOKENS: u64 = 2_000_000;
 pub const REVERSE_MAX_TOKENS: u64 = 3_000_000;
@@ -333,11 +362,11 @@ impl HclOptions {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| state.config.bind.clone());
-        // Agent token budgets and planner child limit come from the persisted
-        // Settings (user-editable; "unlimited" omits the limit in HCL). Budgets
-        // are per agent type in the cluster; per-run caps are enforced by the
-        // supervisor.
-        let planner_max_children = settings.agent_planner_max_children.unwrap_or(u32::MAX);
+        // Agent token budgets come from the persisted Settings (user-editable;
+        // "unlimited" omits the limit in HCL). There is no subagent-spawn limit:
+        // `max_children` is always unlimited (u32::MAX). Per-run token/wall/re-prompt
+        // caps are enforced by the supervisor.
+        let planner_max_children = u32::MAX;
         Self {
             exe,
             workbench_url: state.config.workbench_url(),
@@ -509,6 +538,9 @@ fn agent_block(
     }
     out.push_str("  call_reasons = true\n");
     out.push_str(&format!("  hooks = [{}]\n", quote(POLICY_HOOK)));
+    // Full-conversation history search (including compacted-away parts): the
+    // built-in `search_history(pattern, page?)` tool. Enabled for every agent type.
+    out.push_str("  search_history = true\n");
     if grep_results {
         out.push_str(&format!("  grep_results = {}\n", GREP_RESULTS_OVER));
     }
@@ -941,21 +973,44 @@ mod tests {
         let o = HclOptions::from_state(&state);
         assert_eq!(o.goals_max_tokens, Some(GOALS_MAX_TOKENS));
         assert_eq!(o.planner_max_tokens, Some(PLANNER_MAX_TOKENS));
-        assert_eq!(o.worker_max_tokens, Some(WORKER_MAX_TOKENS));
-        assert_eq!(o.reverse_max_tokens, Some(REVERSE_MAX_TOKENS));
+        assert_eq!(
+            o.worker_max_tokens, None,
+            "workers inherit from the planner by default (max_tokens omitted, no 2M cap)"
+        );
+        assert_eq!(
+            o.reverse_max_tokens, None,
+            "reverse workers inherit from the planner by default (no 3M cap)"
+        );
         assert_eq!(o.retester_max_tokens, Some(RETESTER_MAX_TOKENS));
-        assert_eq!(o.worker_count, state.config.default_workers.clamp(1, 8));
+        assert_eq!(o.worker_count, u32::MAX, "no subagent-spawn limit by default");
+        // The generated HCL: worker/reverse budgets omit max_tokens (inherit),
+        // while the planner keeps its finite tree budget (the supervisor tops it
+        // up to the run token budget at spawn when that is larger).
+        let mut default_opts = o.clone();
+        let (_, prompts) = sample_opts();
+        default_opts.prompts_override = Some(prompts);
+        let default_hcl = generate(&default_opts).unwrap().hcl;
+        assert!(
+            default_hcl.contains(&format!(
+                "budget = {{ max_tokens = {}, max_depth = 1, max_children = 4294967295 }}",
+                PLANNER_MAX_TOKENS
+            )),
+            "planner keeps its finite tree budget"
+        );
+        assert!(
+            default_hcl.matches("budget = { max_depth = 0, max_children = 0 }").count() == 2,
+            "worker and reverse inherit/omit max_tokens by default:\n{default_hcl}"
+        );
 
-        // Custom finite budgets.
+        // Custom finite token budgets; max_children stays unlimited (no spawn cap).
         state.db.set_setting("agent_goals_token_budget", "111000").unwrap();
         state.db.set_setting("agent_planner_token_budget", "2220000").unwrap();
         state.db.set_setting("agent_worker_token_budget", "333000").unwrap();
-        state.db.set_setting("agent_planner_max_children", "5").unwrap();
         let o = HclOptions::from_state(&state);
         assert_eq!(o.goals_max_tokens, Some(111_000));
         assert_eq!(o.planner_max_tokens, Some(2_220_000));
         assert_eq!(o.worker_max_tokens, Some(333_000));
-        assert_eq!(o.worker_count, 5);
+        assert_eq!(o.worker_count, u32::MAX);
 
         // Unlimited.
         state.db.set_setting("agent_goals_token_budget", "unlimited").unwrap();
@@ -963,7 +1018,6 @@ mod tests {
         state.db.set_setting("agent_worker_token_budget", "unlimited").unwrap();
         state.db.set_setting("agent_reverse_token_budget", "unlimited").unwrap();
         state.db.set_setting("agent_retester_token_budget", "unlimited").unwrap();
-        state.db.set_setting("agent_planner_max_children", "unlimited").unwrap();
         let mut o = HclOptions::from_state(&state);
         assert_eq!(o.goals_max_tokens, None);
         assert_eq!(o.planner_max_tokens, None);
@@ -977,6 +1031,11 @@ mod tests {
         let hcl = generate(&o).unwrap().hcl;
         assert!(!hcl.contains("max_tokens ="));
         assert!(hcl.contains("max_children = 4294967295"));
+        assert_eq!(
+            hcl.matches("search_history = true").count(),
+            5,
+            "search_history must be enabled on every agent type"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1096,11 +1155,49 @@ mod tests {
             assert!(!hcl_control.contains(name), "control must not expose {name}");
             assert!(hcl_tools.contains(name), "tools must expose {name}");
         }
+        // Shared Chromium browser tools: tools role only (worker/reverse), never control
+        // (goals/planner) and never idempotent (page state can change between calls).
+        for name in crate::browser::tools::TOOL_NAMES {
+            assert!(!hcl_control.contains(*name), "control must not expose {name}");
+            assert!(hcl_tools.contains(*name), "tools must expose {name}");
+            assert!(
+                !CONTROL_IDEMPOTENT.contains(name),
+                "control idempotent must not include browser tool {name}"
+            );
+            assert!(
+                !TOOLS_IDEMPOTENT.contains(name),
+                "tools idempotent must not include browser tool {name}"
+            );
+        }
+        assert_eq!(hcl_control.len(), 62, "control tool count");
+        assert_eq!(hcl_tools.len(), 71, "tools tool count");
+        // Shared code-artifact tools are exposed on both servers (planner/worker/
+        // reverse); the policy + dispatch retester allowlist gates the clean-room
+        // retester (see subnet::policy::tests).
+        for name in [
+            "artifact_list",
+            "artifact_get",
+            "artifact_materialize",
+            "artifact_create",
+            "artifact_version_add",
+            "artifact_update",
+        ] {
+            assert!(hcl_control.contains(name), "control must expose {name}");
+            assert!(hcl_tools.contains(name), "tools must expose {name}");
+        }
         assert!(CONTROL_IDEMPOTENT.contains(&"skill_resource"));
         assert!(TOOLS_IDEMPOTENT.contains(&"retest_context"));
         for name in ["vector_get", "vector_validate", "lab_instance_state"] {
             assert!(CONTROL_IDEMPOTENT.contains(&name), "control idempotent must include {name}");
             assert!(TOOLS_IDEMPOTENT.contains(&name), "tools idempotent must include {name}");
+        }
+        for name in ["artifact_list", "artifact_get"] {
+            assert!(CONTROL_IDEMPOTENT.contains(&name), "control idempotent must include {name}");
+            assert!(TOOLS_IDEMPOTENT.contains(&name), "tools idempotent must include {name}");
+        }
+        for name in ["artifact_materialize", "artifact_create", "artifact_version_add", "artifact_update"] {
+            assert!(!CONTROL_IDEMPOTENT.contains(&name), "mutating {name} must not be idempotent");
+            assert!(!TOOLS_IDEMPOTENT.contains(&name), "mutating {name} must not be idempotent");
         }
     }
 

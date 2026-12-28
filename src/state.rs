@@ -37,18 +37,26 @@ impl RunControl {
 
 /// Default token budgets for the autonomous-run agent types (override in Settings;
 /// `"unlimited"` omits the limit in the generated cluster HCL).
-pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 150_000;
+/// The goals agent reads the context/skills and writes a full goal tree +
+/// constraints in one pass; 150k was repeatedly exhausted just before it could
+/// finish on larger targets, so the default leaves real headroom (grants made
+/// during the goals phase also top it up live).
+pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 1_000_000;
 pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 8_000_000;
-pub const AGENT_WORKER_TOKENS_DEFAULT: u64 = 2_000_000;
-pub const AGENT_REVERSE_TOKENS_DEFAULT: u64 = 3_000_000;
+/// Worker/reverse default to **inheritance** (`None` = omit `max_tokens` in
+/// HCL): subagent-net gives each spawned child at most half of the planner's
+/// remaining tree budget (reserved from the planner). The run token budget and
+/// the planner tree are the effective caps; set a number to impose a per-worker
+/// cap instead. The supervisor tops the planner tree up to the run token budget
+/// when it is finite.
+pub const AGENT_WORKER_TOKENS_DEFAULT: Option<u64> = None;
+pub const AGENT_REVERSE_TOKENS_DEFAULT: Option<u64> = None;
 pub const AGENT_RETESTER_TOKENS_DEFAULT: u64 = 2_000_000;
 /// Default run-level budgets for autonomous runs (override in Settings or per run;
 /// 0 / None = unlimited).
 pub const AGENT_RUN_TOKENS_DEFAULT: u64 = 9_000_000;
-pub const AGENT_RUN_TOOL_CALLS_DEFAULT: u32 = 500;
 pub const AGENT_RUN_WALL_SECS_DEFAULT: u64 = 3600;
 pub const AGENT_RUN_ROUNDS_DEFAULT: u32 = 12;
-pub const AGENT_RUN_MAX_AGENTS_DEFAULT: u32 = 12;
 
 /// Parse a budget setting: `"unlimited"` (or `none`/`inf`) → `None`, otherwise a
 /// non-negative integer; unset/unparseable falls back to `default`.
@@ -84,14 +92,10 @@ pub struct ResolvedSettings {
     pub agent_worker_token_budget: Option<u64>,
     pub agent_reverse_token_budget: Option<u64>,
     pub agent_retester_token_budget: Option<u64>,
-    /// Planner `max_children` (`None` = unlimited; HCL u32::MAX).
-    pub agent_planner_max_children: Option<u32>,
     /// Defaults for new autonomous runs (`None` = unlimited; 0 when applied to a Run).
     pub agent_default_token_budget: Option<u64>,
-    pub agent_default_max_tool_calls: Option<u32>,
     pub agent_default_max_wall_secs: Option<u64>,
     pub agent_default_max_rounds: Option<u32>,
-    pub agent_default_max_agents: Option<u32>,
     /// Automatic clean-room retest of confirmed findings: off | high_critical | all.
     pub clean_room_retest: String,
 }
@@ -114,6 +118,8 @@ pub struct AppState {
     pub subnet: TokioMutex<Option<crate::subnet::Sidecar>>,
     /// Active sandbox tool calls: key -> host PID, so run cancel can kill them.
     pub active_sandboxes: Mutex<HashMap<String, u32>>,
+    /// Shared Chromium browser (chromiumoxide) for agents and the operator Browser page.
+    pub browser: Arc<crate::browser::BrowserManager>,
 }
 
 impl AppState {
@@ -125,6 +131,7 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .context("build http client")?;
+        let browser = crate::browser::BrowserManager::new(&config)?;
         let state = Arc::new(Self {
             db,
             config,
@@ -138,7 +145,9 @@ impl AppState {
             bootstrap_lock: TokioMutex::new(()),
             subnet: TokioMutex::new(None),
             active_sandboxes: Mutex::new(HashMap::new()),
+            browser,
         });
+        state.browser.attach_state(&state);
         Ok(state)
     }
 
@@ -223,12 +232,12 @@ impl AppState {
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_worker_token_budget: parse_budget_setting(
                 get("agent_worker_token_budget"),
-                Some(AGENT_WORKER_TOKENS_DEFAULT),
+                AGENT_WORKER_TOKENS_DEFAULT,
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_reverse_token_budget: parse_budget_setting(
                 get("agent_reverse_token_budget"),
-                Some(AGENT_REVERSE_TOKENS_DEFAULT),
+                AGENT_REVERSE_TOKENS_DEFAULT,
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
             agent_retester_token_budget: parse_budget_setting(
@@ -236,20 +245,10 @@ impl AppState {
                 Some(AGENT_RETESTER_TOKENS_DEFAULT),
             )
             .and_then(|v| if v == 0 { None } else { Some(v) }),
-            agent_planner_max_children: parse_budget_setting(
-                get("agent_planner_max_children"),
-                Some(self.config.default_workers.clamp(1, 8) as u64),
-            )
-            .and_then(|v| if v == 0 || v >= u32::MAX as u64 { None } else { Some(v as u32) }),
             agent_default_token_budget: parse_budget_setting(
                 get("agent_default_token_budget"),
                 Some(AGENT_RUN_TOKENS_DEFAULT),
             ),
-            agent_default_max_tool_calls: parse_budget_setting(
-                get("agent_default_max_tool_calls"),
-                Some(AGENT_RUN_TOOL_CALLS_DEFAULT as u64),
-            )
-            .map(|v| v.min(u32::MAX as u64) as u32),
             agent_default_max_wall_secs: parse_budget_setting(
                 get("agent_default_max_wall_secs"),
                 Some(AGENT_RUN_WALL_SECS_DEFAULT),
@@ -257,11 +256,6 @@ impl AppState {
             agent_default_max_rounds: parse_budget_setting(
                 get("agent_default_max_rounds"),
                 Some(AGENT_RUN_ROUNDS_DEFAULT as u64),
-            )
-            .map(|v| v.min(u32::MAX as u64) as u32),
-            agent_default_max_agents: parse_budget_setting(
-                get("agent_default_max_agents"),
-                Some(AGENT_RUN_MAX_AGENTS_DEFAULT as u64),
             )
             .map(|v| v.min(u32::MAX as u64) as u32),
             clean_room_retest: {
@@ -433,6 +427,21 @@ impl AppState {
         f(&mut run);
         self.db.save_run(&run)?;
         self.emit("run", Some(run_id), None, serde_json::to_value(&run).unwrap_or(serde_json::Value::Null));
+        // When a run reaches a terminal state, close the agent browser pages it left open so
+        // Chromium memory does not accumulate across runs. The operator page is kept. This is
+        // best-effort and only spawned when a Tokio runtime is available (sync unit tests).
+        if run.status.is_terminal() && !run.id.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let browser = self.browser.clone();
+                let run_id = run.id.clone();
+                handle.spawn(async move {
+                    let n = browser.close_run_sessions(&run_id).await;
+                    if n > 0 {
+                        tracing::debug!(run = %run_id, closed = n, "closed agent browser sessions for finished run");
+                    }
+                });
+            }
+        }
         Ok(Some(run))
     }
 
@@ -494,37 +503,34 @@ mod tests {
         let s = state.settings();
         assert_eq!(s.agent_goals_token_budget, Some(AGENT_GOALS_TOKENS_DEFAULT));
         assert_eq!(s.agent_planner_token_budget, Some(AGENT_PLANNER_TOKENS_DEFAULT));
-        assert_eq!(s.agent_worker_token_budget, Some(AGENT_WORKER_TOKENS_DEFAULT));
-        assert_eq!(s.agent_reverse_token_budget, Some(AGENT_REVERSE_TOKENS_DEFAULT));
+        assert_eq!(
+            s.agent_worker_token_budget, None,
+            "workers inherit from the planner by default (no fixed 2M type cap)"
+        );
+        assert_eq!(
+            s.agent_reverse_token_budget, None,
+            "reverse workers inherit from the planner by default"
+        );
         assert_eq!(s.agent_retester_token_budget, Some(AGENT_RETESTER_TOKENS_DEFAULT));
         assert_eq!(s.clean_room_retest, "off");
-        assert_eq!(s.agent_planner_max_children, Some(state.config.default_workers.clamp(1, 8)));
         assert_eq!(s.agent_default_token_budget, Some(AGENT_RUN_TOKENS_DEFAULT));
-        assert_eq!(s.agent_default_max_tool_calls, Some(AGENT_RUN_TOOL_CALLS_DEFAULT));
         assert_eq!(s.agent_default_max_wall_secs, Some(AGENT_RUN_WALL_SECS_DEFAULT));
         assert_eq!(s.agent_default_max_rounds, Some(AGENT_RUN_ROUNDS_DEFAULT));
-        assert_eq!(s.agent_default_max_agents, Some(AGENT_RUN_MAX_AGENTS_DEFAULT));
 
-        // Numeric overrides (0 also means unlimited for token/children settings).
+        // Numeric overrides (0 also means unlimited for token settings).
         state.db.set_setting("agent_goals_token_budget", "250000").unwrap();
         state.db.set_setting("agent_planner_token_budget", "0").unwrap();
         state.db.set_setting("agent_worker_token_budget", "unlimited").unwrap();
-        state.db.set_setting("agent_planner_max_children", "unlimited").unwrap();
         state.db.set_setting("agent_default_token_budget", "unlimited").unwrap();
-        state.db.set_setting("agent_default_max_tool_calls", "0").unwrap();
         state.db.set_setting("agent_default_max_wall_secs", "3600").unwrap();
         state.db.set_setting("agent_default_max_rounds", "unlimited").unwrap();
-        state.db.set_setting("agent_default_max_agents", "12").unwrap();
         let s = state.settings();
         assert_eq!(s.agent_goals_token_budget, Some(250_000));
         assert_eq!(s.agent_planner_token_budget, None, "0 token budget = unlimited");
         assert_eq!(s.agent_worker_token_budget, None, "unlimited word");
-        assert_eq!(s.agent_planner_max_children, None);
         assert_eq!(s.agent_default_token_budget, None);
-        assert_eq!(s.agent_default_max_tool_calls, Some(0), "run defaults keep 0 = unlimited");
         assert_eq!(s.agent_default_max_wall_secs, Some(3600));
         assert_eq!(s.agent_default_max_rounds, None);
-        assert_eq!(s.agent_default_max_agents, Some(12));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

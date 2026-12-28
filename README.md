@@ -98,10 +98,71 @@ LOOPHOLE_LLM_MODEL=deepseek-flash                   # or DEEPSEEK_MODEL (default
 The binary loads `.env` at startup from the working directory — falling back to the repository root,
 or an explicit `LOOPHOLE_ENV_FILE=/path/.env` — **before** CLI options and configuration are read, so
 `LOOPHOLE_ADDR`, `LOOPHOLE_DATA_DIR`, `LOOPHOLE_PEERS`, `RUST_LOG`, etc. can live there too. Variables
-already set in the process environment are never overwritten. Keys are never logged or emitted in
+already set in the process environment are never overwritten. Browser settings
+(`LOOPHOLE_CHROMIUM_BIN`, `LOOPHOLE_BROWSER_DISABLED`, `LOOPHOLE_BROWSER_WIDTH/HEIGHT`) live in
+the same environment; see `.env.example`. Keys are never logged or emitted in
 events; `GET /api/settings` returns them masked. Without a key the planner stays deterministic; with a
 key, `planner=llm` / `auto` (or the Settings page) can use the LLM. Settings saved in the UI/API
 persist as SQLite overrides and take precedence over environment defaults.
+
+### Nix (flake: devshell + NixOS module)
+
+[`flake.nix`](flake.nix) provides a release package, a `nix develop` shell and a NixOS module
+(`services.loophole`) for running the workbench as a systemd service. The flake packages the Rust
+binary, the embedded web UI, `assets/`, `skills/` and `prompts/agent`; host-local inputs that are not
+in nixpkgs (`freenet`/`fdev`, the Nix FHS toolbox, the `subnet` sidecar and the Freenet source
+reference) stay module options or flake outputs so a plain `serve` works from the flake alone.
+
+```bash
+nix develop                                  # Rust/OpenSSL, Node.js, Python, bwrap, Chromium, Nix; cargo build --release
+nix build .#default                          # -> result/bin/freenet-loophole (wrapped: assets/skills/prompts + Chromium defaults)
+nix run .# -- serve --testnet --peers 2      # run from the Nix store (state under ~/.local/share/loophole unless overridden)
+nix build .#subnet                           # optional vendored subagent-net sidecar (autonomous runs)
+nix flake check                              # builds checks.freenet-loophole
+```
+
+The NixOS module options, example configuration, Chromium/browser requirements, `freenet`/`fdev`/
+toolbox/sidecar paths, sandbox (bwrap/unprivileged userns) prerequisites, data directories and
+troubleshooting are documented in [`docs/NIX.md`](docs/NIX.md).
+
+### Shared Chromium browser (agents + in-app Browser page)
+
+One headless Chromium process (`chromiumoxide` 0.9; auto-detected or `LOOPHOLE_CHROMIUM_BIN`) is
+shared by the workbench: the operator gets a **Browser** page and each worker/reverse agent gets
+its own page (`agent:<agent_id>`) in the same browser profile.
+
+```bash
+# optional: point at a specific Chrome/Chromium (otherwise google-chrome-stable/google-chrome/chromium is auto-detected)
+LOOPHOLE_CHROMIUM_BIN=/run/current-system/sw/bin/google-chrome-stable
+# optional: disable the feature or change the 1440x900 viewport
+LOOPHOLE_BROWSER_DISABLED=0 LOOPHOLE_BROWSER_WIDTH=1440 LOOPHOLE_BROWSER_HEIGHT=900
+```
+
+- **Operator Browser page (`#/browser`).** Live JPEG view streamed over SSE
+  (`GET /api/browser/stream`), URL bar + back/forward/reload, click / scroll / keyboard forwarding
+  to the remote page, a session selector to mirror or take over any agent page, and a **Testnet
+  quick-open** panel listing running testnet node dashboards (`http://127.0.0.1:<node port>/`) and
+  deployed web contracts (`/v1/contract/web/<instance_id_b58>/`). Refreshable by the operator; a
+  real Calliope web contract renders inside the app.
+- **Agent browser tools** (tools role only — worker/reverse; never goals/planner/retester; 9 new
+  tools, counts **62 control / 71 tools**): `browser_navigate`, `browser_snapshot` (visible text +
+  `eN` element refs, max 150), `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
+  `browser_eval` (expression/promise/arrow/async; 32 KiB JSON bound), `browser_screenshot` (PNG
+  under `<run workspace>/browser/screenshots/`) and `browser_wait`, plus the
+  `skills/web-app-pentesting` playbook. Page text/DOM/eval output is untrusted data; every call is
+  an audited tool call and page content can't execute host actions.
+- **Egress policy (enforced by a local proxy, not the model).** Chromium is launched with
+  `--proxy-server=http://127.0.0.1:<port>` + `--proxy-bypass-list=<-loopback>` so **all** traffic —
+  including loopback HTTP and WebSockets — passes through the workbench proxy. Allowed: public web
+  (target must resolve to a public address) and loopback **only** on running lab testnet node
+  ports. Blocked: the workbench (`:8787`), the live node (`:7509`), other loopback ports and
+  private/link-local/CGNAT/metadata addresses. Agents may open free-allowlist hosts (e.g.
+  `github.com`) or request `allow_hosts` (operator approval via the policy hook); everything else
+  is denied with a hint. `:8787`/`:7509`/private targets can never be approved.
+- **Config/API/docs:** `.env.example` (browser variables), `docs/API.md` (`/api/browser/*` +
+  browser tools), `docs/UI.md` (Browser page), `docs/ARCHITECTURE.md` §2.3–2.4, and the full
+  interface contract in [`docs/plans/browser-and-nix.md`](docs/plans/browser-and-nix.md). Read
+  `docs/NIX.md` for Chromium packaging in the flake/devshell/NixOS module.
 
 ### Screenshots
 
@@ -192,11 +253,37 @@ data/crate-cache/      crates.io sources fetched by fetch_crate_source (mounted 
   `#/findings` and **Export ZIP of MD** downloads one `.md` per selected finding in a single
   ZIP. A single export embeds the same finding-details block as reports plus its source
   run/target, methodology and limitations.
+- **Shared code artifacts.** A workbench-wide, persistent library for sharing code between
+  workers, runs and sessions — decompiled contracts, reusable source, PoCs, scripts, patches
+  and notes. Each artifact is a named multi-file bundle (text/code + optional small binaries)
+  with optional language/kind/tags, an optional contract-asset + version link and finding
+  link, and run/agent/role provenance. Revisions are **immutable**: adding a version applies
+  file upserts/removals on top of a base version; history, files, hashes and provenance are
+  browsable. Content is stored content-addressed under `<data>/code-artifacts/` and survives
+  restarts/backups. Agents discover the library via `run_context.code_artifacts`, and use
+  `artifact_list`/`artifact_get`/`artifact_materialize` to inspect or copy a version into
+  `/workspace`, and `artifact_create`/`artifact_version_add`/`artifact_update` to publish and
+  curate (including `workspace_path` uploads straight from `/workspace`). Clean-room retesters
+  are excluded from the library. The **Code artifacts** page browses/searches artifacts, shows
+  the file tree and a bounded line-numbered viewer, edits text files as new versions, manages
+  metadata/links, downloads a version ZIP and deletes artifacts; asset and finding detail pages
+  list linked artifacts. HTTP: `GET/POST /api/code-artifacts`, `GET/PATCH/DELETE
+  /api/code-artifacts/:id`, `POST /api/code-artifacts/:id/versions`, version ZIP/raw file routes.
+- **Shared Chromium browser.** A workbench-managed headless Chromium (chromiumoxide) gives
+  worker/reverse agents web-application pentesting tools (`browser_navigate`, `browser_snapshot`,
+  `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_eval`,
+  `browser_screenshot`, `browser_wait`; each agent gets its own page, screenshots land in the run
+  workspace) and gives the operator an in-app **Browser** page that live-streams the shared
+  browser, forwards click/scroll/keyboard input, mirrors agent pages and quick-opens running
+  testnet node dashboards and deployed web contracts. All browser traffic — including loopback
+  HTTP/WebSocket — is forced through a workbench egress proxy: public web plus running lab
+  testnet node ports only; the workbench, live node, other loopback ports and private/metadata
+  addresses are blocked; agent navigation is validated by the policy hook and handler.
 - **Web UI.** Dense, monospace-first console with flat enterprise styling, light and dark
   themes (top-bar toggle, persisted), live SSE, run timeline, transcripts, attack lab, findings
-  browser (with multi-select Markdown/ZIP export), evidence viewer, SVG graph, skills browser
-  and report export. The overview replaces the old hero with a status strip, KPIs, a static
-  coverage radar and data tables.
+  browser (with multi-select Markdown/ZIP export), code-artifact library, evidence viewer, SVG
+  graph, skills browser, report export and the shared **Browser** page (`#/browser`). The overview replaces the old hero with a status
+  strip, KPIs, a static coverage radar and data tables.
 - **Skills.** 25 `SKILL.md` playbooks (ARTeX-compatible frontmatter) loaded by the agent
   pipeline and readable in the UI. They cover each attack, the testnet harness, state
   engineering, evidence quality, reporting, MCP/API usage and the pipeline itself.
@@ -295,10 +382,17 @@ an oracle and an evidence checklist. See `docs/SKILLS.md` for the playbooks.
   `calliope-reverse` skill bundle ships the Calliope reverse-engineering material (reconstructed
   sources, findings, attack primitives, fixtures, scripts, evidence manifest — 117 resource files),
   plus `contract-reverse-engineering`, `rust-crate-sources` and `contract-assets-and-retests`.
-- **Readable transcript.** The run Transcript tab renders the hub conversation (Markdown
-  assistant text, collapsed prompt bubbles, collapsed tool-call cards labelled by `_display` /
-  `_reason` with expandable inputs + outputs, `_result_excerpt`), with an Events toggle for the raw
-  log; the Tool calls tab surfaces `display` / `result_excerpt` and hides sandbox noise.
+- **Readable transcript with a sessions side panel.** The run Transcript tab renders the hub
+  conversation (Markdown assistant text, collapsed prompt bubbles, collapsed tool-call cards
+  labelled by `_display` / `_reason` with expandable inputs + outputs, `_result_excerpt`) one
+  session at a time, with a **Sessions side panel** listing every agent in the run grouped by
+  role (Planner, Goals, Workers, Reverse, Retesters) with its status, current / live / outdated /
+  superseded markers, the intent it serves and message counts; selecting a session switches the
+  transcript (the current planner is the default). Agents are **named** — `Planner`, `Planner 2`,
+  `Goals`, `Worker 1`, `Worker 2`, `Reverse 1`, `Retester 1`, … — instead of showing raw ids, and
+  the same names appear in the agent tree, facts, approvals and the steer target picker. An
+  Events toggle switches to the raw log (all agents or one session); the Tool calls tab surfaces
+  `display` / `result_excerpt` and hides sandbox noise.
 
 ## Agent pipeline (subagent-net + ARTeX)
 
@@ -370,11 +464,33 @@ runtime instead of the deterministic planner:
   and writes a JSON verdict to `$LOOPHOLE_RESULT_PATH`; the workbench turns it into evidence,
   facts and (only when `proven=true`) a `confirmed` finding with the vector's code, usable by
   `vector_run`, `POST /api/vectors/:id/run`, `goal_prove`, retests and the Attack Lab/UI (shown
-  with a `custom` badge). Agent-authored **skills** (`skill_create`/`skill_update`/
+  with a `custom` badge).
+  The vector sandbox `/workspace` is fresh and empty, so target contract WASM/fixtures must be
+  bundled as `/vector` resources (`vector_resource_write`) or fetched in-script;
+  `vector_validate` warns about `/workspace/...` paths and unbundled `.wasm` references. A
+  verdict that cannot run must set `"aborted": true` — aborted oracles (missing resource, stopped
+  target testnet, script/relay error, legacy `"oracle aborted: …"`) surface as **errors** in
+  `vector_run`/`POST /api/vectors/:id/run` instead of a silent `proven=false`, and cosmetic
+  verdict slips (`observations` as an object, invalid severity/confidence, a malformed evidence
+  item) are coerced/skipped with visible notes rather than discarding a proven finding.
+  **Re-pin a run to a live testnet:** `POST /api/runs/:id/retarget {testnet_id}` moves an active
+  run's sandbox/vector target to a running lab testnet when its pinned one is stopped (e.g. after
+  a workbench restart replaced the primary) — re-provision target assets/instances on the new
+  testnet afterwards. Agent-authored **skills** (`skill_create`/`skill_update`/
   `skill_resource_write`/`skill_delete`) let an agent record the target map, provisioning steps
   and oracle templates; bundled/operator skills are protected by a `.agent-created` marker and
   stay read-only. The bundled **`target-provisioning`** skill + `resources/vector-template.py`
   document the full route (intake → assets → lab import → oracle → retest → skill → report).
+- **Sharing code between agents (code artifacts).** `artifact_create` / `artifact_version_add`
+  publish workbench-wide code bundles (text or base64, or **`workspace_path`** to upload files
+  already written in the run's `/workspace`), `artifact_get`/`artifact_list` inspect manifests
+  and bounded file slices, `artifact_materialize` copies a version into the run workspace for
+  execution, and `artifact_update` manages metadata/asset/finding links. `run_context` includes
+  a compact `code_artifacts` summary (asset/finding-linked artifacts first, up to 10) so
+  planners/workers/reverse agents discover shared code without extra prompting. Versions are
+  immutable with run/agent/role provenance; artifacts are workbench-wide and persist across
+  sessions. Clean-room retesters cannot call artifact tools or see the library; the read-only
+  goals agent can list/read but not mutate.
 - **Proof gates.** `propose_finding` only creates `open` candidates (`source=agent`); `goal_prove`
   is server-validated; `vector_run` is the only path to `confirmed` findings. Reports add goals/
   constraints/proof basis, agent tree, tool-call appendix, approvals and reproducibility metadata.
@@ -394,20 +510,39 @@ runtime instead of the deterministic planner:
 - **Budgets (user-settable, with unlimited).** Two layers, both editable in **Settings → Agent
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
   - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`
-    (default 150k), `agent_planner_token_budget` (8M), `agent_worker_token_budget` (2M),
-    `agent_reverse_token_budget` (3M), `agent_retester_token_budget` (2M), and
-    `agent_planner_max_children` (planner concurrency, default = default workers).
-    `unlimited` (or `0`) omits `max_tokens` / lifts the child cap (`max_children = 4294967295`).
-    Planner/worker budgets are carved by subagent-net (a worker gets at most half of the planner's
-    remaining tokens).
+    (default 1M), `agent_planner_token_budget` (8M), `agent_worker_token_budget` and
+    `agent_reverse_token_budget` (**unlimited = inherit from the planner** by default),
+    `agent_retester_token_budget` (2M). `unlimited` (or `0`) omits `max_tokens`. Workers/reverse
+    workers inherit from the planner tree: subagent-net grants each spawned child at most half of
+    the planner's remaining budget (reserved from the tree) unless a finite per-type cap is set.
+    At planner start the supervisor tops the planner tree up to at least the run's token budget
+    when that budget is finite (the run budget stays the hard cap), so a 20M/35M run does not
+    leave workers stuck at a fixed 2M/3M cap. Set a finite worker/reverse value to cap them
+    explicitly; the run context and prompts explain the inheritance rule.
   - *Default run budgets* for new autonomous runs: `agent_default_token_budget` (9M),
-    `agent_default_max_tool_calls` (500), `agent_default_max_wall_secs` (3600),
-    `agent_default_max_rounds` (12), `agent_default_max_agents` (12).
+    `agent_default_max_wall_secs` (3600), `agent_default_max_rounds` (12).
+  - **No subagent-spawn limit and no tool-call limit.** The planner's `max_children` is always
+    unlimited, autonomous runs store `worker_count = max_agents = max_tool_calls = 0`, and the
+    former `agent_planner_max_children`, `agent_default_max_tool_calls` and
+    `agent_default_max_agents` settings were removed. Legacy request fields are accepted but
+    ignored; the UI/API no longer expose these caps. Every agent type also has subagent-net's
+    built-in `search_history(pattern, page?)` enabled (regex search over its whole conversation,
+    including compacted-away history).
   - *Per-run overrides* on `POST /api/runs`, the run form in the UI, and `run start`:
-    `token_budget`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `worker_count`
-    — **`0` means unlimited** (e.g. `freenet-loophole run start "..." --mode autonomous
-    --token-budget 0 --max-tool-calls 0 --workers 0`). Unlimited runs keep going until every goal
-    is closed, a failure occurs, or the operator cancels.
+    `token_budget`, `max_wall_secs`, `max_rounds` — **`0` means unlimited** (e.g.
+    `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`).
+    Unlimited runs keep going until every goal is closed, a failure occurs, or the operator
+    cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
+    The **New agent run** form has a **Max** button beside each numeric limit that sets it to the
+    largest value allowed at creation: **20,000,000 tokens**, **28,800 wall seconds (8h)**,
+    **50 re-prompts**, **16 worker agents** (vector) and **512 steps**.
+    **Add tokens** on an active autonomous run (`POST /api/runs/:id/tokens`) also tops up and
+    resumes any worker/reverse/goals agents in that run that failed only from token-budget
+    exhaustion (same grant amount each; their state/transcript is kept; the run token budget
+    stays the hard cap). The response lists them in `resumed_agents`; a failed run still resumes
+    with a fresh planner tree.
+  - Target testnets are identified in prompts/context/UI by **cluster name + id** (e.g.
+    `primary` / `tn_…`), never just the id.
   - Changing LLM or agent budget settings regenerates the cluster HCL; the sidecar is restarted
     automatically when no autonomous run is active (otherwise the change applies when it finishes,
     or use `freenet-loophole subnet restart [--force]` / `POST /api/subnet/restart`).
@@ -424,16 +559,48 @@ runtime instead of the deterministic planner:
   are kept, while open intents from the cancelled attempt are closed (`skipped`/`failed` with a
   "re-plan if still needed" reason) because their workers are gone; the old failed/cancelled
   agents are not reused. Completed/cancelled runs
-  and runs that failed on another limit (tool calls, wall clock, agent count) are left alone and
-  the API explains why. The new budget is shown on the run header (`tokens used / budget`).
+  and runs that failed on another limit (max rounds, etc.) are left alone and the API explains
+  why; a run that failed on its **wall clock** is resumed by **Extend wall clock** instead (next
+  bullet). The new budget is shown on the run header (`tokens used / budget`).
+- **Outdated agents are upgraded when needed.** Agent types are versioned by prompt + tools, so
+  changing prompts/tools/budgets (a workbench upgrade or a hot cluster change) makes existing
+  agents `outdated` — subagent-net never resumes or places them until they are moved onto the
+  current cluster version. The workbench upgrades the run's **current** tree (active planner +
+  its workers, and a live goals agent) automatically on restart recovery, on token/wall grants
+  for active runs and when resuming a run that has no live supervisor (e.g. paused across a
+  restart); the hub copies the whole tree's history into
+  new agents on the current cluster (new ids, budgets/tenant kept, old agents superseded; the
+  old agents' mirror rows stay as history with their names and the upgraded copies get fresh
+  names), and the workbench remaps the run's rows (planner id, intents, tool calls, facts,
+  approvals, events, code artifacts) to the new ids so the run continues seamlessly. A manual
+  **Upgrade agents**
+  button in the run Overview's Agent tree header (shown on active runs whose current tree is
+  outdated, with amber `outdated` pills on those agents) calls `POST /api/runs/:id/upgrade` for
+  hot changes. Historical agents from earlier attempts keep an `outdated` pill as history but are
+  never upgraded; a tree cancelled by a failed/stopped run cannot be revived by an upgrade, so a
+  resumed failed run still starts with a fresh planner.
+- **Extend wall clock.** When a run stops with `wall-clock budget exhausted (Ns > Ms)`, the run
+  error banner carries an **Extend wall clock** button (and the run header has one for active
+  runs with a finite wall-clock budget). The modal offers presets **+1h / +2h / +4h** or a custom
+  number of hours and calls `POST /api/runs/:id/wall {seconds}` (single extension ≤ 7 days; total
+  capped at 366 days). The new cap is `max(max_wall_secs, elapsed) + added` — elapsed is measured
+  from the original run start, so an extension is always its full amount of **new headroom from
+  now**; the start time is not reset. A wall-stopped autonomous run is resumed with a fresh
+  planner (old agents were cancelled; open intents closed with a "re-plan if still needed" note;
+  existing goals/facts/findings/assets/workspace kept), while an active run keeps running with
+  the larger budget — a wall-clock wrap-up in progress is cancelled once the overrun is gone. A
+  `wall_extended` SSE event updates the feed. Runs that are completed/cancelled, failed for a
+  non-wall reason, non-autonomous, or have an unlimited wall budget return `400` with the reason.
 
 ## Interfaces
 
 - **Web UI:** `http://127.0.0.1:8787/` — pages: Dashboard, Runs, Run detail, Testnet,
-  Contracts, Attack Lab, **Assets**, Findings (with assets + retests + Markdown/ZIP export),
-  Evidence, Graph, Skills, Reports, Settings.
+  Contracts, Attack Lab, **Browser** (shared Chromium live view + testnet quick-open), **Assets**,
+  Findings (with assets + retests + Markdown/ZIP export), **Code artifacts**, Evidence, Graph,
+  Skills, Reports, Settings.
 - **REST/SSE:** `docs/API.md`. `GET /api/events` streams all run/testnet/finding/evidence
-  events; `GET /api/runs/:id/events?after=<id>` replays agent events.
+  events; `GET /api/runs/:id/events?after=<id>` replays agent events; `/api/browser/*` drives the
+  shared browser (status, session, navigate, history, input, close, and the live `stream` SSE).
 - **MCP:** `POST /mcp` (JSON-RPC 2.0; `initialize`, `tools/list`, `tools/call`) with
   `list_vectors`, `list_findings`, `get_finding`, `start_run`, `run_status`, `run_vector`,
   `export_report`. `GET /mcp` describes the endpoint.
@@ -468,10 +635,11 @@ freenet-loophole retests list --finding <finding-id>
 `category`, `tags`, `vector_ids`, `version`, `updated_at`. A skill directory may also ship
 reference files under `resources/` (listed in `GET /api/skills/:id` and read by agents via
 `skill_resource` or `GET /api/skills/:id/resources/:path`, bounded and path-confined). The planner
-matches goal text and vector ids to skills, the UI renders them, and 31 skills are installed —
+matches goal text and vector ids to skills, the UI renders them, and 33 skills are installed —
 including the Calliope reverse bundle (`calliope-reverse` + 117 resources),
-`contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests` and
-`target-provisioning` (with `resources/vector-template.py`). See `docs/SKILLS.md` for the index
+`contract-reverse-engineering`, `rust-crate-sources`, `contract-assets-and-retests`,
+`target-provisioning` (with `resources/vector-template.py`) and the new `web-app-pentesting`
+browser playbook. See `docs/SKILLS.md` for the index
 and how to add one (bundled skills are edited on disk; autonomous agents author new ones with
 `skill_create`/`skill_update`/`skill_resource_write`).
 
@@ -506,21 +674,25 @@ src/
   attacks/   vector implementations, oracles, findings/evidence creation
   agents/ pipeline/ llm.rs skills.rs report.rs demo.rs              vector pipeline (deterministic/LLM)
   agent_mcp/ stdio MCP bridge + agent tools API/handlers            autonomous-run tool boundary
+  browser/   shared Chromium manager (chromiumoxide), egress proxy, navigation policy,
+             operator /api/browser/* API + SSE frames, agent browser tools
   subnet/    subagent-net sidecar, generated HCL, hub client, supervisor, policy hook
   sandbox/   bwrap runner, Nix toolbox, testnet relay, web egress, Freenet source reference
   server/    Axum REST + SSE + MCP + embedded UI
   main.rs    CLI
 web/         dependency-free SPA (embedded into the binary)
 .env.example template for the optional gitignored `.env` (LLM key/model/base URL, runtime settings)
-skills/      26 SKILL.md playbooks
+skills/      32 SKILL.md playbooks
 prompts/agent/ goals, planner and worker system prompts embedded in the generated cluster HCL
-nix/toolbox/ Nix FHS toolbox definition (built by scripts/build-toolbox.sh; output gitignored)
+flake.nix    Nix flake: release package, `nix develop` devshell, NixOS module (services.loophole)
+nix/         package/subnet/devshell/module definitions; nix/toolbox/ is the Nix FHS toolbox
+             definition (built by scripts/build-toolbox.sh; output gitignored)
 scripts/     fetch-freenet-source.sh, build-toolbox.sh, build-subnet.sh
 vendor/subagent-net/ vendored agent runtime snapshot (MIT; see NOTICE.md)
 assets/      real Calliope/Radica WASM + captured states, pinned Radica client snapshot,
              optional audit-archive JSON (research fixtures; see assets/README.md)
 research/    per-target audit reports, scripts and raw evidence
-docs/        API.md, ADVISORIES.md, ARCHITECTURE.md, FINDINGS.md, SKILLS.md, UI.md
+docs/        API.md, ADVISORIES.md, ARCHITECTURE.md, FINDINGS.md, NIX.md, SKILLS.md, UI.md
 ```
 
 > Research reports and scripts under `research/` were produced against local audit checkouts

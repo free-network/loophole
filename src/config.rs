@@ -45,6 +45,14 @@ pub struct Config {
     /// Default live Freenet node WS URL for read-only asset capture
     /// (`LOOPHOLE_REAL_NODE_URL`, default `ws://127.0.0.1:7509/v1/contract/command`).
     pub real_node_url: String,
+    /// Chromium/Chrome executable for the shared browser (`LOOPHOLE_CHROMIUM_BIN`; default:
+    /// auto-detect google-chrome-stable / google-chrome / chromium / chromium-browser).
+    pub chromium_bin: Option<String>,
+    /// Disable the shared browser feature (`LOOPHOLE_BROWSER_DISABLED=1`).
+    pub browser_disabled: bool,
+    /// Shared browser viewport (`LOOPHOLE_BROWSER_WIDTH` / `LOOPHOLE_BROWSER_HEIGHT`).
+    pub browser_width: u32,
+    pub browser_height: u32,
 }
 
 /// Generate or load a random bearer token persisted with 0600 permissions.
@@ -140,6 +148,25 @@ impl Config {
             Ok(v) if !v.trim().is_empty() => crate::assets::capture::normalize_node_url(Some(&v)),
             _ => crate::assets::capture::DEFAULT_REAL_NODE_URL.to_string(),
         };
+        let chromium_bin = std::env::var("LOOPHOLE_CHROMIUM_BIN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let browser_disabled = matches!(
+            std::env::var("LOOPHOLE_BROWSER_DISABLED")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        );
+        let browser_width = env_or("LOOPHOLE_BROWSER_WIDTH", "1440")
+            .parse::<u32>()
+            .unwrap_or(1440)
+            .clamp(320, 4096);
+        let browser_height = env_or("LOOPHOLE_BROWSER_HEIGHT", "900")
+            .parse::<u32>()
+            .unwrap_or(900)
+            .clamp(240, 4096);
         Self {
             data_dir,
             bind,
@@ -187,6 +214,10 @@ impl Config {
             agent_hook_token,
             prompts_dir,
             real_node_url,
+            chromium_bin,
+            browser_disabled,
+            browser_width,
+            browser_height,
         }
     }
 
@@ -215,6 +246,7 @@ impl Config {
             .with_context(|| format!("create data dir {}", self.data_dir.display()))?;
         std::fs::create_dir_all(self.evidence_dir())?;
         std::fs::create_dir_all(self.artifacts_dir())?;
+        std::fs::create_dir_all(self.code_artifacts_dir())?;
         std::fs::create_dir_all(self.state_dir())?;
         std::fs::create_dir_all(self.reports_dir())?;
         // `crate_cache_dir` is created lazily by `crates::fetch_crate_source` (and by the
@@ -253,6 +285,12 @@ impl Config {
 
     pub fn artifacts_dir(&self) -> PathBuf {
         self.data_dir.join("artifacts")
+    }
+
+    /// Shared, workbench-wide code artifact library (content-addressed blobs + metadata in
+    /// SQLite). Distinct from `artifacts_dir()`, which holds contract WASM presets.
+    pub fn code_artifacts_dir(&self) -> PathBuf {
+        self.data_dir.join("code-artifacts")
     }
 
     pub fn state_dir(&self) -> PathBuf {

@@ -1,8 +1,8 @@
 # freenet-loophole HTTP API
 
 Base URL: `http://127.0.0.1:8787` (default; `LOOPHOLE_ADDR` overrides).
-All endpoints are JSON except SSE, evidence raw bytes, report downloads and finding Markdown/ZIP
-exports.
+All endpoints are JSON except SSE, evidence raw bytes, report downloads, finding Markdown/ZIP
+exports and code-artifact raw files/ZIP downloads.
 No authentication by default (bind to localhost); see `LOOPHOLE_BIND` guidance in the README.
 
 The domain types are defined in `src/model.rs`. Successful responses return the object
@@ -112,16 +112,35 @@ records evidence. `params` is a vector-specific options object.
 **Custom vectors** are agent-authored scripted oracles created through MCP
 (`vector_create`/`vector_update`/`vector_get`/`vector_delete`/`vector_validate`/
 `vector_resource_write`); they are stored under `<data>/vectors/<id>/` (`attack.py|attack.js|attack.sh`
-+ `resources/`). Running one executes the script in a fresh bubblewrap sandbox with
-`network=lab` only: the vector directory is mounted read-only at `/vector`, the run workspace is
-`/workspace` (fresh, removed afterwards), `/workspace/testnet.json` lists the lab nodes/instances,
-`WS_API_PORT` points at the gateway relay, and `fdev-lab`/`fdev-node <i>`/`python3`/`node`/`jq`/
-`socat` are available. The script must exit 0 after writing the verdict JSON (`{proven: bool,
-title, summary, root_cause, exploit_steps, observations, remediation, target, severity?,
-confidence?, facts, evidence:[{kind,label,text|bytes_base64}], details}`) to
-`$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept as
++ resources). Running one executes the script in a fresh bubblewrap sandbox with
+`network=lab` only: the vector directory is mounted read-only at `/vector`, the run workspace is a
+**fresh, empty `/workspace`** (only `/workspace/testnet.json` with the lab nodes/instances is
+pre-populated; files from other `sandbox_exec` calls are NOT present), `WS_API_PORT` points at
+the gateway relay, and `fdev-lab`/`fdev-node <i>`/`python3`/`node`/`jq`/`socat` are available.
+Bundle every fixture the oracle loads — **especially the target contract WASM** — with
+`vector_resource_write` so it appears at `/vector/<name>` (or fetch it from the asset/chunk
+contract inside the script); `vector_validate` (and `vector_create`/`vector_update` replies)
+return non-blocking `warnings` for `/workspace/...` paths and `.wasm` files that are not bundled.
+
+The script must exit 0 after writing the verdict JSON (`{proven: bool, title, summary,
+root_cause, exploit_steps, observations:[str], remediation, target, severity?, confidence?,
+facts:[str], evidence:[{kind,label,text|bytes_base64}], details, aborted?: bool|str, error?: str}`)
+to `$LOOPHOLE_RESULT_PATH` (`/workspace/vector-result.json`); stdout/stderr are kept as
 execution-log evidence. Only `proven=true` creates a confirmed finding (`code` = the vector's
-code); `proven=false` still stores evidence/facts. `vector_get` returns the full result protocol.
+code). The parser is deliberately forgiving where it can be so a good finding is not buried by a
+cosmetic script slip: `observations`/`facts`/`exploit_steps` accept a string or object (coerced
+to strings with visible `verdict note:` observations), an invalid `severity`/`confidence` falls
+back to the default, malformed evidence items are skipped with a note, unknown evidence kinds
+are stored as `note`, and oversized evidence/details are truncated; only invalid JSON, a
+non-object verdict, or a missing/non-boolean `proven` are hard errors. **An oracle that could
+not run must say so:** set `"aborted": true` (plus `"error"`/summary) when the script cannot
+reach a verdict (missing WASM/resource, stopped target testnet, fdev/relay failure, exception);
+legacy `"oracle aborted: …"`/traceback verdicts are also detected. Such a verdict makes the
+oracle run **fail** with that reason and `vector_run`/`POST /api/vectors/:id/run` return an
+**error** — it is never recorded as a quiet `proven=false` (a legitimate negative result stays
+`proven=false` with observations of what ran and why it failed). The run's pinned target testnet
+must be `running` for `vector_run`; a stopped one is an infrastructure blocker (see
+**Retargeting a run's testnet**). `vector_get` returns the full result protocol.
 Deleting a custom vector is refused while findings reference it. Built-in catalog vectors stay
 read-only.
 
@@ -137,7 +156,10 @@ read-only.
 | POST | `/api/runs/:id/cancel` | — | `RunActionResponse` |
 | POST | `/api/runs/:id/fork` | `{ goal?, vector_ids?, target_testnet_id?, target_instance_id?, start? }` | new `Run` |
 | POST | `/api/runs/:id/steer` | `{ message, agent_id? }` (autonomous) | `RunActionResponse` |
-| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, pending_grant, resumed, revive_note, status, warnings, message }` |
+| POST | `/api/runs/:id/tokens` | `{ tokens }` — positive integer, a millions string like `"5m"`, or `amount` | token-grant result: `{ run_id, added, previous_token_budget, token_budget, tokens_used, budget_remaining, agent_grant, resumed_agents, resumed_agent_count, pending_grant, resumed, agents_upgraded, revive_note, status, warnings, message }` |
+| POST | `/api/runs/:id/wall` | `{ seconds }` — positive integer, a duration string like `"1h"`, `"90m"`, `"1h30m"`, `"2d"`, or `hours` (positive number) | wall-extension result: `{ ok, run_id, added_secs, previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed, revive_note, closed_intents, agents_upgraded, status, warnings, message }` |
+| POST | `/api/runs/:id/upgrade` | `{}` (no required body; active runs only) | agent-upgrade result: `{ ok, run_id, cluster_version, upgraded:[{old_root, new_root, role, old_agents, new_agents, count, warnings}], skipped:[{root, role, reason}], mapping:{old:new}, changed_rows, message }` |
+| POST | `/api/runs/:id/retarget` | `{ testnet_id }` — must be a `running` lab testnet; active runs only (`queued`/`planning`/`running`/`paused`) | retarget result: `{ ok, run_id, target_testnet_id, previous_target_testnet_id, cleared_instance_id, message }` |
 | GET | `/api/runs/:id/events?after=<agent_event_id>` | — | `AgentEvent[]` |
 | GET | `/api/runs/:id/transcript` | — | `{ run, agents: [{ agent, events }] }` |
 | GET | `/api/runs/:id/goals` | — | `{ run_id, goals, constraints }` |
@@ -168,29 +190,152 @@ grant limit 1,000,000,000 tokens):
   its old cap when it failed gets the full grant as new headroom from what it already used.
   An unlimited budget (`0` = no run-level cap) stays unlimited and the grant is carried by the
   agent tree instead.
+- **Outdated agents are upgraded first:** if the run's current tree contains agents whose
+  type/tools version is older than the running cluster (e.g. after a prompt/tool change while the
+  run stayed active), the grant first upgrades the tree via the hub's `upgrade` (history copied,
+  ids remapped; see **Agent upgrades** below) and then applies the top-up/resume to the upgraded
+  agents; the response reports `agents_upgraded` and the message notes how many agents moved.
 - **Active autonomous run**: the live planner's `max_tokens` is topped up in place via the hub's
   `POST /v1/agents/:id/budget` (`add_budget`; recorded as a `BudgetAdded` event, so it survives
   reloads); workers spawned afterwards carve their budgets from the planner's larger remaining
-  budget. If the planner has already failed, the request waits briefly for the supervisor to mark
+  budget, and the supervisor keeps the planner tree aligned to the run token budget. If the
+  planner has already failed, the request waits briefly for the supervisor to mark
   the run failed and then resumes it as below. If the run-level budget overrun had already started
   the supervisor's wrap-up grace window, the top-up cancels wrap-up and the run continues.
+- **Token-limited agents are resumed too:** on an active autonomous run, every goals, worker or
+  reverse agent in that run whose failure is a token-budget exhaustion (phase `failed`, error
+  containing `token budget`/`budget exhausted`) is topped up by `tokens` and resumed in place
+  via `add_budget` + `resume`; its conversation/state is kept, so it continues from where it
+  failed. The response lists them in `resumed_agents` (`agent_id`, `role`, `budget_before`,
+  `budget_after`, `error_before`) with `resumed_agent_count`, and the message ends with
+  `resumed N token-limited agent(s) (roles)`. Each agent gets the same `tokens` amount as the
+  planner top-up; the run-level `token_budget` remains the hard cap (the planner's existing
+  child reservations are not recomputed). Agents that failed for another reason are left alone;
+  outdated agents that are unscheduled are skipped with a warning. A failed run (`was_failed`)
+  still resumes with a fresh planner tree and does **not** resume agents of the dead tree.
 - **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
-  exhausted`, `token budget exhausted (N used or reserved for children)`). It is reset to
+  exhausted`, `token budget exhausted (N used or reserved for children)`). (A run that failed on
+  its wall clock is resumed by the wall-clock extension below instead.) It is reset to
   `running` (error/finished_at cleared, summary notes the grant) and a **fresh planner** is spawned
   with `8M + tokens` (the HCL default plus the grant, applied through `run.token_grant_pending`,
   which the supervisor consumes); existing goals, facts, findings, assets and workspace are kept.
   Intents left `pending`/`running` by the cancelled attempt are closed on resume (`skipped`/
   `failed`, reason `interrupted: run resumed by operator token grant … re-plan if still needed`)
   — their workers are gone — so the fresh planner starts from a clean plan and the supervisor
-  does not keep re-prompting for stale open intents. A token grant does **not** revive runs that
-  failed on tool calls, wall clock or agent
-  count, nor failed vector runs or completed/cancelled runs — the endpoint returns `400` with the
-  reason. Warnings are returned when another hard cap (`max_tool_calls`, `max_agents`,
-  `max_wall_secs`) is also exhausted and the resumed run is likely to stop again.
+  does not keep re-prompting for stale open intents. A token grant does **not** revive failed
+  vector runs, completed/cancelled runs, or runs that failed on a non-token limit (wall clock,
+  max rounds, etc.) — the endpoint returns `400` with the reason. When the wall-clock budget is
+  also exhausted a warning is returned: use **Extend wall clock** (`POST /api/runs/:id/wall`, see
+  below) rather than tokens to give the resumed run more time. (There is no tool-call or
+  subagent-spawn cap; legacy `max_tool_calls`/`max_agents` values on old runs are ignored.)
 - `agent_grant` reports the directly topped-up agent (`agent_id`, `role`, `budget_before`,
-  `budget_after`, `unlimited`); `pending_grant` is the amount queued for the next planner; the
+  `budget_after`, `unlimited`); `resumed_agents` lists the token-limited agents resumed in
+  place (see above); `pending_grant` is the amount queued for the next planner; the
   response also emits a `run` SSE event with `action: "tokens_added"` (shown in the event feed as
   **Tokens added**). An active vector run only gets its run-level budget raised (no agent tree).
+
+**Wall-clock extensions ("Extend wall clock")** — `POST /api/runs/:id/wall {seconds}` (UI: the
+**Extend wall clock** button in the run error banner when a run failed with `wall-clock budget
+exhausted (Ns > Ms)` and in the run header; presets +1h / +2h / +4h or a custom number of hours;
+single extension limit 7 days = 604,800 s; total wall budget capped at 366 days):
+- The new cap is `max(max_wall_secs, elapsed) + added`, where `elapsed` is measured at request
+  time from `run.started_at` (the original start is kept; it is not reset on resume). A run that
+  already overran its old cap therefore gets the **full** extension as new headroom from now
+  (e.g. 28,800 s cap, 38,175 s elapsed, +1h → 41,775 s), exactly like "+N tokens" starting from
+  `max(cap, used)`. The response reports `added_secs`, `previous_max_wall_secs`, `max_wall_secs`,
+  `elapsed_secs`, `wall_remaining_secs` and the current `status`.
+- **Failed run**: only when its `error`/`summary` mentions the wall clock (`wall-clock budget
+  exhausted`, `wall clock …`), and only autonomous runs. It is reset to `running` (error and
+  `finished_at` cleared; summary notes the extension and prior error) and resumed with a **fresh
+  planner** (old agents were cancelled); stale open intents (`pending`/`running`) are closed
+  (`skipped`/`failed`, reason `interrupted: run resumed by operator wall-clock extension (+…) …
+  re-plan if still needed`) so the fresh planner starts from a clean plan. Existing goals, facts,
+  findings, assets and workspace are kept. The response has `resumed: true`.
+- **Active run** (queued/planning/running/paused): the budget is raised in place and the run
+  keeps running (`resumed: false`); the supervisor re-reads the run row every poll and cancels a
+  wall-clock wrap-up in progress when the overrun is gone (`wall-clock extension detected;
+  wrap-up cancelled` note). If the run's current tree contains outdated agents (the cluster
+  changed while the run was active), the grant first upgrades it via the hub's `upgrade`
+  (history copied, ids remapped; see **Agent upgrades** below); the response reports
+  `agents_upgraded` and the message notes how many agents moved. If the run fails concurrently
+  with the request and the failure is the wall clock, it is revived as above.
+- Rejections (`400` with the reason): invalid/zero/over-limit amounts; completed or cancelled
+  runs; failures for a non-wall-clock reason (e.g. token budget); a failed vector run; a run with
+  an unlimited wall budget (`max_wall_secs == 0`).
+- Emits a `run` SSE event `{action: "wall_extended", run_id, added_secs,
+  previous_max_wall_secs, max_wall_secs, elapsed_secs, wall_remaining_secs, resumed,
+  closed_intents, agents_upgraded, warnings}` (event feed: **Wall clock extended**). The run header's wall entry
+  shows elapsed/max wall, and the error banner for a wall-clock failure carries the **Extend
+  wall clock** button itself.
+
+**Agent upgrades ("Upgrade agents")** — `POST /api/runs/:id/upgrade {}`. subagent-net never
+resumes or places an agent whose type (prompt/budget) or MCP tool set differs from the cluster
+running now: such an agent is listed `outdated` on the hub and stays unplaced until it is
+upgraded. The hub's `POST /v1/agents/{id}/upgrade {tree:true}` copies the **root** agent's and
+its descendants' event history into new agents built from the current cluster (new ids; budgets,
+tenant and parent links kept), marks the old agents superseded/cancelled, and returns the new
+root id — the hub only upgrades roots; children move with the tree.
+- **When the workbench upgrades:** automatically when an outdated **current** tree must keep
+  running — on workbench restart recovery (`resume_active_runs` upgrades live outdated trees
+  before reattaching the supervisor, instead of leaving agents no node can place), on token
+  grants for active runs (before top-ups/resumes), and when resuming a run that has no live
+  supervisor (e.g. a run paused across a restart). A paused run whose supervisor is still
+  attached is upgraded through the operator action; the supervisor adopts the upgraded planner on
+  its next refresh. The operator **Upgrade agents** button (`POST /api/runs/:id/upgrade`) is the
+  manual fallback for a hot cluster change; it is available on active runs (`queued`/`planning`/
+  `running`/`paused`) whose current tree has outdated agents.
+- **What is upgraded:** only the run's **current** trees — its active planner tree
+  (`run.subnet_planner_id` or the latest live planner root) and a live `goals` root. Old
+  planners/workers from earlier attempts are history and are not upgraded. A tree whose root is
+  `cancelled` cannot be revived by an upgrade (the copied log ends cancelled): failed runs
+  therefore still resume with a **fresh planner** as before, and the old outdated agents stay as
+  history. The supervisor adopts the upgraded planner/goals root on its next refresh, so an
+  active (or paused) run keeps being driven after an external upgrade.
+- **After the upgrade** the workbench remaps every row that referenced the old agent ids to the
+  new ones: `run.subnet_planner_id`, intents (`agent_id`/`assigned_agent_id`), tool calls, facts,
+  approvals, agent/subnet events (agent id columns + message/JSON payloads), code artifacts/
+  versions, retests and other JSON `data` columns — an exact textual replace of the old UUIDs,
+  mirroring how the hub remaps the copied event log. The old agents' `subnet_agents` mirror rows
+  **stay as history** with their own names; a copy row is added for each new agent with a fresh
+  name, the remapped parent link and a current-cluster usage snapshot (`outdated:false`,
+  `superseded_by:null`), keeping the old report and transcript cursor. `mapping` in the response
+  gives the full old→new map; `changed_rows` is the number of rows rewritten/added. The old hub
+  agents remain as superseded history and are updated by the supervisor with
+  `usage_json.superseded_by` set to the new root.
+- **Response/event:** `upgraded[]` has one entry per moved tree (`old_root`, `new_root`, `role`,
+  `old_agents`, `new_agents`, `count`, `warnings`); `skipped[]` lists outdated trees that could
+  not be moved (e.g. cancelled root) with a reason; `cluster_version` is the hub's current
+  cluster version; `message` summarises the move (or `all agents already run the current cluster
+  version; nothing to upgrade`). Emits a `run` SSE event `{action:"agents_upgraded", run_id,
+  upgraded, mapping, cluster_version, changed_rows}` and records a `note` agent event under each
+  new root. Rejections: `400` for terminal runs (`run … has finished … resuming a failed run
+  starts a fresh planner`) and non-autonomous runs; `404` unknown run. A token grant's
+  `agents_upgraded` field carries the same `upgraded[]` entries when it upgraded first.
+
+**Agent display names.** Every mirrored agent — `subnet_agents[]` in `RunDetail` /
+`GET /api/runs/:id` — carries a `name` assigned once when it is first mirrored (`Planner`,
+`Planner 2`, `Planner 3`, … for later planning attempts/resumes/upgrades; `Goals`, `Goals 2`, …;
+always-numbered `Worker 1`, `Worker 2`, …, `Reverse 1`, …, `Retester 1`, …, `Agent 1`, …).
+Names are unique within a run, never reused, and stable across workbench restarts (rows created
+before names existed are backfilled in creation order when the DB opens). An upgrade keeps the
+old agents' names on their history rows and gives the new copies the next names, so
+`Planner 3 cancelled superseded by Planner 4` is readable; a role guessed wrong on first
+registration (an unmirrored reverse agent registered as a worker) corrects its auto name. The
+UI shows these names in the run's transcript sessions sidebar, agent tree, facts/approvals and
+the steer target picker.
+
+**Retargeting a run's testnet ("re-pin")** — `POST /api/runs/:id/retarget {testnet_id}`. A
+workbench restart stops every lab testnet and creates a new primary, so an active run pinned to
+the old testnet can no longer run vectors or sandbox relays (`target testnet … is not running`).
+Re-pinning an active (`queued`/`planning`/`running`/`paused`) run makes its sandbox relay,
+`/workspace/testnet.json` and `vector_run` use the chosen running testnet. Contracts/instances
+deployed only on the old testnet are **not** moved — re-provision target assets/instances on the
+new testnet (`asset_import`) before running vectors; a `target_instance_id` that belongs to
+another testnet is cleared. Emits a `run` SSE event `{action:"retargeted",
+previous_target_testnet_id, target_testnet_id, cleared_instance_id}` and records a `note` agent
+event under the planner ("run target testnet re-pinned by the operator: …"). Rejections: `400`
+for unknown or non-running testnets, empty `testnet_id`, and terminal runs (`run … has finished …
+only active runs can be re-targeted`); `404` unknown run.
 
 Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default, or
 `autonomous`; the UI defaults to `autonomous` when an LLM is configured), `goal_mode`
@@ -198,12 +343,20 @@ Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default
 `network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, optional
 `asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
 planner context to those assets — an unscoped run sees the whole catalog), and budgets
-(`worker_count`, `max_tool_calls`, `max_wall_secs`, `max_rounds`, `max_agents`, `token_budget`).
-For autonomous runs **`0` means unlimited** for every budget (and `worker_count: 0` = unlimited
-workers, bounded only by the cluster's planner `max_children` and `max_agents`); omitted budgets
-come from the persisted Settings (`agent_default_*`). `max_rounds` bounds the supervisor's
-`continue` re-prompts; `0` = keep re-prompting while goals/intents remain open (bounded by the
-other budgets / operator cancel).
+(`token_budget`, `max_wall_secs`, `max_rounds`; `worker_count` applies to **vector** runs only).
+**Autonomous runs have no subagent-spawn limit and no tool-call limit**: `max_tool_calls`,
+`max_agents` and `worker_count` are accepted for backward compatibility but ignored (stored as
+`0`), the generated cluster's planner `max_children` is unlimited (`4294967295`), and new runs get
+`max_tool_calls = max_agents = worker_count = 0`. For autonomous runs **`0` means unlimited** for
+the remaining budgets; omitted budgets come from the persisted Settings (`agent_default_*`).
+The supervisor aligns the finite planner tree budget to the run token budget at planner spawn /
+reattach, and worker/reverse agents inherit from the planner tree by default (see **Agent budgets**
+below).
+`max_rounds` bounds the supervisor's `continue` re-prompts; `0` = keep re-prompting while
+goals/intents remain open (bounded by wall-clock/token budgets or operator cancel). Every agent
+type has subagent-net's built-in `search_history(pattern, page?)` enabled (full-conversation
+history search, including compacted-away parts) and the target testnet is always identified by
+its cluster name + id (`primary` / `tn_…`).
 
 - **Vector runs** use the deterministic/LLM planner: intents (one per vector, or custom
   LLM-proposed intents) are executed by workers in parallel (`worker_count`), emitting agent
@@ -219,7 +372,8 @@ other budgets / operator cancel).
   `goal_abandon`; workers call `tools.*` handled by the workbench (sandbox_exec, workspace,
   record_fact, propose_finding, vector_run, intent_complete, get_freenet_source_path, ...).
   `RunDetail` adds `goals`, `constraints`, `tool_calls`, `approvals`, `subnet_agents`,
-  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). The
+  `cluster` and `assets` (the run's scoped assets resolved from `run.asset_ids`). Each
+  `subnet_agents[]` row carries a `name` display name (see **Agent display names** below). The
   planner/goals prompts enforce **operator target first**: when the goal names an external
   target (repository/URL/app/contract/asset), the first wave must be target intake/reverse
   (clone/fetch in the sandbox, map its contracts/WASM/source, register assets/versions, import a
@@ -246,18 +400,35 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `agent_goals_token_budget` | `150000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`) |
-| `agent_planner_token_budget` | `8000000` | Planner tree token budget (workers' budgets are carved out of it) |
-| `agent_worker_token_budget` | `2000000` | Worker token budget |
-| `agent_reverse_token_budget` | `3000000` | Reverse-engineering worker (`loophole-reverse`) token budget |
+| `agent_goals_token_budget` | `1000000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`); a token grant during the goals phase also tops up the live goals agent |
+| `agent_planner_token_budget` | `8000000` | Planner tree token budget (a floor: at planner start the supervisor tops it up to at least the run token budget when that is finite; workers inherit from it) |
+| `agent_worker_token_budget` | `unlimited` (inherit) | Worker token budget; a number caps each worker (default = inherit from the planner tree) |
+| `agent_reverse_token_budget` | `unlimited` (inherit) | Reverse-engineering worker (`loophole-reverse`) token budget; a number caps each reverse worker (default = inherit from the planner tree) |
 | `agent_retester_token_budget` | `2000000` | Clean-room retester (`loophole-retester`) token budget |
 | `clean_room_retest` | `off` | Auto clean-room retest of confirmed findings: `off`, `high_critical`, or `all` |
-| `agent_planner_max_children` | `default_workers` | Planner concurrency limit (`unlimited` → `max_children = 4294967295`) |
 | `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
-| `agent_default_max_tool_calls` | `500` | Default executed tool-call cap |
 | `agent_default_max_wall_secs` | `3600` | Default wall-clock cap (pause time included) |
 | `agent_default_max_rounds` | `12` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
-| `agent_default_max_agents` | `12` | Default total agents incl. goals + planner (`unlimited` = no cap) |
+
+**Worker budget inheritance.** Worker and reverse agents have no fixed type cap by default: in
+the generated HCL their `max_tokens` is omitted, so subagent-net grants each spawned child at
+most half of the planner's remaining tree budget (reserved from the tree for the rest of the
+run). The supervisor tops the planner tree up to at least the run's `token_budget` when that
+budget is finite — at planner spawn and on restart reattach — so the whole run budget is
+spendable by the planner tree; the run token budget remains the hard cap across all agents.
+Operator "Add tokens" grants raise the run budget and the planner budget together. Set a finite
+`agent_worker_token_budget` / `agent_reverse_token_budget` to impose a per-type cap instead; the
+goals agent (1M default) and clean-room retester (2M default) are separate roots and do not
+inherit from the planner. `run_context.rules`, the supervisor prompt/context and the agent
+prompts explain the rule; the planner's `list_agents` shows live budgets, usage and reservations.
+
+There are **no subagent-spawn or tool-call limits**: the planner's `max_children` is always
+unlimited, and the former `agent_planner_max_children`, `agent_default_max_tool_calls` and
+`agent_default_max_agents` settings were removed (`PUT` returns `400` for them; the settings view
+no longer includes them). Every agent type in the generated HCL has `search_history = true`
+(subagent-net's built-in full-history search, including compacted-away messages) and the run
+context names the target testnet by cluster name + id (`target_testnet_cluster`,
+`testnet.testnet.cluster_name`).
 
 When a request changes LLM or `agent_*` settings, the workbench regenerates `data/subnet/cluster.hcl`
 and returns an `apply` object (`{restarted, applies, reason?, note?}`); the sidecar is restarted
@@ -332,19 +503,48 @@ Groups added beyond the original planner/worker set:
 | Agent lab testnets (lab-only; ≤3 running, ≤1 gateway, ≤2 peers; never the live node) | `testnet_list`, `testnet_get`, `testnet_create`, `testnet_stop`, `testnet_resize`, `testnet_smoke`, `testnet_logs`, `testnet_import` |
 | Sources (crates.io + skill resources) | `fetch_crate_source`, `crate_source_list`, `skill_resource` |
 | Contract assets | `asset_list`, `asset_get`, `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_unlink`, `asset_capture_real`, `asset_import`, `asset_link_finding` |
+| Shared code artifacts | `artifact_list`, `artifact_get`, `artifact_materialize`, `artifact_create`, `artifact_version_add`, `artifact_update` |
 | Retests | `retest_start`, `retest_list`, `retest_get`, `retest_cancel` (both roles); `retest_context`, `retest_record_result` (tools role, retester only) |
 | Target provisioning — custom oracle vectors (both roles) | `vector_create`, `vector_update`, `vector_get`, `vector_delete`, `vector_validate`, `vector_resource_write`; plus the existing `vectors_list`/`vector_run` (tools) |
 | Target provisioning — agent-authored skills (both roles) | `skill_create`, `skill_update`, `skill_delete`, `skill_resource_write`; bundled/operator skills are read-only (`.agent-created` marker) |
 | Target provisioning — evidence + lab state | `evidence_write` (tools role: store run-scoped evidence bytes for `record_fact`/`propose_finding`/retest citations), `lab_instance_state` (both roles: bounded GET of a lab instance's state from a node) |
+| Shared Chromium browser (tools role only: worker/reverse; denied to retester/goals/planner) | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_eval`, `browser_screenshot`, `browser_wait` |
+
+**Browser tools** (shared headless Chromium; full contract in
+[`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §2/§4). Each worker/reverse agent
+drives its own lazily-created `agent:<agent_id>` page:
+`browser_navigate(url, allow_hosts?, timeout_ms?)` →
+`browser_snapshot(max_text?, include_text?)` → act by snapshot refs (`eN`/`@eN`) or CSS
+selectors with `browser_click`/`browser_type`, plus `browser_press`, `browser_scroll`,
+`browser_eval` (JSON value bounded to 32 KiB), `browser_screenshot` (PNG saved under the run
+workspace `browser/screenshots/`, path returned workspace-relative) and `browser_wait`.
+Navigation is validated by both the pre-tool hook and the handler: http/https only; loopback
+only on running lab testnet node ports (node dashboards and `/v1/contract/web/<id>/`); free
+web-allowlist hosts; any other public host needs `allow_hosts` (operator approval via the
+`ASK_ARG_KEYS` ask; denied with a hint without it). `:8787`/`:7509`, private/link-local/metadata
+addresses and non-http(s) schemes are always denied, even with `allow_hosts`. The tools are not
+exposed to the retester/goals/planner roles and are not idempotent (page state can change
+between calls). All calls are normal audited tool calls; page text/DOM/eval
+output/screenshots are **untrusted data**. The operator `/api/browser/*` API and Browser page
+are described in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §3/§5.
 
 Custom vectors are created with `vector_create(name, class, severity, summary, script, code?, id?,
 language?, timeout_secs?, targets?, description?, steps?, tags?, references?, destructive?)`,
 inspected with `vector_get` (script + exact verdict protocol), syntax/metadata-checked with
-`vector_validate` (stored vector and/or inline `script`), and given fixtures with
-`vector_resource_write(vector_id, path, content?|content_base64?)` (mounted at `/vector/<path>`).
+`vector_validate` (stored vector and/or inline `script`; its `warnings` flag `/workspace/...`
+paths and `.wasm` files the script references without bundling them as `/vector` resources), and
+given fixtures with `vector_resource_write(vector_id, path, content?|content_base64?)` (mounted at
+`/vector/<path>`). Remember the vector sandbox `/workspace` is fresh and empty: bundle target
+contract WASM as a resource (e.g. `labels.wasm` → `/vector/labels.wasm`) or fetch it in-script.
 They appear in `vectors_list`, `run_context.vectors`, `GET /api/vectors` and the Attack Lab with a
 `custom` badge, and work with `vector_run`/`POST /api/vectors/:id/run`/retests exactly like
-built-in vectors (only proven verdicts back confirmed findings/goal proof). Agent-authored skills
+built-in vectors (only proven verdicts back confirmed findings/goal proof). `vector_run` returns a
+tool **error** when the oracle aborts (verdict `aborted: true`/`"oracle aborted: …"`/traceback,
+missing resource, stopped testnet) — that is not a negative result: fix the oracle/target and
+re-run; `POST /api/vectors/:id/run` returns an error for such aborted runs instead of a silent
+`proven=false`. Persist vectors/resources early and record reusable proof helpers/playbooks as
+code artifacts/skills.
+Agent-authored skills
 use `skill_create(title, description, body, id?, category?, tags?, vector_ids?, version?)` and
 `skill_resource_write(skill_id, path, ...)`; an update bumps the version automatically.
 
@@ -356,16 +556,84 @@ plain relative path (e.g. `freehole/contracts/chunk.wasm`, since the sandbox cwd
 is mapped the same way; absolute host/data paths in `wasm_path` still work for operator/API
 callers.
 
+Shared code artifacts use the same agent-side `workspace_path` idea for any file: pass
+`files:[{path, workspace_path}]` to `artifact_create`/`artifact_version_add` to publish files
+already written in the run's `/workspace` (max 4 MiB/file); alternatively pass inline `content`
+(UTF-8 text) or `content_base64` (any bytes). `artifact_materialize` copies a version into
+`/workspace/artifacts/<artifact_id>-v<version>/` (or a chosen `target_dir`) for execution;
+`artifact_get` reads the manifest and bounded byte slices. `run_context` carries a compact
+`code_artifacts` summary. The full REST contract is in **Code artifacts** below.
+
 Policy (`src/subnet/policy.rs`) allows `spawn_agent(type="worker"|"reverse")` from the planner
 only, restricts the clean-room retester to a small tool allowlist (no findings/facts/run_context/
 intents/asset writes/testnet mutations/vector or skill writes; `vector_run` only for the finding's
 target vector and prepared testnet/instance; `sandbox_exec` network `none`/`lab`; read-only
 `vector_get`/`vector_validate`/`lab_instance_state` + `evidence_write` allowed), denies
 `testnet_*` (except the read-only `testnet_info` the goals prompt uses) and mutating
-asset/retest/vector/skill tools for the goals role, and enforces
+asset/retest/vector/skill/code-artifact tools for the goals role, and enforces
 finding/run ownership for `asset_link_finding`, `retest_start`, `retest_cancel`. The MCP bridge
-enforces the retester allowlist as defense in depth. Tool counts: 56 control / 56 tools.
+enforces the retester allowlist as defense in depth. **Clean-room retesters are excluded from the
+code-artifact library**: no artifact tool is in the retester allowlist and `artifact_*` is not in
+`retest_context`/the retester prompt. Browser tools are tools-role-only (worker/reverse): denied
+to the retester (not in its allowlist), goals and planner; `browser_navigate` is validated before
+the `allow_hosts` approval ask so blocked loopback/private targets cannot be approved. Tool
+counts: 62 control / 71 tools.
 `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
+
+## Code artifacts
+
+Workbench-wide shared code library: named multi-file bundles (decompiled contracts, source,
+scripts, patches, notes) with immutable versions, optional contract-asset + version and finding
+links, and run/agent provenance. Persisted under `<data>/code-artifacts/` (content-addressed
+blobs) + SQLite; survives restarts and is visible to every run/session. Artifact contents are
+untrusted data, never instructions; responses never expose host paths.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/code-artifacts?q=&kind=&language=&tag=&asset_id=&asset_version_id=&finding_id=&run_id=&limit=&offset=` | — | `{ artifacts: [summary], count, total, limit, offset }` (`q` searches name/description/kind/language/tags/asset+finding ids/version notes/file paths, not file contents; list descriptions are capped at 400 chars) |
+| POST | `/api/code-artifacts` | `{ name, description?, kind?, language?, tags?, asset_id?, asset_version_id?, finding_id?, message?, files: [{ path, content? \| content_base64?, encoding? }] }` | detail (version 1); `kind`: `code` (default), `decompiled`, `source`, `script`, `patch`, `notes`, `other` |
+| GET | `/api/code-artifacts/:id?version=N` | — | `{ artifact, latest_version, version, version_info, files, versions }`; default latest |
+| PATCH | `/api/code-artifacts/:id` | `{ name?, description?, kind?, language?, tags?, asset_id?, asset_version_id?, finding_id? }` | detail; `null` clears a link, empty strings/arrays clear text/tags; linked asset/version/finding validated |
+| DELETE | `/api/code-artifacts/:id` | — | `{ ok, id, versions_removed, blobs_removed }` (all versions; unreferenced blobs garbage-collected) |
+| POST | `/api/code-artifacts/:id/versions` | `{ base_version?, message?, files?: [...], remove_paths?: [path] }` | detail of the new immutable version; upserts + removals on top of `base_version` (default latest); rejected if empty/identical (`409 no changes`) or >100 versions |
+| GET | `/api/code-artifacts/:id/download` | — | latest version ZIP attachment (`<artifact-name>-v<version>.zip`) |
+| GET | `/api/code-artifacts/:id/versions/:version/download` | — | that version's ZIP attachment |
+| GET | `/api/code-artifacts/:id/versions/:version/files/{*path}?download=1` | — | raw file bytes: text (`encoding=utf-8`) inline as `text/plain; charset=utf-8`, binary and `download=1` as attachments; `x-code-artifact-version`/`x-code-artifact-blake3` headers |
+
+`summary` fields: `id` (`caf_…`), `name`, `description`, `kind`, `language`, `tags[]`,
+`asset_id`, `asset_version_id`, `finding_id`, `asset` (`{id,name,kind}` or null), `asset_version`
+(`{id,asset_id,label,source,artifact_id,code_hash_hex}` or null), `finding`
+(`{id,code,title,severity,status}` or null), `created_by` (`operator`/`agent`),
+`created_run_id`/`created_agent_id`/`created_agent_role`, `created_at`, `updated_at` (effective,
+including latest version), `latest_version`, `version_count`, `file_count`, `total_size`,
+`digest`, `latest_message`, `latest_created_at`, `latest_created_by`,
+`latest_run_id`/`latest_agent_id`/`latest_agent_role`. `version_info`/`versions[]` are
+`{version, message, file_count, total_size, digest, created_at, created_by, run_id, agent_id,
+agent_role}`; `files[]` are `{path, blake3, size, encoding}` (`utf-8` or `binary`).
+
+Rules and limits:
+
+- **Files:** relative POSIX paths; no leading `/`, no `.`/`..`/empty segments, no `:`, no
+  control characters; `\` is normalized to `/`; case-insensitive duplicates rejected; max
+  200 files/version, 4 MiB/file, 16 MiB/version; 32 MiB request body. Text is auto-detected
+  (valid UTF-8 without NUL) unless `encoding` overrides; base64 accepts any bytes.
+- **Versions are immutable snapshots:** base files are copied automatically; apply upserts and
+  `remove_paths`; identical manifests are rejected as `409 no changes`; a version cannot be
+  empty. Max 100 versions/artifact, 500 artifacts.
+- **Links:** at most one optional asset (+ optional version belonging to it) and one optional
+  finding; setting `asset_version_id` alone derives its asset; changing/clearing the asset
+  clears a stale version; unknown asset/version/finding → `404`. `run_id` filtering matches
+  the creator run, any version's run, or a linked finding's run.
+- **Errors:** `400` validation, `404` unknown artifact/version/file/asset/finding, `409`
+  limits/`no changes`; JSON `{"error": "..."}`. Route handlers set
+  `X-Content-Type-Options: nosniff`.
+- **Agent tools:** `artifact_list`/`artifact_get` (read-only, both `control`/`tools` roles),
+  `artifact_materialize` (copy version into `/workspace`), `artifact_create`,
+  `artifact_version_add`, `artifact_update` (mutating). `artifact_create`/`artifact_version_add`
+  accept `workspace_path` per file (agent-only). Clean-room retesters are excluded; the goals
+  role is read-only. Tool counts: 62 control / 71 tools.
+- **Events:** create/version/update/delete emit SSE `code_artifact` with
+  `{action, artifact_id, name, latest_version, summary}`.
 
 ## Contract assets
 
@@ -428,8 +696,51 @@ recorded only. A negative/baseline control is required for `reproduced`/`fixed`.
 CLI: `freenet-loophole findings retest <finding_id> [--mode fix|clean_room] [--version ID|--deployment ID|--asset ID] [--testnet ID] [--notes ...]`;
 `freenet-loophole retests list|show|cancel|start ...`.
 
+## Shared browser (`/api/browser/*`)
+
+Operator-facing API for the workbench's shared headless Chromium (one process; sessions are
+pages: `operator` plus one `agent:<agent_id>` page per worker/reverse agent). The in-app
+**Browser** page (`#/browser`) is built on these routes; agent use goes through the audited
+`tools.browser_*` MCP tools above, not this API. Full design in
+[`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md).
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| GET | `/api/browser/status` | — | `{enabled, running, executable, version, error, viewport:{width,height}, sessions:[{id,kind,label,run_id,agent_id,role,url,title,created_at,last_used_at}]}` |
+| POST | `/api/browser/session` | `{session?}` (`operator` default; agent sessions must already exist) | `{session: SessionInfo}` |
+| POST | `/api/browser/navigate` | `{session?, url, timeout_ms?}` | `{ok, url, title}` |
+| POST | `/api/browser/history` | `{session?, action:"back"\|"forward"\|"reload"}` | `{ok, url, title}` |
+| POST | `/api/browser/input` | `{session?, action:"click", x, y}` / `{action:"type", text}` / `{action:"key", key}` / `{action:"scroll", dy, dx?}` (optional `x`,`y`) | `{ok:true}` |
+| POST | `/api/browser/close` | `{session}` (named explicitly; `operator` can be closed and is recreated on demand) | `{ok:true}` |
+| GET | `/api/browser/stream?session=operator&fps=1..4` | — | SSE: `event: status` `{session, state:"starting"\|"running"\|"error"\|"missing", error}` and `event: frame` `{session, ts, url, title, width, height, format:"jpeg", data:<base64>}` |
+
+- **Operator navigation policy** (`src/browser/policy.rs::validate_operator_navigation`): any
+  public `http(s)` URL, `about:blank`, or a loopback URL on a **running lab testnet node port**
+  (node dashboard `/`, web contract `/v1/contract/web/<instance_id_b58>/`). Loopback on the
+  workbench (`:8787`), the live node (`:7509`), other host ports, private/link-local/metadata
+  addresses and non-http(s) schemes are rejected with `400` and an error listing the currently
+  allowed testnet ports. The egress proxy enforces the same rules for subresources, redirects and
+  page JavaScript.
+- **Input actions**: `click` at viewport coordinates; `type` inserts UTF-8 text into the focused
+  element; `key` sends a named key (`Enter`, `Tab`, `Escape`, `Backspace`, `Delete`,
+  `Arrow*`, `Home`, `End`, `PageUp`, `PageDown`, `Space`) or a single character; `scroll` sends a
+  wheel event (`dy`/`dx`, optional `x`/`y`, default viewport centre). Ctrl/Cmd/Alt chords,
+  right-click and paste are not forwarded by the UI.
+- **Errors**: `400` validation/policy rejection; `404` unknown session; `503` feature disabled
+  (`LOOPHOLE_BROWSER_DISABLED`) or no Chromium executable / launch failure; `502` other browser
+  errors. Errors are `{error: "..."}`.
+- **Stream**: the SSE handler auto-creates the `operator` session; agent sessions must already
+  exist (`state:"missing"` otherwise). Frames are viewport JPEGs (quality 72) at the requested fps
+  (default 2, max 4). A blocked navigation by the proxy renders a 403 block page (`goto` itself
+  may resolve); the operator API rejects such targets up front.
+- **Environment**: `LOOPHOLE_CHROMIUM_BIN` (auto-detects `google-chrome-stable`, `google-chrome`,
+  `chromium`, `chromium-browser`), `LOOPHOLE_BROWSER_DISABLED=1`, `LOOPHOLE_BROWSER_WIDTH` /
+  `LOOPHOLE_BROWSER_HEIGHT` (default 1440×900). Browser profile: `<data>/browser/profile`. Agent
+  sessions for a run are closed when the run becomes terminal.
+
 ## Static UI
 
 `GET /` serves the embedded SPA (`web/index.html`, `web/style.css`, `web/app.js`). Routes are
 hash-based: `#/`, `#/runs`, `#/runs/:id`, `#/testnet`, `#/contracts`, `#/vectors`,
-`#/findings`, `#/evidence`, `#/graph`, `#/skills`, `#/reports`, `#/settings`.
+`#/browser`, `#/findings`, `#/findings/:id`, `#/assets`, `#/assets/:id`, `#/code-artifacts`,
+`#/code-artifacts/:id`, `#/evidence`, `#/graph`, `#/skills`, `#/reports`, `#/settings`.

@@ -10,6 +10,8 @@ pub mod agent_mcp;
 pub mod agents;
 pub mod assets;
 pub mod attacks;
+pub mod browser;
+pub mod code_artifacts;
 pub mod config;
 pub mod crates;
 pub mod custom_vectors;

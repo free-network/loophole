@@ -1729,6 +1729,40 @@ async fn autonomous_supervisor_full_loop() {
         assert!(w.report.is_some(), "worker report fetched");
     }
 
+    // Worker-budget inheritance: the planner tree is aligned to the run token
+    // budget and the default worker type has no fixed 2M cap, so spawned workers
+    // inherit a share of the planner's remaining tree budget (default run budget
+    // 9M > planner HCL default 8M here).
+    assert!(
+        final_run.token_budget > 8_000_000,
+        "test expects the default 9M run budget: {}",
+        final_run.token_budget
+    );
+    let hub = sidecar::client(&state).await.unwrap();
+    let live_agents = hub.list_agents().await.unwrap();
+    let live_planner = live_agents
+        .iter()
+        .find(|a| a.id == planner.agent_id)
+        .expect("planner still listed in the hub");
+    assert_eq!(
+        live_planner.budget["max_tokens"], final_run.token_budget as u64,
+        "planner tree budget is aligned to the run token budget: {live_planner:#?}"
+    );
+    let mut inherited: Vec<u64> = Vec::new();
+    for w in &workers {
+        let lw = live_agents
+            .iter()
+            .find(|a| a.id == w.agent_id)
+            .unwrap_or_else(|| panic!("worker {} missing from hub", w.agent_id));
+        let max = lw.budget["max_tokens"].as_u64().unwrap_or(0);
+        assert!(
+            max > 2_000_000,
+            "worker should inherit more than the old 2M cap: {lw:#?}"
+        );
+        inherited.push(max);
+    }
+    assert!(!inherited.is_empty(), "worker budgets checked: {inherited:?}");
+
     // Goals: operator root + 2 proposed, all proven with proof basis.
     assert_eq!(goals.len(), 3, "root + 2 goals: {goals:#?}");
     assert!(goals.iter().all(|g| g.status == GoalStatus::Proven), "all goals proven: {goals:#?}");
@@ -2574,6 +2608,204 @@ fn token_grant_helpers() {
     assert!(!is_token_budget_failure(&active));
 }
 
+// ---------------------------------------------------------------------------
+// "Extend wall clock": active-run extension + resume after a wall-clock failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wall_grant_helpers() {
+    let now = chrono::Utc::now();
+    let started = (now - chrono::Duration::seconds(38_175)).to_rfc3339();
+    let mut run = Run {
+        max_wall_secs: 28_800,
+        started_at: Some(started),
+        ..Default::default()
+    };
+    let elapsed = run_wall_elapsed_secs(&run);
+    assert!((38_175..38_200).contains(&elapsed), "elapsed={elapsed}");
+    // Overran the old cap (38175 > 28800): +1h adds its full hour of headroom from now.
+    assert_eq!(run_wall_after_grant(&run, 38_175, 3_600), 41_775);
+    // Inside the cap (3600 < 28800): unused headroom is kept plus the grant.
+    assert_eq!(run_wall_after_grant(&run, 3_600, 3_600), 32_400);
+    // The grant starts from the actual elapsed time when that is past the cap (e.g. the run
+    // failed a while ago and is only now being resumed).
+    assert_eq!(run_wall_after_grant(&run, 45_000, 3_600), 48_600);
+    // Unlimited budget stays unlimited.
+    run.max_wall_secs = 0;
+    assert_eq!(run_wall_after_grant(&run, 1_000, 3_600), 0);
+    // Saturates at the total cap rather than overflowing.
+    run.max_wall_secs = MAX_WALL_SECS_TOTAL - 10;
+    assert_eq!(run_wall_after_grant(&run, 0, 3_600), MAX_WALL_SECS_TOTAL);
+    // No started_at → no elapsed time (0).
+    assert_eq!(run_wall_elapsed_secs(&Run::default()), 0);
+    assert_eq!(fmt_wall_secs(3_600), "1h");
+    assert_eq!(fmt_wall_secs(38_175), "10h 36m");
+    assert_eq!(fmt_wall_secs(86_400), "1d");
+    assert_eq!(fmt_wall_secs(540), "9m");
+    assert_eq!(fmt_wall_secs(30), "30s");
+
+    let mut failed = Run {
+        status: RunStatus::Failed,
+        error: Some("wall-clock budget exhausted (38175s > 28800s)".into()),
+        ..Default::default()
+    };
+    assert!(is_wall_clock_failure(&failed));
+    failed.summary = Some("limit exhausted: wall-clock budget exhausted (38175s > 28800s)".into());
+    failed.error = None;
+    assert!(is_wall_clock_failure(&failed));
+    // Token failures are not wall-clock failures.
+    failed.error =
+        Some("planner agent failed: token budget exhausted (69056457 used or reserved for children)".into());
+    failed.summary = None;
+    assert!(!is_wall_clock_failure(&failed));
+    // Only failed runs can be resumed by a wall-clock extension.
+    let mut active = failed.clone();
+    active.status = RunStatus::Running;
+    active.error = Some("wall-clock budget exhausted (125s > 120s)".into());
+    assert!(!is_wall_clock_failure(&active));
+    // A failure with no error/summary text is not a wall-clock failure.
+    assert!(!is_wall_clock_failure(&Run {
+        status: RunStatus::Failed,
+        ..Default::default()
+    }));
+}
+
+#[tokio::test]
+async fn grant_wall_rejects_runs_it_cannot_resume() {
+    let (cfg, dir) = temp_config("wall-reject", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let mk = |id: &str, status: RunStatus, kind: RunKind, err: Option<&str>, wall: u64| Run {
+        id: id.into(),
+        goal: "wall reject test".into(),
+        status,
+        kind,
+        error: err.map(ToString::to_string),
+        max_wall_secs: wall,
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    for run in [
+        mk(
+            "run_wall_tok",
+            RunStatus::Failed,
+            RunKind::Autonomous,
+            Some("planner agent x failed: token budget exhausted (120 > 50)"),
+            28_800,
+        ),
+        mk("run_wall_done", RunStatus::Completed, RunKind::Autonomous, None, 28_800),
+        mk("run_wall_cancel", RunStatus::Cancelled, RunKind::Autonomous, None, 28_800),
+        mk("run_wall_unlimited", RunStatus::Running, RunKind::Autonomous, None, 0),
+        mk(
+            "run_wall_vec",
+            RunStatus::Failed,
+            RunKind::Vector,
+            Some("wall-clock budget exhausted (10s > 5s)"),
+            5,
+        ),
+    ] {
+        state.db.save_run(&run).unwrap();
+    }
+    // Failed on a non-wall-clock limit: cannot be resumed by extending the wall.
+    let e = grant_run_wall(&state, "run_wall_tok", 3_600).await.unwrap_err().to_string();
+    assert!(e.contains("non-wall-clock"), "err={e}");
+    assert!(e.contains("token budget"), "err={e}");
+    // Completed / cancelled runs have nothing to extend.
+    assert!(grant_run_wall(&state, "run_wall_done", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("completed"));
+    assert!(grant_run_wall(&state, "run_wall_cancel", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled"));
+    // Unlimited wall budget: nothing to extend.
+    assert!(grant_run_wall(&state, "run_wall_unlimited", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unlimited"));
+    // Failed vector run: only autonomous runs can be resumed by a wall extension.
+    assert!(grant_run_wall(&state, "run_wall_vec", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("only autonomous"));
+    // Grant bounds and unknown run.
+    assert!(grant_run_wall(&state, "run_wall_tok", 0)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("greater than 0"));
+    assert!(grant_run_wall(&state, "run_wall_tok", MAX_WALL_GRANT_SECS + 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("limited to"));
+    assert!(grant_run_wall(&state, "run_missing", 3_600)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unknown run"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_wall_extends_an_active_run_in_place() {
+    let (cfg, dir) = temp_config("wall-active", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let started = (chrono::Utc::now() - chrono::Duration::seconds(3_500)).to_rfc3339();
+    let run = Run {
+        id: "run_wall_active".into(),
+        goal: "wall active test".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        max_wall_secs: 3_600,
+        started_at: Some(started),
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    // +1h on a running run: budget grows from max(3600, ~3500) by 3600 → ~7200; no resume needed.
+    let res = grant_run_wall(&state, "run_wall_active", 3_600).await.unwrap();
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["previous_max_wall_secs"], 3_600, "{res}");
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    assert!((7_200..7_220).contains(&new_max), "new_max={new_max} res={res}");
+    // Unused headroom (100s) is kept and the full grant adds to it: ~3700s remaining.
+    let remaining = res["wall_remaining_secs"].as_u64().unwrap();
+    assert!((3_690..=3_700).contains(&remaining), "remaining={remaining}");
+    assert_eq!(res["status"], "running", "{res}");
+    let row = state.db.get_run("run_wall_active").unwrap().unwrap();
+    assert_eq!(row.max_wall_secs, new_max);
+    assert_eq!(row.status, RunStatus::Running);
+    assert!(row.error.is_none());
+    assert!(res["message"].as_str().unwrap().contains("extended wall clock by 1h"), "{res}");
+
+    // A run already past its old cap (e.g. wall overrun but not yet failed) gets full headroom
+    // from now: +30m from max(3600, 4000) → 5800.
+    let started2 = (chrono::Utc::now() - chrono::Duration::seconds(4_000)).to_rfc3339();
+    let run2 = Run {
+        id: "run_wall_over".into(),
+        goal: "wall over test".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        max_wall_secs: 3_600,
+        started_at: Some(started2),
+        created_at: now_iso(),
+        ..Default::default()
+    };
+    state.db.save_run(&run2).unwrap();
+    let res2 = grant_run_wall(&state, "run_wall_over", 1_800).await.unwrap();
+    let new_max2 = res2["max_wall_secs"].as_u64().unwrap();
+    assert_eq!(new_max2, 5_800, "{res2}");
+    assert_eq!(res2["resumed"], false, "{res2}");
+    let row2 = state.db.get_run("run_wall_over").unwrap().unwrap();
+    assert_eq!(row2.max_wall_secs, 5_800);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn grant_tokens_tops_up_an_active_run() {
     if !have_subnet() || !have_python3() {
@@ -2658,6 +2890,268 @@ async fn grant_tokens_tops_up_an_active_run() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_tokens_tops_up_the_live_goals_agent_and_the_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst); // time to top up while the goals agent is active
+    let (cfg, dir) = temp_config("grant-goals", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(9_000_000);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait until the goals agent is actively decomposing (before the planner exists).
+    let hub = sidecar::client(&state).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let goals = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        if let Some(g) = agents.iter().find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "goals"
+                && !a.is_terminal()
+                && a.phase != "idle"
+        }) {
+            break g.clone();
+        }
+        assert!(Instant::now() < deadline, "goals agent never became active");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        goals.budget["max_tokens"], 1_000_000,
+        "default goals budget (was 150k, too tight for larger decompositions): {}",
+        goals.budget
+    );
+
+    // A grant during the goals phase tops up the live goals agent immediately and is also
+    // queued so the planner spawned after decomposition receives it too.
+    let res = grant_run_tokens(&state, &run.id, 500_000).await.unwrap();
+    assert_eq!(res["added"], 500_000);
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["agent_grant"]["agent_id"], goals.id, "{res}");
+    assert_eq!(res["agent_grant"]["role"], "goals", "{res}");
+    assert_eq!(res["agent_grant"]["budget_before"], 1_000_000, "{res}");
+    assert_eq!(res["agent_grant"]["budget_after"], 1_500_000, "{res}");
+    assert_eq!(res["pending_grant"], 500_000, "{res}");
+    let msg = res["message"].as_str().unwrap_or("");
+    assert!(msg.contains("goals budget 1M → 1.50M"), "{msg}");
+    assert!(msg.contains("queued for the next planner"), "{msg}");
+    let after = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == goals.id)
+        .expect("goals agent still present");
+    assert_eq!(after.budget["max_tokens"], 1_500_000);
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_budget, 9_500_000);
+    assert_eq!(row.token_grant_pending, 500_000);
+
+    // When the goals agent finishes, the queued grant reaches the fresh planner (8M + 0.5M);
+    // the supervisor then aligns the planner tree to the run's 9.5M budget.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let planner = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        if let Some(p) = agents.iter().find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "planner"
+                && !a.is_terminal()
+                && a.budget["max_tokens"] == 9_500_000
+        }) {
+            break p.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "planner never received the queued grant + run-budget alignment: {agents:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(planner.budget["max_tokens"], 9_500_000);
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_grant_pending, 0, "queued grant consumed by the planner");
+    let events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "note" && e.message.contains("applied to goals budget")),
+        "goals-grant note missing from run events"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "note" && e.message.contains("planner tree budget aligned")),
+        "alignment note missing from run events"
+    );
+
+    // End the test quickly: cancel and wait for the supervisor to finalize.
+    supervisor::cancel(&state, &run.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cancel did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grant_tokens_resumes_agents_that_failed_on_token_budget() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("grant-resume-agents", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Tiny per-type budgets so a goals agent and a worker both fail on token exhaustion
+    // before they can finish. They are spawned as roots of the run (no supervisor here).
+    state.db.set_setting("agent_goals_token_budget", "100").unwrap();
+    state.db.set_setting("agent_worker_token_budget", "100").unwrap();
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+    let hub = sidecar::client(&state).await.unwrap();
+
+    let run = crate::pipeline::create_run(&state, autonomous_request("Resume token-limited agents")).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Running;
+        r.started_at = Some(now_iso());
+    });
+    let goals = hub
+        .spawn("goals", "Decompose the run goal into goals and constraints.", Some(&run.id))
+        .await
+        .unwrap();
+    let worker = hub
+        .spawn("worker", "Intent intent_resume (oracle): run the oracle vector and report.", Some(&run.id))
+        .await
+        .unwrap();
+
+    // Wait until both have failed specifically on their token budget (their node runners
+    // stay alive; no supervisor is running this test).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut last_agents: Vec<AgentSummary> = Vec::new();
+    let (g0, w0) = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        last_agents = agents.clone();
+        let g = agents.iter().find(|a| a.id == goals.id).cloned();
+        let w = agents.iter().find(|a| a.id == worker.id).cloned();
+        let failed = |a: &AgentSummary| {
+            a.phase == "failed"
+                && a.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("token budget")
+        };
+        if let (Some(g), Some(w)) = (g, w) {
+            if failed(&g) && failed(&w) {
+                break (g, w);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "goals and worker never failed on their 100-token budgets: {last_agents:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(g0.budget["max_tokens"], 100, "goals budget: {g0:#?}");
+    assert_eq!(w0.budget["max_tokens"], 100, "worker budget: {w0:#?}");
+    assert!(
+        g0.node.is_some() && w0.node.is_some(),
+        "failed agents keep their node runners: {g0:#?} {w0:#?}"
+    );
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["added"], grant);
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["pending_grant"], grant, "also queued for a future planner: {res}");
+    assert!(res["agent_grant"].is_null(), "no live planner/goals to top up: {res}");
+    assert_eq!(res["resumed_agent_count"], 2, "{res}");
+    assert_eq!(res["resumed_agents"].as_array().unwrap().len(), 2, "{res}");
+    let resumed = res["resumed_agents"].as_array().unwrap();
+    let roles: Vec<&str> = resumed.iter().filter_map(|a| a["role"].as_str()).collect();
+    assert!(roles.contains(&"goals") && roles.contains(&"worker"), "{res}");
+    for a in resumed {
+        assert_eq!(a["budget_before"], 100, "{a}");
+        assert_eq!(a["budget_after"], 100 + grant, "{a}");
+        assert!(
+            a["error_before"].as_str().unwrap_or("").contains("token budget"),
+            "{a}"
+        );
+    }
+    let msg = res["message"].as_str().unwrap_or("");
+    assert!(msg.contains("2 token-limited agents"), "{msg}");
+    assert!(msg.contains("goals") && msg.contains("worker"), "{msg}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.token_budget, 9_000_000 + grant as u32);
+    assert_eq!(row.token_grant_pending, grant);
+
+    // Both agents are resumed in place with the new budget and continue from where they
+    // failed (they finish their scripted turns and leave `failed`).
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (g1, w1) = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        let g = agents.iter().find(|a| a.id == goals.id).cloned();
+        let w = agents.iter().find(|a| a.id == worker.id).cloned();
+        let ok = |a: &AgentSummary| a.phase != "failed" && a.budget["max_tokens"] == 100 + grant;
+        if let (Some(g), Some(w)) = (g, w) {
+            if ok(&g) && ok(&w) {
+                break (g, w);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both token-limited agents should be running again with the grant"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_ne!(g1.phase, "failed", "{g1:#?}");
+    assert_ne!(w1.phase, "failed", "{w1:#?}");
+    let events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    for id in [&goals.id, &worker.id] {
+        assert!(
+            events.iter().any(|e| {
+                e.agent_id.as_str() == id.as_str()
+                    && e.kind == "note"
+                    && e.message.contains("resuming after token-budget failure")
+            }),
+            "resume note missing for {id}"
+        );
+    }
+
+    // No supervisor runs in this test; stop the sidecar and clean up.
     llm.handle.abort();
     wb.abort();
     stop(&state).await;
@@ -2824,6 +3318,169 @@ async fn grant_tokens_resumes_a_token_budget_failed_run() {
 }
 
 #[tokio::test]
+async fn grant_wall_resumes_a_wall_clock_failed_run() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("grant-wall", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // 1s wall clock: the supervisor hits the wall-clock limit almost immediately and fails the
+    // run (token budget is generous, so the wall clock is the only limit).
+    let req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    // `create_run` clamps requested walls to >= 30s; lower the row to 1s before starting so the
+    // test hits the wall-clock limit almost immediately.
+    state.update_run(&run.id, |r| r.max_wall_secs = 1).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait for the wall-clock failure.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let failed = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "run did not hit its wall-clock limit: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(failed.status, RunStatus::Failed, "error={:?}", failed.error);
+    assert!(
+        failed.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("wall-clock"),
+        "unexpected failure: {:?}",
+        failed.error
+    );
+    assert!(is_wall_clock_failure(&failed));
+    assert!(!is_token_budget_failure(&failed));
+    assert_eq!(failed.max_wall_secs, 1);
+    assert!(run_wall_elapsed_secs(&failed) >= 1);
+
+    // "Extend wall clock" +1h: resumed with a fresh planner; the new cap is
+    // max(old cap 1s, elapsed at request time) + 3600 = full 1h of headroom from now.
+    let res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["added_secs"], 3_600, "{res}");
+    assert_eq!(res["previous_max_wall_secs"], 1, "{res}");
+    assert_eq!(res["resumed"], true, "{res}");
+    assert_eq!(res["status"], "running", "{res}");
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    let elapsed_at_grant = res["elapsed_secs"].as_u64().unwrap();
+    assert!(new_max >= 3_601, "new_max={new_max}");
+    assert!(new_max >= elapsed_at_grant + 3_590, "new_max={new_max} elapsed={elapsed_at_grant}");
+    assert!(
+        new_max <= elapsed_at_grant + 3_610,
+        "max_wall_secs {new_max} should be elapsed+3600 (elapsed={elapsed_at_grant})"
+    );
+    let remaining = res["wall_remaining_secs"].as_u64().unwrap();
+    assert!((3_590..=3_600).contains(&remaining), "remaining={remaining}");
+    assert!(res["message"].as_str().unwrap().contains("extended wall clock by 1h"), "{res}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.status, RunStatus::Running);
+    assert_eq!(row.max_wall_secs, new_max);
+    assert!(row.error.is_none());
+    assert!(row.finished_at.is_none());
+    assert!(
+        row.summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("resumed by operator wall-clock extension (+1h)"),
+        "summary={:?}",
+        row.summary
+    );
+    // The original start is kept: the extension is new headroom from now, not a fresh window.
+    assert_eq!(row.started_at.as_deref(), failed.started_at.as_deref());
+
+    // Let the resumed run finish; approve the allowlist ask like the full-loop test.
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let final_run = loop {
+        let approvals = state.db.list_approvals(&run.id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(
+                &state,
+                &run.id,
+                &a.id,
+                true,
+                Some("approved by integration test"),
+            )
+            .await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        if Instant::now() > deadline {
+            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
+            let goals = state.db.list_goals(&run.id).unwrap_or_default();
+            let intents = state.db.list_intents(&run.id).unwrap_or_default();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            panic!(
+                "resumed run did not finish: status={:?} error={:?} max_wall={}\nagents={:#?}\ngoals={:#?}\nintents={:#?}\nlog tail:\n{tail}",
+                cur.status, cur.error, cur.max_wall_secs, agents, goals, intents
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert_eq!(final_run.max_wall_secs, new_max, "wall budget must not change on its own");
+    assert!(approved >= 1, "the resumed run reached the approval step");
+    // Intents left open by the wall-stopped attempt were closed on resume with a clear reason.
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents
+            .iter()
+            .all(|i| !matches!(i.status, IntentStatus::Pending | IntentStatus::Running)),
+        "stale open intents survived the resume: {:?}",
+        intents
+            .iter()
+            .map(|i| (i.id.clone(), i.status, i.title.clone()))
+            .collect::<Vec<_>>()
+    );
+    for i in intents
+        .iter()
+        .filter(|i| i.error.as_deref().unwrap_or("").contains("run resumed by operator wall-clock extension"))
+    {
+        assert!(i.finished_at.is_some(), "stale intent must be finished: {i:?}");
+        assert!(i.error.as_deref().unwrap_or("").contains("re-plan if still needed"), "{i:?}");
+    }
+    // A fresh planner was spawned after the resume (the old one was cancelled by the wall failure).
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents = hub.list_agents().await.unwrap();
+    let planners = agents
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+        .count();
+    assert!(planners >= 2, "expected a fresh planner after the wall-clock resume, found {planners}");
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(
+        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
+        "the resumed run confirmed its oracle finding"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
     if !have_subnet() || !have_python3() {
         skip("subnet binary or python3 missing");
@@ -2940,6 +3597,658 @@ async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
     assert!(
         evs.iter().any(|e| e.kind == "note" && e.message.contains("token grant")),
         "token grant note missing"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Upgrading outdated agent trees ("upgrade when upgrade is needed")
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remap_subnet_agent_ids_rewrites_agent_references() {
+    let (cfg, dir) = temp_config("remap-ids", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg).unwrap();
+    let old_p = "11111111-1111-4111-8111-111111111111";
+    let new_p = "22222222-2222-4222-8222-222222222222";
+    let old_w = "33333333-3333-4333-8333-333333333333";
+    let new_w = "44444444-4444-4444-8444-444444444444";
+    let now = now_iso();
+    let run = Run {
+        id: "run_remap".into(),
+        goal: "remap".into(),
+        status: RunStatus::Running,
+        kind: RunKind::Autonomous,
+        subnet_planner_id: Some(old_p.into()),
+        created_at: now.clone(),
+        ..Default::default()
+    };
+    state.db.save_run(&run).unwrap();
+    for (id, parent, role) in [(old_p, None, "planner"), (old_w, Some(old_p), "worker")] {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: "run_remap".into(),
+                parent_agent_id: parent.map(ToString::to_string),
+                role: role.into(),
+                status: "running".into(),
+                created_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    state
+        .db
+        .save_intent(&Intent {
+            id: "int_remap".into(),
+            run_id: "run_remap".into(),
+            agent_id: Some(old_w.into()),
+            assigned_agent_id: Some(old_w.into()),
+            title: "t".into(),
+            status: IntentStatus::Running,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_fact(&Fact {
+            id: "fact_remap".into(),
+            run_id: "run_remap".into(),
+            agent_id: Some(old_w.into()),
+            text: format!("worker {old_w} saw it"),
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_tool_call(&ToolCall {
+            id: "tc_remap".into(),
+            run_id: "run_remap".into(),
+            subnet_agent_id: old_w.into(),
+            call_id: "call_1".into(),
+            tool: "workspace_list".into(),
+            status: ToolCallStatus::Ok,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .db
+        .save_approval(&Approval {
+            id: "appr_remap".into(),
+            run_id: "run_remap".into(),
+            subnet_agent_id: Some(old_w.into()),
+            call_id: Some("call_2".into()),
+            tool: Some("sandbox_exec".into()),
+            status: ApprovalStatus::Pending,
+            created_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    state
+        .agent_event(old_w, "run_remap", "note", &format!("worker {old_w} says hi"), json!({"agent": old_w}))
+        .unwrap();
+    state
+        .db
+        .save_code_artifact(&CodeArtifact {
+            id: "art_remap".into(),
+            name: "note".into(),
+            description: format!("by {old_w}"),
+            created_by: "agent".into(),
+            created_agent_id: Some(old_w.into()),
+            created_run_id: Some("run_remap".into()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let pairs = vec![
+        (old_p.to_string(), new_p.to_string()),
+        (old_w.to_string(), new_w.to_string()),
+    ];
+    let changed = state.db.remap_subnet_agent_ids(&pairs).unwrap();
+    assert!(changed >= 8, "expected every reference row to be rewritten, changed={changed}");
+
+    // The run's planner id follows the copy.
+    let run = state.db.get_run("run_remap").unwrap().unwrap();
+    assert_eq!(run.subnet_planner_id.as_deref(), Some(new_p));
+    // Mirrored agent rows: the old agents stay as history (with their own names), and the
+    // upgraded copies appear under the new ids with fresh names and the remapped parent link.
+    let rows = state.db.list_subnet_agents("run_remap").unwrap();
+    let old_p_row = rows.iter().find(|r| r.agent_id == old_p).expect("old planner history row kept");
+    let old_w_row = rows.iter().find(|r| r.agent_id == old_w).expect("old worker history row kept");
+    assert_eq!(old_p_row.name, "Planner");
+    assert_eq!(old_w_row.name, "Worker 1");
+    let new_p_row = rows.iter().find(|r| r.agent_id == new_p).expect("upgraded planner row");
+    let new_w_row = rows.iter().find(|r| r.agent_id == new_w).expect("upgraded worker row");
+    assert!(new_p_row.parent_agent_id.is_none());
+    assert_eq!(new_w_row.parent_agent_id.as_deref(), Some(new_p));
+    assert_eq!(new_p_row.name, "Planner 2", "upgraded copy gets a fresh name");
+    assert_eq!(new_w_row.name, "Worker 2");
+    let names: std::collections::HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "agent names are unique within the run: {rows:#?}");
+    // Intent: agent + assigned id.
+    let intents = state.db.list_intents("run_remap").unwrap();
+    let it = intents.iter().find(|i| i.id == "int_remap").unwrap();
+    assert_eq!(it.agent_id.as_deref(), Some(new_w));
+    assert_eq!(it.assigned_agent_id.as_deref(), Some(new_w));
+    // Fact: agent id + embedded old id in text.
+    let facts = state.db.list_facts("run_remap").unwrap();
+    let f = facts.iter().find(|f| f.id == "fact_remap").unwrap();
+    assert_eq!(f.agent_id.as_deref(), Some(new_w));
+    assert!(f.text.contains(new_w) && !f.text.contains(old_w), "fact text not remapped: {}", f.text);
+    // Tool call / approval / mirrored event.
+    let calls = state.db.list_tool_calls("run_remap").unwrap();
+    assert_eq!(calls.iter().find(|c| c.id == "tc_remap").unwrap().subnet_agent_id, new_w);
+    let approvals = state.db.list_approvals("run_remap").unwrap();
+    assert_eq!(
+        approvals.iter().find(|a| a.id == "appr_remap").unwrap().subnet_agent_id.as_deref(),
+        Some(new_w)
+    );
+    let events = state.db.list_events("run_remap", 0, 100).unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.agent_id == new_w && e.message.contains(new_w) && !e.message.contains(old_w)
+        }),
+        "events={events:#?}"
+    );
+    // Code artifact provenance.
+    let art = state.db.get_code_artifact("art_remap").unwrap().unwrap();
+    assert_eq!(art.created_agent_id.as_deref(), Some(new_w));
+    assert!(art.description.contains(new_w));
+    // Idempotent second pass: nothing left to rewrite.
+    assert_eq!(state.db.remap_subnet_agent_ids(&pairs).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agent_display_names_are_assigned_per_role_and_backfilled() {
+    let (cfg, dir) = temp_config("agent-names", "http://127.0.0.1:9/v1");
+    let state = AppState::new(cfg.clone()).unwrap();
+    let now = now_iso();
+    let save = |id: &str, role: &str| {
+        state
+            .db
+            .save_subnet_agent(&SubnetAgent {
+                agent_id: id.into(),
+                run_id: "run_names".into(),
+                role: role.into(),
+                created_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    save("p1", "planner");
+    save("g1", "goals");
+    save("w1", "worker");
+    save("w2", "worker");
+    save("r1", "reverse");
+    save("t1", "retester");
+    save("p2", "planner");
+    let rows = state.db.list_subnet_agents("run_names").unwrap();
+    let name = |id: &str| rows.iter().find(|r| r.agent_id == id).unwrap().name.clone();
+    assert_eq!(name("p1"), "Planner");
+    assert_eq!(name("p2"), "Planner 2");
+    assert_eq!(name("g1"), "Goals");
+    assert_eq!(name("w1"), "Worker 1");
+    assert_eq!(name("w2"), "Worker 2");
+    assert_eq!(name("r1"), "Reverse 1");
+    assert_eq!(name("t1"), "Retester 1");
+
+    // Saving the same row again never renames it; a role guessed wrong on first registration
+    // (an unmirrored reverse agent that registered as a worker) corrects its auto name.
+    let mut w2 = rows.iter().find(|r| r.agent_id == "w2").unwrap().clone();
+    w2.status = "idle".into();
+    state.db.save_subnet_agent(&w2).unwrap();
+    assert_eq!(state.db.get_subnet_agent("w2").unwrap().unwrap().name, "Worker 2");
+    let mut guessed = rows.iter().find(|r| r.agent_id == "w1").unwrap().clone();
+    guessed.role = "reverse".into();
+    state.db.save_subnet_agent(&guessed).unwrap();
+    assert_eq!(state.db.get_subnet_agent("w1").unwrap().unwrap().name, "Reverse 2");
+    // A new worker takes the next free worker name (Worker 2 is still used by w2).
+    save("w3", "worker");
+    assert_eq!(state.db.get_subnet_agent("w3").unwrap().unwrap().name, "Worker 3");
+
+    // Rows persisted before display names existed are backfilled in creation order on open.
+    drop(state);
+    let db_path = cfg.db_path();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("SELECT agent_id, data FROM subnet_agents").unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        for (id, data) in rows {
+            let mut v: Value = serde_json::from_str(&data).unwrap();
+            v.as_object_mut().unwrap().remove("name");
+            conn.execute(
+                "UPDATE subnet_agents SET data = ?2 WHERE agent_id = ?1",
+                rusqlite::params![id, v.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    let reopened = AppState::new(cfg.clone()).unwrap();
+    let rows = reopened.db.list_subnet_agents("run_names").unwrap();
+    let name = |id: &str| rows.iter().find(|r| r.agent_id == id).unwrap().name.clone();
+    // Backfilled in creation order per role: p1, g1, w1 (role corrected to reverse), w2, r1, t1, p2, w3.
+    assert_eq!(name("p1"), "Planner");
+    assert_eq!(name("p2"), "Planner 2");
+    assert_eq!(name("g1"), "Goals");
+    assert_eq!(name("w1"), "Reverse 1");
+    assert_eq!(name("r1"), "Reverse 2");
+    assert_eq!(name("w2"), "Worker 1");
+    assert_eq!(name("w3"), "Worker 2");
+    assert_eq!(name("t1"), "Retester 1");
+    let names: std::collections::HashSet<&str> =
+        rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "backfilled names unique: {rows:#?}");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn upgrade_outdated_agent_tree_remaps_and_resumes() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("upgrade-tree", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    // ---- 1. a complete agent tree on the first cluster version -------------
+    let run = crate::pipeline::create_run(&state, autonomous_request("Upgrade outdated agent tree run")).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+    let mut approved = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let done = loop {
+        for a in state.db.list_approvals(&run.id).unwrap().iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(&state, &run.id, &a.id, true, Some("approved by integration test")).await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "initial run did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(done.status, RunStatus::Completed, "error={:?} summary={:?}", done.error, done.summary);
+    let old_planner = done.subnet_planner_id.clone().expect("planner id");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v1 = hub.list_agents().await.unwrap();
+    let old_tree: Vec<AgentSummary> = agents_v1
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && (a.id == old_planner || a.parent.as_deref() == Some(old_planner.as_str())))
+        .cloned()
+        .collect();
+    assert!(old_tree.len() >= 2, "expected planner + workers, got {old_tree:#?}");
+    let old_children: Vec<String> = old_tree.iter().filter(|a| a.id != old_planner).map(|a| a.id.clone()).collect();
+    assert!(!old_children.is_empty());
+    let old_intents = state.db.list_intents(&run.id).unwrap();
+    let old_assigned: Vec<String> = old_intents
+        .iter()
+        .filter_map(|i| i.assigned_agent_id.clone().or_else(|| i.agent_id.clone()))
+        .filter(|id| old_tree.iter().any(|a| a.id == *id))
+        .collect();
+    assert!(!old_assigned.is_empty(), "expected intents bound to the old tree");
+
+    // ---- 2. restart the sidecar on a changed cluster (worker/reverse prompts) -------------
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v2 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.worker.push_str("\n\n[upgrade-test v2] worker prompt changed\n");
+    prompts.reverse.push_str("\n\n[upgrade-test v2] reverse prompt changed\n");
+    opts_v2.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v2).await.expect("sidecar restart on cluster v2");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v2 = hub.list_agents().await.unwrap();
+    let planner_v2 = agents_v2.iter().find(|a| a.id == old_planner).expect("old planner persisted");
+    assert!(!planner_v2.outdated, "planner prompt did not change, planner should still be current: {planner_v2:#?}");
+    let outdated_children: Vec<&AgentSummary> = agents_v2
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && old_children.contains(&a.id))
+        .filter(|a| a.outdated)
+        .collect();
+    assert!(
+        !outdated_children.is_empty(),
+        "changed worker/reverse prompts must make the old workers outdated: {agents_v2:#?}"
+    );
+
+    // The run is still active from the operator's point of view (workbench restarted/Sidecar
+    // changed while it was running): upgrading is allowed.
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+
+    // ---- 3. operator upgrade: whole tree moved onto the current cluster -------------
+    let res = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    let upgraded = res["upgraded"].as_array().expect("upgraded array");
+    assert_eq!(upgraded.len(), 1, "one planner tree: {res}");
+    let entry = &upgraded[0];
+    assert_eq!(entry["old_root"].as_str(), Some(old_planner.as_str()));
+    let new_planner = entry["new_root"].as_str().expect("new root").to_string();
+    assert_ne!(new_planner, old_planner);
+    assert_eq!(entry["count"].as_u64().unwrap() as usize, old_tree.len(), "{res}");
+    let mapping = res["mapping"].as_object().unwrap();
+    assert_eq!(mapping.get(&old_planner).and_then(Value::as_str), Some(new_planner.as_str()));
+    let new_children: Vec<String> = old_children
+        .iter()
+        .map(|o| mapping.get(o).and_then(Value::as_str).expect("mapped worker").to_string())
+        .collect();
+    assert!(new_children.iter().all(|n| *n != new_planner && !old_children.contains(n)));
+    assert!(res["cluster_version"].as_i64().is_some(), "cluster version reported: {res}");
+    assert!(res["changed_rows"].as_u64().unwrap() > 0, "workbench rows remapped: {res}");
+
+    // Hub side: old agents superseded by their copies; new agents current, same tree shape.
+    let agents_v2b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v2b.iter().map(|a| (a.id.as_str(), a)).collect();
+    let old_planner_row = by_id[old_planner.as_str()];
+    assert_eq!(old_planner_row.superseded_by.as_deref(), Some(new_planner.as_str()), "old planner superseded: {old_planner_row:#?}");
+    assert_eq!(old_planner_row.phase, "cancelled");
+    // The hub marks every old agent of an upgraded tree superseded by the new *root* (its
+    // work goes on in the upgraded tree), and the old tree's agents are cancelled.
+    for o in &old_children {
+        let old = by_id[o.as_str()];
+        assert_eq!(
+            old.superseded_by.as_deref(),
+            Some(new_planner.as_str()),
+            "old worker {o} should be superseded by the upgraded root: {old:#?}"
+        );
+        assert_eq!(old.phase, "cancelled", "old worker {o} is cancelled: {old:#?}");
+    }
+    let new_planner_row = by_id[new_planner.as_str()];
+    assert!(!new_planner_row.outdated, "upgraded planner is current: {new_planner_row:#?}");
+    assert_eq!(new_planner_row.parent, None);
+    assert_eq!(new_planner_row.tenant.as_deref(), Some(run.id.as_str()));
+    for n in &new_children {
+        let row = by_id[n.as_str()];
+        assert!(!row.outdated, "upgraded worker {n} is current: {row:#?}");
+        assert_eq!(row.parent.as_deref(), Some(new_planner.as_str()));
+        assert_eq!(row.tenant.as_deref(), Some(run.id.as_str()));
+    }
+
+    // Workbench side: planner id, mirror rows, intents, tool calls, facts, events follow the copy.
+    let run_row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(run_row.subnet_planner_id.as_deref(), Some(new_planner.as_str()));
+    let rows = state.db.list_subnet_agents(&run.id).unwrap();
+    // Old agents stay as history mirrors with their own names; the upgraded copies get fresh
+    // names and the remapped parent links.
+    for old in std::iter::once(&old_planner).chain(old_children.iter()) {
+        assert!(rows.iter().any(|r| r.agent_id == *old), "old history row {old} missing: {rows:#?}");
+    }
+    for new in std::iter::once(&new_planner).chain(new_children.iter()) {
+        assert!(rows.iter().any(|r| r.agent_id == *new), "upgraded agent row {new} missing: {rows:#?}");
+    }
+    let old_planner_mirror = rows.iter().find(|r| r.agent_id == old_planner).expect("old planner mirror");
+    let new_planner_mirror = rows.iter().find(|r| r.agent_id == new_planner).expect("new planner mirror");
+    assert!(!old_planner_mirror.name.is_empty() && !new_planner_mirror.name.is_empty());
+    assert_ne!(
+        old_planner_mirror.name, new_planner_mirror.name,
+        "upgraded planner gets a fresh name: {rows:#?}"
+    );
+    for new in &new_children {
+        let r = rows.iter().find(|r| r.agent_id == *new).expect("upgraded worker mirror");
+        assert_eq!(
+            r.parent_agent_id.as_deref(),
+            Some(new_planner.as_str()),
+            "upgraded worker parent remapped: {r:#?}"
+        );
+    }
+    let names: std::collections::HashSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names.len(), rows.len(), "agent names unique within the run: {rows:#?}");
+    let intents_after = state.db.list_intents(&run.id).unwrap();
+    for id in &old_assigned {
+        let mapped = mapping.get(id).and_then(Value::as_str).unwrap_or("");
+        assert!(!mapped.is_empty(), "old assigned worker {id} not mapped");
+        assert!(
+            intents_after.iter().any(|i| {
+                i.assigned_agent_id.as_deref() == Some(mapped) || i.agent_id.as_deref() == Some(mapped)
+            }),
+            "no intent follows mapped worker {mapped}: {intents_after:#?}"
+        );
+    }
+    let old_set: std::collections::HashSet<&str> = std::iter::once(old_planner.as_str())
+        .chain(old_children.iter().map(String::as_str))
+        .collect();
+    for t in state.db.list_tool_calls(&run.id).unwrap() {
+        assert!(!old_set.contains(t.subnet_agent_id.as_str()), "tool call still references old agent: {t:#?}");
+    }
+    for f in state.db.list_facts(&run.id).unwrap() {
+        if let Some(a) = f.agent_id.as_deref() {
+            assert!(!old_set.contains(a), "fact still references old agent: {f:#?}");
+        }
+    }
+    let upgrade_note = |e: &AgentEvent| {
+        e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")
+    };
+    let all_events = state.db.list_events(&run.id, 0, 5000).unwrap();
+    assert!(
+        all_events.iter().any(|e| upgrade_note(e) && e.agent_id == new_planner),
+        "upgrade note recorded under the new planner"
+    );
+    for e in all_events.iter().filter(|e| !upgrade_note(e)) {
+        assert!(!old_set.contains(e.agent_id.as_str()), "event still references old agent: {e:#?}");
+        for old in &old_set {
+            // The upgrade note itself records the old→new mapping; every other event follows
+            // the copy (tool results, reports, prompts, ...).
+            assert!(!e.data.to_string().contains(old), "event data still contains old agent {old}: {e:#?}");
+            assert!(!e.message.contains(old), "event message still contains old agent {old}: {e:#?}");
+        }
+    }
+
+    // Nothing left to upgrade; the hub is not asked again.
+    let again = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap();
+    assert_eq!(again["upgraded"].as_array().unwrap().len(), 0, "{again}");
+    assert!(again["message"].as_str().unwrap().contains("nothing to upgrade"), "{again}");
+    let auto = upgrade::upgrade_outdated_for_run(&state, &hub, &run.id).await.unwrap();
+    assert!(auto.is_none(), "no outdated tree remains: {auto:?}");
+
+    // ---- 4. restart recovery: a second cluster change, run active, auto-upgrade + reattach ----
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v3 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.planner.push_str("\n\n[upgrade-test v3] planner prompt changed\n");
+    prompts.worker.push_str("\n\n[upgrade-test v3] worker prompt changed\n");
+    opts_v3.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v3).await.expect("sidecar restart on cluster v3");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v3 = hub.list_agents().await.unwrap();
+    assert!(
+        agents_v3.iter().any(|a| a.id == new_planner && a.outdated),
+        "the planner copy should be outdated after the planner prompt change: {agents_v3:#?}"
+    );
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+    // Boot recovery upgrades the outdated tree before reattaching; the supervisor adopts the
+    // upgraded planner and finishes the run (all goals are already proven).
+    supervisor::resume_active_runs(&state).await;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let final_run = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() && !supervisor::is_supervised(&run.id) {
+            break cur;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered run did not finish: status={:?} error={:?} planner={:?} agents={:#?}",
+            cur.status,
+            cur.error,
+            cur.subnet_planner_id,
+            state.db.list_subnet_agents(&run.id).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    assert_eq!(final_run.status, RunStatus::Completed, "error={:?} summary={:?}", final_run.error, final_run.summary);
+    let planner_v3 = final_run.subnet_planner_id.clone().expect("planner after recovery");
+    assert_ne!(planner_v3, new_planner, "recovery should have upgraded the outdated planner tree");
+    let agents_v3b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v3b.iter().map(|a| (a.id.as_str(), a)).collect();
+    assert_eq!(
+        by_id[new_planner.as_str()].superseded_by.as_deref(),
+        Some(planner_v3.as_str()),
+        "recovery upgrade supersedes the previous planner"
+    );
+    assert!(!by_id[planner_v3.as_str()].outdated, "recovered planner is current");
+    // The upgraded tree is a fresh copy with the same shape (planner + current children); the
+    // supervisor re-mirrors the superseded old agents as history (like any earlier attempt).
+    let current_children: Vec<String> = agents_v3b
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.parent.as_deref() == Some(planner_v3.as_str()))
+        .map(|a| a.id.clone())
+        .collect();
+    assert!(!current_children.is_empty(), "recovered planner has upgraded children: {agents_v3b:#?}");
+    let rows = state.db.list_subnet_agents(&run.id).unwrap();
+    let planner_row = rows.iter().find(|r| r.agent_id == planner_v3).expect("mirror row for recovered planner");
+    assert!(
+        planner_row.usage_json.get("outdated") != Some(&json!(true)),
+        "recovered planner row is current: {planner_row:#?}"
+    );
+    // Superseded old agents that the supervisor re-mirrors carry the superseded_by marker.
+    if let Some(old_row) = rows.iter().find(|r| r.agent_id == new_planner) {
+        assert_eq!(
+            old_row.usage_json.get("superseded_by").and_then(Value::as_str),
+            Some(planner_v3.as_str()),
+            "old planner mirror row marked superseded: {old_row:#?}"
+        );
+    }
+    // Every intent follows the current tree (no intent still points at an old-tree agent).
+    let old_tree_ids: std::collections::HashSet<&str> = std::iter::once(old_planner.as_str())
+        .chain(old_children.iter().map(String::as_str))
+        .chain(std::iter::once(new_planner.as_str()))
+        .chain(new_children.iter().map(String::as_str))
+        .collect();
+    for i in state.db.list_intents(&run.id).unwrap() {
+        for aid in [i.agent_id.as_deref(), i.assigned_agent_id.as_deref()].into_iter().flatten() {
+            assert!(!old_tree_ids.contains(aid), "intent {} still assigned to old-tree agent {aid}", i.id);
+            assert!(
+                aid == planner_v3 || current_children.iter().any(|c| c == aid),
+                "intent {} assigned to {aid}, which is not in the recovered tree (planner {planner_v3}, children {current_children:?})",
+                i.id
+            );
+        }
+    }
+    assert!(
+        state
+            .db
+            .list_events(&run.id, 0, 5000)
+            .unwrap()
+            .iter()
+            .any(|e| e.agent_id == planner_v3 && e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")),
+        "upgrade note recorded under the new planner"
+    );
+
+    // Terminal runs cannot be upgraded by the operator action.
+    state.update_run(&run.id, |r| r.status = RunStatus::Completed).unwrap();
+    let err = crate::subnet::upgrade_run_agents(&state, &run.id).await.unwrap_err().to_string();
+    assert!(err.contains("has finished") && err.contains("active runs"), "err={err}");
+
+    // ---- 5. wall grant on an active run whose tree became outdated: auto-upgrade ----
+    // (Same hook as token grants: the grant upgrades the current tree before the supervisor
+    // keeps driving it on the changed cluster; the run/planner row follows the upgraded root.)
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v4 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.planner.push_str("\n\n[upgrade-test v4] planner prompt changed again\n");
+    opts_v4.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v4).await.expect("sidecar restart on cluster v4");
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents_v4 = hub.list_agents().await.unwrap();
+    let planner_v3_row = agents_v4.iter().find(|a| a.id == planner_v3).expect("v3 planner persisted");
+    assert!(
+        planner_v3_row.outdated,
+        "planner prompt change must mark the current planner outdated: {planner_v3_row:#?}"
+    );
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.finished_at = None;
+            r.error = None;
+        })
+        .unwrap();
+    let wall = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(wall["ok"], true, "{wall}");
+    assert_eq!(wall["resumed"], false, "active run keeps running: {wall}");
+    assert_eq!(wall["max_wall_secs"].as_u64(), Some(3_720), "120 s + 3600 s: {wall}");
+    let up = wall["agents_upgraded"].as_array().expect("agents_upgraded");
+    assert_eq!(up.len(), 1, "one planner tree upgraded by the wall grant: {wall}");
+    assert_eq!(up[0]["old_root"].as_str(), Some(planner_v3.as_str()), "{wall}");
+    let planner_v4 = up[0]["new_root"].as_str().expect("new root").to_string();
+    assert_ne!(planner_v4, planner_v3);
+    let moved = up[0]["count"].as_u64().expect("count");
+    assert!(moved >= 1, "at least the planner moved: {wall}");
+    assert_eq!(moved as usize, up[0]["new_agents"].as_array().unwrap().len());
+    assert!(
+        wall["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("upgraded {moved} outdated agent(s) to the current cluster version")),
+        "wall message notes the upgrade: {wall}"
+    );
+    let after_wall = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(after_wall.status, RunStatus::Running);
+    assert_eq!(
+        after_wall.subnet_planner_id.as_deref(),
+        Some(planner_v4.as_str()),
+        "run planner row remapped to the upgraded root"
+    );
+    let agents_v4b = hub.list_agents().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &AgentSummary> =
+        agents_v4b.iter().map(|a| (a.id.as_str(), a)).collect();
+    assert_eq!(
+        by_id[planner_v4.as_str()].superseded_by, None,
+        "upgraded planner is current"
+    );
+    assert!(!by_id[planner_v4.as_str()].outdated, "upgraded planner not outdated");
+    assert_eq!(
+        by_id[planner_v3.as_str()].superseded_by.as_deref(),
+        Some(planner_v4.as_str()),
+        "old planner superseded by the wall-grant upgrade"
+    );
+    assert_eq!(by_id[planner_v3.as_str()].phase, "cancelled");
+    assert!(
+        state
+            .db
+            .list_events(&run.id, 0, 5000)
+            .unwrap()
+            .iter()
+            .any(|e| e.agent_id == planner_v4 && e.kind == "note" && e.message.contains("agents upgraded to the current cluster version")),
+        "upgrade note recorded under the wall-upgraded planner"
     );
 
     llm.handle.abort();

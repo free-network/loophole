@@ -54,7 +54,8 @@ Do not ask the operator/planner for the finding details or the expected verdict.
    sandbox-reachable ws ports), the relevant vector id(s), the embedded evidence and the
    rules. The workbench sets your run's target testnet/instance to the prepared retest
    testnet, so `sandbox_exec` and `vector_run` reach exactly the target `retest_context`
-   reports. Note the retest id; if the context is missing/erroring, report it (an
+   reports. When mentioning that target testnet, include its cluster name (`testnet.name` /
+   `cluster_name`) together with its id. Note the retest id; if the context is missing/erroring, report it (an
    `inconclusive` result may not be recordable without a working target — state what
    blocked you).
 2. **Plan an independent reproduction.** From the vector id + evidence + asset/version,

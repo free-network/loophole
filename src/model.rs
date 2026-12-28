@@ -591,6 +591,82 @@ pub struct FindingAsset {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodeArtifactFile {
+    /// Relative path inside the artifact (POSIX separators, no `..`, no leading `/`).
+    pub path: String,
+    /// blake3 digest of the exact bytes (hex).
+    pub blake3: String,
+    pub size: usize,
+    /// `utf-8` (viewable/editable text) or `binary` (download only).
+    #[serde(default)]
+    pub encoding: String,
+}
+
+/// A shared code bundle: metadata + optional contract-asset/finding links + provenance.
+/// Version contents live in [`CodeArtifactVersion`] (immutable revisions, latest derived).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodeArtifact {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// code | decompiled | source | script | patch | notes | other
+    #[serde(default)]
+    pub kind: String,
+    /// Free-form language label (e.g. JavaScript, WAT, Rust, Python, JSON).
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional contract-asset link (and optional version of that asset).
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub asset_version_id: Option<String>,
+    /// Optional finding link (provenance / "decompiled while proving this finding").
+    #[serde(default)]
+    pub finding_id: Option<String>,
+    /// operator | agent
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_run_id: Option<String>,
+    #[serde(default)]
+    pub created_agent_id: Option<String>,
+    #[serde(default)]
+    pub created_agent_role: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One immutable revision of a code artifact: a full manifest snapshot (files are stored
+/// content-addressed in the workbench data dir) plus provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodeArtifactVersion {
+    pub artifact_id: String,
+    pub version: u32,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub files: Vec<CodeArtifactFile>,
+    #[serde(default)]
+    pub total_size: usize,
+    /// blake3 digest of the canonical manifest (path + content digest + size).
+    #[serde(default)]
+    pub digest: String,
+    pub created_at: String,
+    /// operator | agent
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_role: Option<String>,
+}
+
 /// One execution of a finding retest: clean-room re-verification or fix/regression retest.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Retest {
@@ -847,6 +923,11 @@ pub struct SubnetAgent {
     pub type_name: String,
     /// goals | planner | worker
     pub role: String,
+    /// Human-readable display name assigned once when the agent is first mirrored:
+    /// `Planner`, `Planner 2`, …, `Goals`, `Worker 1`, `Reverse 1`, `Retester 1`, `Agent 1`.
+    /// Unique within the run; preserved across updates and counts the agent's history.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub mixture: Option<String>,
     /// idle | thinking | tools | failed | cancelled | …

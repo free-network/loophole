@@ -145,7 +145,7 @@ enum SettingsCmd {
     /// Show resolved + persisted settings (secrets masked).
     Show,
     /// Set one setting, e.g. `settings set agent_planner_token_budget unlimited`
-    /// or `settings set agent_default_max_tool_calls 300`.
+    /// or `settings set agent_default_max_rounds 20`.
     Set {
         key: String,
         value: String,
