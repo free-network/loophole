@@ -6,7 +6,7 @@ FROM node:22-bookworm-slim AS node-bin
 FROM rust:1-bookworm AS builder
 
 ARG BUILD_SUBNET=true
-ARG CARGO_BUILD_JOBS=""
+ARG CARGO_BUILD_JOBS=default
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config libssl-dev zlib1g-dev \
@@ -18,13 +18,12 @@ COPY . .
 
 RUN set -eu; \
     mkdir -p /out/bin; \
-    jobs_arg=""; \
-    if [ -n "${CARGO_BUILD_JOBS}" ]; then jobs_arg="-j ${CARGO_BUILD_JOBS}"; fi; \
-    cargo build --release --locked ${jobs_arg}; \
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; fi; \
+    cargo build --release --locked; \
     cp /app/target/release/freenet-loophole /out/bin/freenet-loophole; \
     if [ "${BUILD_SUBNET}" = "true" ]; then \
       CARGO_TARGET_DIR=/app/target/subnet-vendor \
-      cargo build --manifest-path vendor/subagent-net/Cargo.toml -p subnet --no-default-features --locked --release ${jobs_arg}; \
+      cargo build --manifest-path vendor/subagent-net/Cargo.toml -p subnet --no-default-features --locked --release; \
       cp /app/target/subnet-vendor/release/subnet /out/bin/subnet; \
     fi
 
