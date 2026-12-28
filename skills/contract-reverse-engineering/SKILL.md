@@ -38,7 +38,9 @@ Ground rules that never change:
    with which kinds/versions/deployments/relations/findings. `vectors_list` —
    check whether an oracle vector already covers the behaviour.
 3. `testnet_info` — know the lab target and its node ports; `testnet_list` for
-   other lab testnets and remaining slots.
+   other lab testnets and remaining slots; `testnet_restart` to re-provision a
+   stopped/failed lab testnet under the same id/name (persisted running testnets
+   auto-restore after a workbench restart).
 4. Identify the contract: WASM bytes/hash, params, state, instance id, and what
    the client calls it. Record the provenance before analysing.
 
@@ -195,6 +197,10 @@ lab node. Never claim byte parity without running both sides.
    not in `/workspace/testnet.json` and `vector_run` cannot target it; if the run
    target already hosts conflicting instances, use direct-WASM probes or ask the
    planner/operator for a fresh run/testnet scope.
+   If the run target is stopped/failed, `testnet_restart(testnet_id)` brings it back
+   under the same id/name (fresh nodes; imported instances restored from live state or
+   persisted state snapshots/artifact defaults — re-check `testnet_get`/hosting before
+   probing); `testnet_stop` keeps the record as `stopped` for a later restart.
 3. **Probe both write paths.** Fresh PUT exercises `validate_state`; update on an
    existing contract exercises `update_state` (and a re-PUT of an existing
    instance goes through `update_state(State)`). Send the same crafted bytes on

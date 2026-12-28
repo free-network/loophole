@@ -59,8 +59,9 @@ This document is deliberately opinionated. Where a decision is a recommendation 
 >   evidence manifest), plus `contract-reverse-engineering`, `rust-crate-sources`,
 >   `contract-assets-and-retests`; skill resource loader/API/MCP tool (`skill_resource`,
 >   `GET /api/skills/:id/resources/:path`).
-> - **Agent tooling**: lab-testnet management tools (`testnet_list/get/create/stop/resize/smoke/
->   logs/import`; ≤3 running, ≤1 gateway, ≤2 peers; never the live node), crates.io source fetch
+> - **Agent tooling**: lab-testnet management tools (`testnet_list/get/create/stop/restart/resize/
+>   smoke/logs/import`; ≤3 running, ≤1 gateway, ≤2 peers; never the live node; unique names, with
+>   explicit duplicates rejected and auto names suffixed `-2`/`-3`), crates.io source fetch
 >   (`fetch_crate_source`/`crate_source_list`; shared cache mounted read-only at `/crate-src` in
 >   every sandbox), asset and retest tools, `_display` transcript labels on every tool,
 >   `ToolCall.display`/`result_excerpt`.
@@ -171,7 +172,7 @@ Single binary `freenet-loophole`; one process; one SQLite database; optional emb
   - SSE hub fed by a broadcast channel; notices are also re-derivable from run events for catch-up.
 - Blocking SQLite calls run on a dedicated writer thread (or `spawn_blocking` with a single `Mutex<Connection>`). One writer connection, WAL, `synchronous=NORMAL`, foreign keys on. Blob writes are atomic (`tmp` + rename).
 - External nodes are just `nodes` rows with `role='external'`; a background probe task refreshes reachability every N seconds.
-- Graceful shutdown: cancel supervisor, stop testnet (kill children), checkpoint DB, exit. On startup: any `runs.status='running'` is recovered (see §5.7); testnets marked `starting/running` become `stopped` (processes died with the parent) and nodes are marked `offline`; orphan blob/evidence files are reported, not deleted.
+- Graceful shutdown: cancel supervisor, snapshot live testnets' imported-instance state to disk, stop testnet node processes, checkpoint DB, exit (testnet statuses stay `running` so the next boot restores them). On startup: any `runs.status='running'` is recovered (see §5.7); testnets persisted as `starting/running` are re-provisioned automatically under the same ids/names/configs (fresh nodes/ports; imported instances re-materialized from the persisted state snapshots or artifact defaults; records marked `starting` synchronously and restored in the background, with `restarting`/`restarted` SSE events carrying `automatic:true`); `stopped`/`failed` testnets stay stopped/failed with node `alive` flags corrected; orphan blob/evidence files are reported, not deleted.
 
 ### 2.2 Design principles
 
@@ -205,7 +206,7 @@ interface contract in [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md
   loopback ports, private/link-local/CGNAT/metadata and special ranges. It handles CONNECT
   tunnels (HTTPS/WSS/WS), plain HTTP forward requests and `Upgrade:` tunnels.
 - **Agent tools.** Nine `tools.browser_*` tools (tools role only: worker/reverse; never
-  goals/planner/retester; tool counts 62 control / 71 tools): `browser_navigate`,
+  goals/planner/retester; tool counts 63 control / 72 tools): `browser_navigate`,
   `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
   `browser_eval`, `browser_screenshot`, `browser_wait`. `browser_snapshot` assigns fresh
   `data-lh-ref` (`e1…e150`) refs to visible interactive elements plus page text; clicks/types
@@ -399,8 +400,12 @@ CREATE TABLE testnets(
   config_json TEXT NOT NULL,                          -- {gateways, peers, binary_path, preserve_dirs, connectivity_timeout_s, base_dir}
   status TEXT NOT NULL,                               -- starting|running|stopping|stopped|failed
   run_root TEXT, binary_version TEXT, started_at INTEGER, stopped_at INTEGER, error TEXT,
+  restart_count INTEGER NOT NULL DEFAULT 0, last_restarted_at INTEGER,
   created_at INTEGER NOT NULL
 );
+-- testnet names are unique across all records (trimmed, case-insensitive index);
+-- legacy rows are migrated/deduplicated on open.
+CREATE UNIQUE INDEX idx_testnets_name ON testnets(name COLLATE NOCASE);
 CREATE TABLE nodes(
   id TEXT PRIMARY KEY, testnet_id TEXT REFERENCES testnets(id) ON DELETE CASCADE,
   role TEXT NOT NULL,                                 -- gateway|peer|external
@@ -963,9 +968,9 @@ Start flow:
 4. Insert `testnets` + `nodes` rows: gateway + peers with `ws_url = peer.ws_url()` (e.g. `ws://127.0.0.1:<port>/v1/contract/command`), derive `http_url = http://127.0.0.1:<port>`; `data_dir`, `log_path`; `pid` if obtainable (not exposed by `TestPeer`; record from `ps`/process tree optional; `is_running()` is authoritative).
 5. `wait_until_ready()` is already done by builder; optionally `check_connectivity_detailed()` and `topology()` for the UI; publish `testnet.status`.
 
-Notes (verified in `research/architecture/freenet-integration-notes.md`): run root is `/tmp/freenet-test-networks/<timestamp>` unless `FREENET_TEST_NETWORK_BASE_DIR` set; the crate keeps only the **5 latest** run dirs (`cleanup_old_runs`); preserving success/failure copies/logs; dropping `TestNetwork` kills children via `LocalProcess::drop`; a hard crash of our server can leave `freenet` children running (no PDEATHSIG) — on startup, check recorded pids/ports, warn, and offer `POST /api/testnets/cleanup`; testnet records from a previous process are marked `stopped` at startup.
+Notes (verified in `research/architecture/freenet-integration-notes.md`): run root is `/tmp/freenet-test-networks/<timestamp>` unless `FREENET_TEST_NETWORK_BASE_DIR` set; the crate keeps only the **5 latest** run dirs (`cleanup_old_runs`); preserving success/failure copies/logs; dropping `TestNetwork` kills children via `LocalProcess::drop`; a hard crash of our server can leave `freenet` children running (no PDEATHSIG) — startup does not adopt them: persisted `running`/`starting` testnets are restored on fresh nodes/ports and stale processes/data dirs may need cleanup. Testnet records persist across process restarts; legacy databases are migrated on open (names trimmed/backfilled, duplicate legacy names renamed deterministically `<name>-<id suffix>`, case-insensitive unique index created).
 
-Stop: mark `stopping`, call `stop` (drop `TestNetwork` or `kill` peers), wait for children exit, copy `peer.log` tails into the `testnets` log archive if `preserve_dirs`, mark `stopped`; optionally keep run_root path in record. Restart = Stop + Start (new run_root); support `POST /api/testnets/{id}/restart` (stretch). Default lifecycle: one active testnet per server; `POST /api/testnets` creates (and optionally starts) it; `RunSpec.testnet_id` selects one; if none running, `POST /api/runs` can auto-start the default testnet (config setting `auto_start_testnet=true`) or fail with a clear error.
+**Lifecycle, unique names, restart and persistence.** Testnet names are unique across all persisted records (trimmed, case-insensitive): `POST /api/testnets` validates max 80 chars/no control chars, rejects an explicit duplicate with `409` (`testnet name '<name>' is already in use by testnet <id>; testnet names must be unique`), and generates a unique `lab-<6hex>` name when blank/omitted; auto-derived names (assets/retests/agents/aux) get `-2`, `-3`, ... suffixes on collision. `save_testnet` re-checks uniqueness under the DB lock with Unicode-aware case folding (SQLite's `NOCASE` index is an ASCII-only backstop). The on-open migration runs in one transaction: it adds/backfills `name`, renames duplicate legacy rows deterministically (`<name>-<id suffix>`), clears legacy recovery errors, marks dead nodes on stopped/failed records, and syncs every `testnet:<id>` graph label (also repairing labels left stale by an interrupted run). Imported-instance state snapshots are persisted under `<data>/states/testnet-instances/<inst_id>.state` (instance metadata `persisted_state_at`/`persisted_state_hash`/`persisted_state_len`) on graceful shutdown, `stop`, `resize`, `restart`, `import` and `manual_update`; rematerialization records `resized_at`/`restarted_at`, `resize_state_source`/`restart_state_source` (`live` | `persisted` | `artifact-default`) and `resize_state_from_node`/`restart_state_from_node` on the instance. Snapshots read the first alive replica that answers; if another live replica matches the persisted snapshot while the first disagrees (a `manual_update` applied to one node), the persisted snapshot wins and is restored onto every node. Stop (`POST /api/testnets/{id}/stop`): acquire the re-provisioning guard for the whole operation (snapshot + transition), snapshot live instance state (best effort), drop the `TestNetwork`/kill peers, mark the record `stopped` (nodes dead) and **keep** it for a later restart (agent `testnet_stop` and CLI `testnet stop` use this). Remove (`DELETE /api/testnets/{id}`): stop any live nodes and hard-delete the record under the same guard; instance records/persisted snapshots/findings/evidence are kept, and deleting an instance removes its snapshot file. Restart (`POST /api/testnets/{id}/restart`): re-provision under the same record — keep id/name/binary/created_at/gateways/peers, stop old nodes, start fresh nodes (new run_root/ports, indices from `#0`), re-materialize imported instances from live state when running or from persisted snapshots/artifact defaults when stopped/failed, increment `restart_count`, set `last_restarted_at`, and emit `restarting`/`restarted` (`{testnet, instances, all_instances_hosted, automatic}`); the `restarting` event is retained and replayed to clients connecting mid-restart; a `starting` testnet, a testnet already being re-provisioned, and a running testnet with an active run are refused with `409`; a provisioning failure marks the record `failed` (`500`). A per-testnet build epoch (bumped by start/restart/stop/remove) makes stale builds discard themselves instead of registering nodes for a stopped, deleted or superseded record. On boot, `restore_persisted_testnets` re-provisions persisted `running`/`starting` records in the background (`automatic:true`, instances from persisted snapshots; invalid persisted topologies fail fast) while `stopped`/`failed` stay; `serve --testnet` calls `ensure_primary_testnet` to reuse a live `primary` or restart a persisted stopped/failed/stale one under the same id/name, creating a fresh `primary` only when none exists. On graceful shutdown the snapshot pass is bounded by `testnet_timeout_secs` + 30 s and long-lived SSE streams watch a shutdown signal so open UI tabs cannot block draining. Multiple testnets may be live at once (agent lab cap ≤3 running/starting); `POST /api/testnets` creates and starts one; `RunSpec.testnet_id` selects one; if none running, `POST /api/runs` can auto-start the default testnet (config setting `auto_start_testnet=true`) or fail with a clear error.
 
 ### 7.2 `NodeClient` (WS + bincode + wire capture)
 
@@ -1001,7 +1006,7 @@ Use `freenet-stdlib 0.12.4` types (`ClientRequest`, `ContractRequest`, `Contract
 | Node dies mid-run | Node marked `offline`; vector returns `Inconclusive` with environment evidence + log tail; no finding; run may continue/complete with counterevidence |
 | Node request timeout | Retry idempotent GET once; UPDATE → `Inconclusive` (never assume rejection); record wire/timeout evidence |
 | State hash mismatch on import | Fail closed: reject import, store both hashes as evidence, error to caller |
-| Server restart | Recover runs from log (`recovered`); testnets marked stopped; stale processes reported; blobs intact |
+| Server restart | Recover runs from log (`recovered`); persisted `running`/`starting` testnets are re-provisioned under the same ids/names (instances from persisted state snapshots, `automatic:true`); `stopped`/`failed` testnets stay as they are; stale processes reported; blobs intact |
 | Disk pressure | Configurable cap (`max_blob_bytes`), log warning; testnet dirs cleaned after stop unless `preserve_dirs` |
 
 ---
@@ -1165,7 +1170,7 @@ Every skill states boundaries at the top ("use only against authorized targets; 
 |---|---|---|
 | GET/POST ★ | `/api/testnets` | list / create `{name, config?}` (create does not start unless `start:true`) |
 | GET ★ | `/api/testnets/{id}` | status + nodes + run_root + binary version |
-| POST ★ | `/api/testnets/{id}/start` · `/stop` · `/restart`(M3) | lifecycle |
+| POST ★ | `/api/testnets/{id}/start` · `/stop` · `/restart` | lifecycle (`stop` keeps the record as stopped; `restart` re-provisions under the same id/name and restores instance state) |
 | GET ★ | `/api/testnets/{id}/nodes` | node rows (role, ws_url, http_url, status, ports, data_dir) |
 | GET ★ | `/api/testnets/{id}/nodes/{node_id}/logs?tail=&filter=` | log tail |
 | GET ★ | `/api/testnets/{id}/topology` | nodes + connections (embedded) |

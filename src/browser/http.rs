@@ -315,8 +315,16 @@ async fn browser_stream(
             tokio::time::sleep(interval).await;
         }
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|ev| (Ok::<_, Infallible>(ev), rx))
+    let shutdown_rx = state.shutdown.subscribe();
+    let stream = futures::stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => None,
+            ev = rx.recv() => ev.map(|ev| (Ok::<_, Infallible>(ev), (rx, shutdown_rx))),
+        }
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }

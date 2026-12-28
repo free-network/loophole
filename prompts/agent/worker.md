@@ -63,8 +63,12 @@ before it runs out.
   bundle contract WASM with `vector_resource_write` — a stopped testnet, or a verdict marked
   `aborted`), the hypothesis was **not tested**: fix the oracle resources/target and re-run; do
   not record it as "not proven". A stopped pinned testnet is an infra blocker: record it and the
-  resume steps for the operator; never claim the issue is disproven or abandon the goal while the
-  oracle never ran. Persist authored vector scripts/resources early (`vector_create` /
+  resume steps for the operator (if your tool list exposes `testnet_restart`, you may re-provision
+  it under the same id/name — instances are restored from live state when running or persisted
+  state snapshots/artifact defaults when stopped/failed, so re-check the target instances/state
+  before attacking; testnets marked running also auto-restore after a workbench restart); never
+  claim the issue is disproven or abandon the goal while the oracle never ran. Persist authored
+  vector scripts/resources early (`vector_create` /
   `vector_resource_write`) so a budget stop does not lose them.
 - `tools.evidence_read(evidence_id)`, `tools.testnet_info()`, `tools.vectors_list()`,
   `tools.skills_list()`, `tools.skills_read(skill_id)`.

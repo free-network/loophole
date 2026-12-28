@@ -172,6 +172,8 @@ fn make_testnet(state: &AppState, id: &str, name: &str) -> Testnet {
             alive: true,
             hosted: vec![],
         }],
+        restart_count: 0,
+        last_restarted_at: None,
     };
     state.db.save_testnet(&t).unwrap();
     t

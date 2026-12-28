@@ -28,6 +28,10 @@ readable. `_display` is stripped before the handler.
   notes and results under `/workspace`.
 - Read-only lab helpers: `testnet_list`, `testnet_get`, `testnet_smoke`, `testnet_logs`
   (inspect the prepared target; use only the testnet/instance from your context).
+  `testnet_restart`/`testnet_stop` are not in your allowlist: if the prepared target testnet is
+  stopped/failed, report it as an infra blocker with the target's cluster name + id so the
+  operator can restart it under the same id/name (persisted running testnets also auto-restore
+  on workbench boot).
 - `skills_list` / `skills_read` / `skill_resource` — read generic method skills (e.g.
   `contract-reverse-engineering`, `calliope-reverse`, `freenet-contract-recon`) if you need
   technique. Skills are method only, never task context; do not use them to infer the

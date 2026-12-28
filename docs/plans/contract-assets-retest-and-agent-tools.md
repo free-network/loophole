@@ -63,6 +63,7 @@ Role: `control` + `tools` (new specs in `src/agent_mcp/tools.rs`; policy in `src
 | `testnet_create` | `name?`, `gateways?=1` (≤1), `peers?=2` (≤2) | start a lab testnet; **limits**: ≤3 running agent-created testnets; reject > limits; never live 7509 |
 | `testnet_stop` | `testnet_id` | stop a lab testnet (other agent's or planner's; not live) |
 | `testnet_resize` | `testnet_id`, `peers?`, `gateways?` | resize within limits |
+| `testnet_restart` | `testnet_id` | re-provision under the same id/name; restores instances from live/persisted state; active-run/oversize refused |
 | `testnet_smoke` | `testnet_id` | run workbench smoke test |
 | `testnet_logs` | `testnet_id`, `node?=0`, `lines?=120` | node log excerpt |
 | `testnet_import` | `testnet_id`, `artifact_id?`, `asset_id?`, `version_id?`, `deployment_id?`, `params_hex?`, `state_hex?`, `name?`, `all_nodes?=true` | import a contract version (existing artifact/preset or asset version) to lab nodes; records `AssetDeployment(env=lab)` |

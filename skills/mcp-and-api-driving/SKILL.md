@@ -42,7 +42,7 @@ same address. This skill is the external-agent contract for driving it without t
 | Goal | Call |
 |---|---|
 | health / counts | `GET /api/health`, `GET /api/dashboard` |
-| testnets | `GET /api/testnets`; `POST /api/testnets`; `GET /api/testnets/:id`; `POST /api/testnets/:id/smoke`; `DELETE /api/testnets/:id` |
+| testnets | `GET /api/testnets`; `POST /api/testnets`; `GET /api/testnets/:id`; `POST /api/testnets/:id/{stop,restart,resize,smoke,import}`; `PATCH /api/testnets/:id` (resize); `DELETE /api/testnets/:id` (hard delete; `stop` keeps the record for restart); `GET /api/testnets/:id/logs` |
 | import | `POST /api/testnets/:id/import` (`ImportContractRequest`) |
 | state | `GET /api/instances/:id/state?node=<n>` |
 | vectors | `GET /api/vectors`; `GET /api/vectors/:id`; `POST /api/vectors/:id/run`; `GET /api/vectors/:id/runs` |

@@ -2,9 +2,10 @@
 //! model evolve without migrations; a few indexed columns exist for filtering.
 
 use crate::model::*;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -109,6 +110,222 @@ fn backfill_agent_names(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Error stored by the pre-persistence startup recovery: running/starting
+/// testnets were marked stopped because their child processes died with the
+/// previous server. The migration of legacy rows clears it (the records are
+/// restartable now) and marks their nodes dead.
+const LEGACY_TESTNET_RESTART_ERROR: &str = "server restarted; node processes are no longer live";
+
+fn testnet_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Give a testnet record a non-empty name derived from its id (legacy/imported rows).
+fn fallback_testnet_name(id: &str) -> String {
+    format!("testnet-{}", id.trim_start_matches("tn_"))
+}
+
+/// Bring the `testnets` table to the unique-name schema, including existing databases:
+///
+/// * add the indexed `name` column and backfill it from the JSON document;
+/// * trim/normalize names and deduplicate legacy rows (testnet names are unique
+///   case-insensitively). When several records share a name, the one kept is the
+///   running/starting record first, then the newest; the others are renamed to
+///   `<name>-<id suffix>` (deterministic and still recognizable);
+/// * clear the old "server restarted" recovery error and mark non-running nodes
+///   dead so stopped/failed records reflect reality;
+/// * create the case-insensitive unique index `idx_testnets_name`;
+/// * update corresponding `testnet:<id>` graph labels to match the migrated names
+///   (renamed duplicates, trimmed names and blank names backfilled from the id) and
+///   repair stale labels left by an interrupted earlier run.
+///
+/// Runs in a single transaction so a failure cannot leave renamed rows with stale
+/// graph labels; running it on every open is idempotent.
+fn migrate_testnet_names(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let has_name = {
+        let mut stmt = tx.prepare("PRAGMA table_info(testnets)")?;
+        let mut cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        let mut found = false;
+        for c in cols.by_ref() {
+            if c? == "name" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_name {
+        tx.execute("ALTER TABLE testnets ADD COLUMN name TEXT", [])?;
+    }
+
+    struct Row {
+        id: String,
+        created_at: String,
+        value: Value,
+        name: String,
+        db_name: Option<String>,
+        status: String,
+        changed: bool,
+    }
+
+    let mut rows: Vec<Row> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, data, created_at, name FROM testnets ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (id, data, created_at, db_name) = item?;
+            let mut value: Value = serde_json::from_str(&data)
+                .with_context(|| format!("parse testnet {id} data during migration"))?;
+            let old_name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut name = old_name.clone();
+            if name.is_empty() {
+                name = fallback_testnet_name(&id);
+            }
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mut changed = false;
+            if name != old_name || value.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+                value["name"] = serde_json::json!(name);
+                changed = true;
+            }
+            // Legacy recovery cleanup: stopped records are not failed starts and
+            // their old node processes are no longer managed/live.
+            if status == "stopped"
+                && value.get("error").and_then(Value::as_str) == Some(LEGACY_TESTNET_RESTART_ERROR)
+            {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.remove("error");
+                }
+                changed = true;
+            }
+            if status != "running" && status != "starting" {
+                if let Some(nodes) = value.get_mut("nodes").and_then(Value::as_array_mut) {
+                    for node in nodes {
+                        if node.get("alive").and_then(Value::as_bool) == Some(true) {
+                            node["alive"] = serde_json::json!(false);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            out.push(Row {
+                id,
+                created_at,
+                value,
+                name,
+                db_name,
+                status,
+                changed,
+            });
+        }
+        out
+    };
+
+    // Deduplicate case-insensitively. Keep the running/starting record (then the
+    // newest) under the original name; rename the others deterministically.
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        groups.entry(testnet_name_key(&row.name)).or_default().push(idx);
+    }
+    let mut used: HashSet<String> = rows
+        .iter()
+        .map(|r| testnet_name_key(&r.name))
+        .collect();
+    let mut renames: Vec<(String, String, String)> = Vec::new();
+    let mut duplicate_groups: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
+    duplicate_groups.sort_by_key(|g| g[0]);
+    for mut group in duplicate_groups {
+        group.sort_by(|&a, &b| {
+            let rank = |r: &Row| match r.status.as_str() {
+                "running" => 0u8,
+                "starting" => 1u8,
+                _ => 2u8,
+            };
+            rank(&rows[a])
+                .cmp(&rank(&rows[b]))
+                .then_with(|| rows[b].created_at.cmp(&rows[a].created_at))
+                .then_with(|| rows[a].id.cmp(&rows[b].id))
+        });
+        let keep = group[0];
+        for &idx in group.iter().skip(1) {
+            let base = rows[keep].name.clone();
+            let id_suffix = rows[idx].id.trim_start_matches("tn_").to_string();
+            let mut candidate = format!("{base}-{id_suffix}");
+            let mut n = 2u32;
+            while used.contains(&testnet_name_key(&candidate)) {
+                candidate = format!("{base}-{id_suffix}-{n}");
+                n += 1;
+            }
+            used.insert(testnet_name_key(&candidate));
+            let old = rows[idx].name.clone();
+            rows[idx].name = candidate.clone();
+            rows[idx].value["name"] = serde_json::json!(candidate);
+            rows[idx].changed = true;
+            renames.push((rows[idx].id.clone(), old, candidate));
+        }
+    }
+
+    for row in &rows {
+        let name_changed = row.db_name.as_deref() != Some(row.name.as_str());
+        if !row.changed && !name_changed {
+            continue;
+        }
+        let data = serde_json::to_string(&row.value)?;
+        tx.execute(
+            "UPDATE testnets SET data = ?2, name = ?3 WHERE id = ?1",
+            params![row.id, data, row.name],
+        )
+        .with_context(|| format!("update testnet {} during name migration", row.id))?;
+    }
+
+    // Keep testnet graph labels in sync with every migrated name (trimmed, backfilled and
+    // deduplicated). This also repairs labels left stale by an interrupted earlier run.
+    for row in &rows {
+        let gid = format!("testnet:{}", row.id);
+        let existing: Option<String> = tx
+            .query_row("SELECT data FROM graph_nodes WHERE id = ?1", params![gid], |r| r.get(0))
+            .optional()?;
+        if let Some(data) = existing {
+            if let Ok(mut node) = from_row::<GraphNode>(data) {
+                if node.label != row.name {
+                    node.label = row.name.clone();
+                    tx.execute(
+                        "UPDATE graph_nodes SET data = ?2 WHERE id = ?1",
+                        params![gid, json(&node)?],
+                    )?;
+                }
+            }
+        }
+    }
+    for (id, old, new) in &renames {
+        tracing::warn!(testnet = %id, old = %old, new = %new, "renamed duplicate testnet name during migration (testnet names are unique)");
+    }
+
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_testnets_name ON testnets(name COLLATE NOCASE);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -139,7 +356,7 @@ impl Db {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS testnets (
-                id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL
+                id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL, name TEXT
             );
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL
@@ -297,6 +514,7 @@ impl Db {
             );
             "#,
         )?;
+        migrate_testnet_names(&conn)?;
         backfill_agent_names(&conn)?;
         Ok(())
     }
@@ -345,12 +563,39 @@ impl Db {
     // ---- testnets --------------------------------------------------------
 
     pub fn save_testnet(&self, t: &Testnet) -> Result<()> {
+        let mut t = t.clone();
+        let trimmed = t.name.trim().to_string();
+        t.name = if trimmed.is_empty() {
+            fallback_testnet_name(&t.id)
+        } else {
+            trimmed
+        };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Enforce uniqueness under the DB lock with the same Unicode-aware key used by
+        // name lookup; SQLite's COLLATE NOCASE unique index is an ASCII-only backstop.
+        let key = testnet_name_key(&t.name);
+        {
+            let mut stmt = conn.prepare("SELECT id, name FROM testnets WHERE id <> ?1")?;
+            let rows = stmt.query_map(params![&t.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (other_id, other_name) = row?;
+                if testnet_name_key(other_name.as_deref().unwrap_or("")) == key {
+                    bail!(
+                        "testnet name '{}' is already in use by testnet {other_id}; testnet names must be unique",
+                        t.name
+                    );
+                }
+            }
+        }
+        let data = json(&t)?;
         conn.execute(
-            "INSERT INTO testnets(id, data, created_at) VALUES(?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-            params![t.id, json(t)?, t.created_at],
-        )?;
+            "INSERT INTO testnets(id, data, created_at, name) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data, name = excluded.name",
+            params![&t.id, data, &t.created_at, &t.name],
+        )
+        .with_context(|| format!("save testnet {} (name '{}')", t.id, t.name))?;
         Ok(())
     }
 
@@ -360,6 +605,22 @@ impl Db {
             .query_row("SELECT data FROM testnets WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?;
         s.map(from_row).transpose()
+    }
+
+    pub fn get_testnet_by_name(&self, name: &str) -> Result<Option<Testnet>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let key = testnet_name_key(name);
+        // Compare in Rust so Unicode case folding matches the API's uniqueness check
+        // (SQLite COLLATE NOCASE only folds ASCII).
+        let mut stmt = conn.prepare("SELECT data FROM testnets")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for data in rows {
+            let t: Testnet = from_row(data?)?;
+            if testnet_name_key(&t.name) == key {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
     }
 
     pub fn list_testnets(&self) -> Result<Vec<Testnet>> {
@@ -1755,4 +2016,218 @@ impl Db {
         Ok(out)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{NodeInfo, TestnetStatus};
+
+    fn temp_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-db-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000_000)
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), dir.join("test.db"))
+    }
+
+    fn legacy_testnet(
+        id: &str,
+        name: &str,
+        status: TestnetStatus,
+        created_at: &str,
+        error: Option<&str>,
+    ) -> Testnet {
+        Testnet {
+            id: id.into(),
+            name: name.into(),
+            status,
+            gateways: 1,
+            peers: 2,
+            binary: "freenet".into(),
+            run_root: None,
+            created_at: created_at.into(),
+            started_at: None,
+            stopped_at: None,
+            error: error.map(ToString::to_string),
+            nodes: vec![NodeInfo {
+                index: 0,
+                role: "gateway".into(),
+                id: "gw0".into(),
+                ws_url: "ws://127.0.0.1:1/v1/contract/command".into(),
+                network_port: 1,
+                data_dir: format!("/tmp/{id}/gw0"),
+                log_path: format!("/tmp/{id}/gw0/peer.log"),
+                alive: true,
+                hosted: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn testnet_name_migration_dedupes_legacy_rows_and_enforces_uniqueness() {
+        let (dir, path) = temp_db("migrate-names");
+        {
+            // Old schema: no `name` column, JSON documents only.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE testnets (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE TABLE graph_nodes (id TEXT PRIMARY KEY, data TEXT NOT NULL, run_id TEXT, kind TEXT, created_at TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+            let rows = vec![
+                legacy_testnet("tn_old1", "primary", TestnetStatus::Stopped, "2026-01-01T00:00:00Z", Some(LEGACY_TESTNET_RESTART_ERROR)),
+                legacy_testnet("tn_old2", "primary", TestnetStatus::Stopped, "2026-01-02T00:00:00Z", None),
+                legacy_testnet("tn_case", "PRIMARY", TestnetStatus::Stopped, "2025-12-31T00:00:00Z", None),
+                legacy_testnet("tn_new", "primary", TestnetStatus::Running, "2026-01-03T00:00:00Z", None),
+                legacy_testnet("tn_other", "fh-recon-verify", TestnetStatus::Stopped, "2026-01-02T12:00:00Z", Some(LEGACY_TESTNET_RESTART_ERROR)),
+                legacy_testnet("tn_space", "  spaced  ", TestnetStatus::Running, "2026-01-02T13:00:00Z", None),
+                legacy_testnet("tn_blank", "", TestnetStatus::Stopped, "2026-01-02T14:00:00Z", None),
+            ];
+            for t in &rows {
+                conn.execute(
+                    "INSERT INTO testnets(id, data, created_at) VALUES(?1, ?2, ?3)",
+                    params![t.id, serde_json::to_string(t).unwrap(), t.created_at],
+                )
+                .unwrap();
+                let node = GraphNode {
+                    id: format!("testnet:{}", t.id),
+                    run_id: None,
+                    kind: "testnet".into(),
+                    label: t.name.clone(),
+                    data: serde_json::json!({"status": t.status}),
+                    created_at: t.created_at.clone(),
+                };
+                conn.execute(
+                    "INSERT INTO graph_nodes(id, data, run_id, kind, created_at) VALUES(?1, ?2, NULL, 'testnet', ?3)",
+                    params![node.id, serde_json::to_string(&node).unwrap(), node.created_at],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Db::open(&path).unwrap();
+        let testnets = db.list_testnets().unwrap();
+        assert_eq!(testnets.len(), 7);
+        // Unique keys (case-insensitive, trimmed).
+        let mut keys: Vec<String> = testnets.iter().map(|t| testnet_name_key(&t.name)).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), testnets.len(), "all migrated names unique: {testnets:#?}");
+
+        let by_id = |id: &str| {
+            testnets
+                .iter()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing testnet {id}"))
+        };
+        // The running/newest record keeps the contested name; older duplicates are
+        // renamed deterministically with their id suffix.
+        assert_eq!(by_id("tn_new").name, "primary");
+        assert_eq!(by_id("tn_old1").name, "primary-old1");
+        assert_eq!(by_id("tn_old2").name, "primary-old2");
+        assert_eq!(by_id("tn_case").name, "primary-case");
+        assert_eq!(by_id("tn_other").name, "fh-recon-verify");
+        assert_eq!(by_id("tn_space").name, "spaced");
+        assert_eq!(by_id("tn_blank").name, "testnet-blank");
+
+        // Legacy recovery cleanup: stale restart errors cleared, dead nodes marked down.
+        assert!(by_id("tn_old1").error.is_none(), "legacy recovery error cleared");
+        assert!(by_id("tn_other").error.is_none());
+        assert!(by_id("tn_old1").nodes.iter().all(|n| !n.alive));
+        assert!(by_id("tn_old2").nodes.iter().all(|n| !n.alive));
+        assert!(by_id("tn_new").nodes.iter().all(|n| n.alive), "running row untouched");
+
+        // Name lookup is trimmed + case-insensitive.
+        assert_eq!(db.get_testnet_by_name("  PRIMARY  ").unwrap().unwrap().id, "tn_new");
+        assert_eq!(db.get_testnet_by_name("spaced").unwrap().unwrap().id, "tn_space");
+
+        // Graph labels follow the rename.
+        let graph = db.list_graph(None).unwrap();
+        let label = |id: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.label.clone())
+                .unwrap()
+        };
+        assert_eq!(label("testnet:tn_old1"), "primary-old1");
+        assert_eq!(label("testnet:tn_new"), "primary");
+        assert_eq!(label("testnet:tn_space"), "spaced");
+        assert_eq!(label("testnet:tn_blank"), "testnet-blank");
+
+        // The unique index blocks a duplicate name (case-insensitive) at the DB layer.
+        let dup = legacy_testnet("tn_dup", "PRIMARY", TestnetStatus::Stopped, "2026-01-04T00:00:00Z", None);
+        let err = db.save_testnet(&dup).unwrap_err().to_string();
+        assert!(err.contains("already in use by testnet tn_new"), "duplicate message: {err}");
+        assert!(err.contains("names must be unique"), "duplicate message: {err}");
+        assert!(db.get_testnet("tn_dup").unwrap().is_none());
+        // save_testnet trims names and enforces case-insensitive uniqueness.
+        let mut trimmed = legacy_testnet("tn_trim", "  trimmed-name  ", TestnetStatus::Stopped, "2026-01-04T00:00:00Z", None);
+        db.save_testnet(&trimmed).unwrap();
+        assert_eq!(db.get_testnet("tn_trim").unwrap().unwrap().name, "trimmed-name");
+        trimmed.id = "tn_trim2".into();
+        trimmed.name = "TRIMMED-NAME".into();
+        assert!(db.save_testnet(&trimmed).is_err());
+
+        // Duplicates differing only by Unicode case are rejected by the app-level
+        // check even though SQLite's NOCASE index only folds ASCII; lookup uses the
+        // same Unicode-aware key.
+        let mut unicode = legacy_testnet("tn_uniq_a", "Ärger", TestnetStatus::Stopped, "2026-01-05T00:00:00Z", None);
+        db.save_testnet(&unicode).unwrap();
+        unicode.id = "tn_uniq_b".into();
+        unicode.name = "ärger".into();
+        assert!(db.save_testnet(&unicode).is_err(), "Unicode case-fold duplicates must be rejected");
+        assert_eq!(db.get_testnet_by_name("ärger").unwrap().unwrap().id, "tn_uniq_a");
+
+        // Simulate a label left stale by an interrupted earlier migration; the next
+        // open repairs it even though no row name changes.
+        let mut stale = db
+            .list_graph(None)
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|n| n.id == "testnet:tn_space")
+            .unwrap();
+        stale.label = "  spaced  ".into();
+        db.save_graph_node(&stale).unwrap();
+
+        // Reopening is idempotent: no further renames, stale labels are repaired.
+        drop(db);
+        let db2 = Db::open(&path).unwrap();
+        let names: HashMap<String, String> = db2
+            .list_testnets()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.id, t.name))
+            .collect();
+        assert_eq!(db2.list_testnets().unwrap().len(), 9);
+        assert_eq!(names["tn_old1"], "primary-old1");
+        assert_eq!(names["tn_new"], "primary");
+        assert_eq!(names["tn_trim"], "trimmed-name");
+        assert_eq!(names["tn_uniq_a"], "Ärger");
+        let graph2 = db2.list_graph(None).unwrap();
+        let label2 = |id: &str| {
+            graph2
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.label.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(label2("testnet:tn_space"), "spaced");
+        assert_eq!(label2("testnet:tn_blank"), "testnet-blank");
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

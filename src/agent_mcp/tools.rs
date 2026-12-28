@@ -438,9 +438,9 @@ fn registry() -> Vec<Spec> {
         Spec {
             name: "testnet_create",
             roles: BOTH,
-            description: "Start a lab testnet (blocking, may take ~10s; lab-only, never the live node). Agent limits: gateways <= 1 (default 1), peers <= 2 (default 2), and at most 3 testnets running/starting at once (error 'lab testnet limit reached (3 running); stop one first'). The run's pinned target testnet (used by sandbox_exec network=lab and vector_run, see /workspace/testnet.json) is NOT changed: agent-created testnets are for testnet_import / asset_import, testnet_smoke / testnet_logs and fixture/retest work. Returns the compact testnet summary with node ws ports.",
+            description: "Start a lab testnet (blocking, may take ~10s; lab-only, never the live node). Testnet names are unique (trimmed, case-insensitive): an explicit name already in use is rejected with 'testnet name '<name>' is already in use by testnet <id>; testnet names must be unique'; an omitted/blank name generates a unique agent-lab-<short> (with a -2, -3, ... suffix on collision). Agent limits: gateways <= 1 (default 1), peers <= 2 (default 2), and at most 3 testnets running/starting at once (error 'lab testnet limit reached (3 running); stop one first'). The run's pinned target testnet (used by sandbox_exec network=lab and vector_run, see /workspace/testnet.json) is NOT changed: agent-created testnets are for testnet_import / asset_import, testnet_smoke / testnet_logs and fixture/retest work. Returns the compact testnet summary with node ws ports.",
             schema: obj(json!({
-                "name": s("Optional testnet name (default agent-lab-<short>; max 80 chars)."),
+                "name": s("Optional unique testnet name (max 80 chars; omitted/blank generates agent-lab-<short> with a suffix on collision)."),
                 "gateways": i("Number of gateways (default 1; agent maximum 1)."),
                 "peers": i("Number of peers (default 2; agent maximum 2).")
             }), &[]),
@@ -461,6 +461,14 @@ fn registry() -> Vec<Spec> {
                 "testnet_id": s("Lab testnet id from testnet_list."),
                 "gateways": i("New gateway count (must be <= 1; omit to keep current)."),
                 "peers": i("New peer count (must be <= 2; omit to keep current).")
+            }), &["testnet_id"]),
+        },
+        Spec {
+            name: "testnet_restart",
+            roles: BOTH,
+            description: "Restart a workbench lab testnet by testnet_id under its existing id and name (blocking, may take ~10s): any live lab nodes are stopped and fresh nodes are provisioned, imported instances are re-materialized from live state when the testnet is running or from persisted state snapshots/artifact defaults when it is stopped or failed. Lab-only: the live node on :7509 is never touched. Refused while the testnet is starting or while a running testnet has an active run targeting it; unknown testnet ids error. Same agent lab limits: the persisted size must have gateways <= 1 and peers <= 2, and restarting a stopped/failed testnet consumes one of the 3 running/starting lab slots (error 'lab testnet limit reached (3 running); stop one first').",
+            schema: obj(json!({
+                "testnet_id": s("Lab testnet id from testnet_list.")
             }), &["testnet_id"]),
         },
         Spec {
@@ -1735,6 +1743,7 @@ async fn dispatch(
         "testnet_create" => handle_testnet_create(state, args).await,
         "testnet_stop" => handle_testnet_stop(state, args).await,
         "testnet_resize" => handle_testnet_resize(state, args).await,
+        "testnet_restart" => handle_testnet_restart(state, args).await,
         "testnet_smoke" => handle_testnet_smoke(state, args).await,
         "testnet_logs" => handle_testnet_logs(state, args).await,
         "testnet_import" => handle_testnet_import(state, args).await,
@@ -2832,6 +2841,8 @@ fn testnet_compact(t: &Testnet) -> Value {
     json!({
         "id": t.id, "name": t.name, "cluster_name": t.name, "status": t.status,
         "gateways": t.gateways, "peers": t.peers,
+        "restart_count": t.restart_count,
+        "last_restarted_at": t.last_restarted_at,
         "nodes": nodes,
     })
 }
@@ -3762,6 +3773,27 @@ fn check_testnet_creation_limit(testnets: &[Testnet]) -> Result<(), String> {
     Ok(())
 }
 
+/// Enforce the agent slot cap for a restart. Restarting a running/starting
+/// testnet does not add a slot (it already occupies one); restarting a
+/// stopped/failed testnet consumes a free slot, so the *other* active testnets
+/// must leave room for it.
+fn check_testnet_restart_limit(testnets: &[Testnet], target: &Testnet) -> Result<(), String> {
+    if matches!(target.status, TestnetStatus::Running | TestnetStatus::Starting) {
+        return Ok(());
+    }
+    let active_others = testnets
+        .iter()
+        .filter(|t| t.id != target.id)
+        .filter(|t| matches!(t.status, TestnetStatus::Running | TestnetStatus::Starting))
+        .count();
+    if active_others >= AGENT_MAX_RUNNING_TESTNETS {
+        return Err(format!(
+            "lab testnet limit reached ({AGENT_MAX_RUNNING_TESTNETS} running); stop one first"
+        ));
+    }
+    Ok(())
+}
+
 /// Default name for an agent-created lab testnet.
 fn default_agent_testnet_name() -> String {
     format!(
@@ -3865,6 +3897,8 @@ fn agent_testnet_summary(t: &Testnet, live: bool) -> Value {
         "created_at": t.created_at,
         "started_at": t.started_at,
         "stopped_at": t.stopped_at,
+        "restart_count": t.restart_count,
+        "last_restarted_at": t.last_restarted_at,
         "error": t.error,
         "node_count": t.nodes.len(),
         "alive_nodes": t.nodes.iter().filter(|n| n.alive).count(),
@@ -3928,7 +3962,9 @@ async fn handle_testnet_get(state: &Arc<AppState>, args: &Value) -> Result<ToolR
 }
 
 async fn handle_testnet_create(state: &Arc<AppState>, args: &Value) -> Result<ToolReply, ToolFailure> {
-    let name = normalize_testnet_name(opt_str(args, "name")?.as_deref()).map_err(ToolFailure::error)?;
+    let raw_name = opt_str(args, "name")?;
+    let explicit_name = raw_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some();
+    let name = normalize_testnet_name(raw_name.as_deref()).map_err(ToolFailure::error)?;
     let gateways = opt_u64(args, "gateways")?
         .unwrap_or(AGENT_DEFAULT_GATEWAYS as u64) as usize;
     let peers = opt_u64(args, "peers")?.unwrap_or(AGENT_DEFAULT_PEERS as u64) as usize;
@@ -3938,6 +3974,15 @@ async fn handle_testnet_create(state: &Arc<AppState>, args: &Value) -> Result<To
     let _guard = testnet_create_lock().lock().await;
     let testnets = state.db.list_testnets().map_err(db_fail)?;
     check_testnet_creation_limit(&testnets).map_err(ToolFailure::error)?;
+    // Auto-generated default names get a unique suffix on collision (e.g. -2);
+    // an explicit duplicate passes through unchanged so `start_testnet_blocking`
+    // rejects it with the "already in use ... testnet names must be unique" error.
+    let name = if explicit_name {
+        name
+    } else {
+        crate::freenet::testnet::unique_testnet_name(state, &name)
+            .map_err(|e| ToolFailure::error(format!("generate unique lab testnet name: {e:#}")))?
+    };
 
     let req = StartTestnetRequest {
         name: Some(name),
@@ -4017,6 +4062,35 @@ async fn handle_testnet_resize(state: &Arc<AppState>, args: &Value) -> Result<To
         }
         Err(e) => Err(ToolFailure::error(format!("resize testnet '{id}': {e}"))),
     }
+}
+
+async fn handle_testnet_restart(state: &Arc<AppState>, args: &Value) -> Result<ToolReply, ToolFailure> {
+    let id = req_str(args, "testnet_id")?;
+    // Check the target exists before taking the lock so unknown ids error clearly.
+    get_lab_testnet(state, &id)?;
+    // Serialize create + restart so concurrent calls cannot both pass the slot cap.
+    let _guard = testnet_create_lock().lock().await;
+    // Re-read under the lock: status/size may have changed while waiting.
+    let t = get_lab_testnet(state, &id)?;
+    // A restart keeps the persisted size; reject sizes an agent may not own
+    // (e.g. a larger operator-created testnet) before touching the network.
+    validate_agent_testnet_size(t.gateways, t.peers).map_err(ToolFailure::error)?;
+    let testnets = state.db.list_testnets().map_err(db_fail)?;
+    check_testnet_restart_limit(&testnets, &t).map_err(ToolFailure::error)?;
+    let updated = crate::freenet::testnet::restart_testnet(state, &id)
+        .await
+        .map_err(|e| ToolFailure::error(format!("restart testnet '{id}': {e}")))?;
+    let live = state.testnets.lock().await.contains_key(&updated.id);
+    ok(json!({
+        "restarted": true,
+        "testnet": agent_testnet_summary(&updated, live),
+        "limits": {
+            "max_running": AGENT_MAX_RUNNING_TESTNETS,
+            "max_gateways": AGENT_MAX_GATEWAYS,
+            "max_peers": AGENT_MAX_PEERS,
+        },
+        "note": "Lab testnet restarted under the same id/name: fresh nodes were provisioned and imported instances were re-materialized. The live node on :7509 was not touched.",
+    }))
 }
 
 async fn handle_testnet_smoke(state: &Arc<AppState>, args: &Value) -> Result<ToolReply, ToolFailure> {
@@ -6641,6 +6715,7 @@ mod tests {
             "testnet_create",
             "testnet_stop",
             "testnet_resize",
+            "testnet_restart",
             "testnet_smoke",
             "testnet_logs",
             "testnet_import",
@@ -6705,6 +6780,7 @@ mod tests {
             "testnet_create",
             "testnet_stop",
             "testnet_resize",
+            "testnet_restart",
             "testnet_smoke",
             "testnet_logs",
             "testnet_import",
@@ -6767,8 +6843,8 @@ mod tests {
         // static specs + 10 asset_* + 6 retest_* + 6 artifact_* extension tools
         // + 12 provisioning tools + skill_resource; tools additionally has the 9
         // shared-Chromium browser tools (worker/reverse only).
-        assert_eq!(control.len(), 62);
-        assert_eq!(tools.len(), 71);
+        assert_eq!(control.len(), 63);
+        assert_eq!(tools.len(), 72);
 
         for (role, defs) in [("control", &control), ("tools", &tools)] {
             let mut seen = std::collections::BTreeSet::new();
@@ -6847,6 +6923,7 @@ mod tests {
                 "testnet_create",
                 "testnet_stop",
                 "testnet_resize",
+                "testnet_restart",
                 "testnet_smoke",
                 "testnet_logs",
                 "testnet_import",
@@ -9377,6 +9454,32 @@ mod tests {
         assert!(check_testnet_creation_limit(&below).is_ok());
         assert!(check_testnet_creation_limit(&[]).is_ok());
 
+        // Restart slot rule: restarting an active testnet adds no slot; restarting a
+        // stopped/failed testnet needs a free slot among the *other* active testnets.
+        let mut full_with_stopped = full.clone();
+        full_with_stopped.push(mk("s", TestnetStatus::Stopped));
+        assert!(
+            check_testnet_restart_limit(&full_with_stopped, &mk("s", TestnetStatus::Stopped)).is_err()
+        );
+        assert_eq!(
+            check_testnet_restart_limit(&full_with_stopped, &mk("s", TestnetStatus::Stopped))
+                .unwrap_err(),
+            "lab testnet limit reached (3 running); stop one first"
+        );
+        // A running/starting target already holds its slot, so no extra slot is needed.
+        assert!(check_testnet_restart_limit(&full, &mk("a", TestnetStatus::Running)).is_ok());
+        assert!(check_testnet_restart_limit(&full, &mk("b", TestnetStatus::Starting)).is_ok());
+        // Two active others leave room for a stopped/failed restart.
+        let two_active = vec![
+            mk("a", TestnetStatus::Running),
+            mk("b", TestnetStatus::Starting),
+            mk("c", TestnetStatus::Stopped),
+            mk("d", TestnetStatus::Failed),
+        ];
+        assert!(check_testnet_restart_limit(&two_active, &mk("c", TestnetStatus::Stopped)).is_ok());
+        assert!(check_testnet_restart_limit(&two_active, &mk("d", TestnetStatus::Failed)).is_ok());
+        assert!(check_testnet_restart_limit(&below, &mk("x", TestnetStatus::Stopped)).is_ok());
+
         let d = normalize_testnet_name(None).unwrap();
         assert!(d.starts_with("agent-lab-") && d.len() == "agent-lab-".len() + 6, "{d}");
         assert_eq!(normalize_testnet_name(Some("  my lab  ")).unwrap(), "my lab");
@@ -9436,6 +9539,8 @@ mod tests {
         assert_eq!(a["status"], "running");
         assert_eq!(a["nodes"][0]["ws_port"], 41001);
         assert_eq!(a["live"], false);
+        assert_eq!(a["restart_count"], 0);
+        assert!(a["last_restarted_at"].is_null());
         assert!(!text(&res).contains(&dir.display().to_string()), "host path leaked: {}", text(&res));
 
         // get
@@ -9451,11 +9556,14 @@ mod tests {
         assert_eq!(sc["nodes"][0]["ws_url_sandbox"], "ws://127.0.0.1:41001/v1/contract/command");
         assert_eq!(sc["instance_count"], 1);
         assert_eq!(sc["instances"][0]["id"], "inst_1");
+        assert_eq!(sc["restart_count"], 0);
+        assert!(sc["last_restarted_at"].is_null());
 
         // unknown testnet -> clear error from every id-taking tool
         for (tool, args) in [
             ("testnet_get", json!({"testnet_id": "tn_nope"})),
             ("testnet_stop", json!({"testnet_id": "tn_nope"})),
+            ("testnet_restart", json!({"testnet_id": "tn_nope"})),
             ("testnet_smoke", json!({"testnet_id": "tn_nope"})),
             ("testnet_logs", json!({"testnet_id": "tn_nope"})),
         ] {
@@ -9465,6 +9573,9 @@ mod tests {
         }
         // missing testnet_id
         let res = call(&state, "tools", "testnet_get", json!({}), wm.clone()).await;
+        assert!(is_err(&res), "{res}");
+        assert!(text(&res).contains("testnet_id"), "{}", text(&res));
+        let res = call(&state, "tools", "testnet_restart", json!({}), wm.clone()).await;
         assert!(is_err(&res), "{res}");
         assert!(text(&res).contains("testnet_id"), "{}", text(&res));
 
@@ -9535,6 +9646,47 @@ mod tests {
         assert!(text(&res).contains("gateways"), "{}", text(&res));
         assert_eq!(state.db.list_testnets().unwrap().len(), 0, "rejected creates must not add testnets");
 
+        // Testnet names are unique: an explicit duplicate name is rejected by the
+        // core name check before any node process is spawned (the handler passes
+        // explicit names through unchanged), while auto-derived names get a suffix.
+        let taken = Testnet {
+            id: "tn_taken".into(),
+            name: "agent-dup-name".into(),
+            status: TestnetStatus::Stopped,
+            gateways: 1,
+            peers: 0,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_testnet(&taken).unwrap();
+        let res = call(&state, "tools", "testnet_create", json!({"name": "agent-dup-name"}), wm.clone()).await;
+        assert!(is_err(&res), "{res}");
+        let t = text(&res);
+        assert!(
+            t.contains("already in use") && t.contains("testnet names must be unique"),
+            "{}",
+            t
+        );
+        assert_eq!(state.db.list_testnets().unwrap().len(), 1, "duplicate create must not add a testnet");
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: "tn_taken".into(),
+                name: "agent-lab-abcdef".into(),
+                status: TestnetStatus::Stopped,
+                gateways: 1,
+                peers: 0,
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            crate::freenet::testnet::unique_testnet_name(&state, "agent-lab-abcdef").unwrap(),
+            "agent-lab-abcdef-2",
+            "auto-derived agent default names get a -2 suffix on collision"
+        );
+        state.db.delete_testnet("tn_taken").unwrap();
+
         // 3 running/starting testnets -> exact cap error, nothing started/added
         for (id, status) in [
             ("tn_1", TestnetStatus::Running),
@@ -9591,6 +9743,72 @@ mod tests {
         let res = call(&state, "tools", "testnet_resize", json!({"testnet_id": "tn_nope", "peers": 1}), wm.clone()).await;
         assert!(is_err(&res), "{res}");
         assert!(text(&res).contains("unknown testnet"), "{}", text(&res));
+
+        // restart validation (all errors fire before any node is spawned):
+        // unknown id, persisted size beyond the agent limits, and the slot cap.
+        let res = call(&state, "tools", "testnet_restart", json!({"testnet_id": "tn_nope"}), wm.clone()).await;
+        assert!(is_err(&res), "{res}");
+        assert!(text(&res).contains("unknown testnet"), "{}", text(&res));
+
+        // A persisted testnet larger than the agent limits is refused: the restart
+        // keeps the persisted size, and an agent may not run a larger testnet.
+        for (id, gateways, peers, want) in [
+            ("tn_big", 3, 0, "at most 1 gateway"),
+            ("tn_wide", 1, 3, "at most 2 peers"),
+        ] {
+            let t = Testnet {
+                id: id.into(),
+                name: id.into(),
+                status: TestnetStatus::Stopped,
+                gateways,
+                peers,
+                created_at: now_iso(),
+                ..Default::default()
+            };
+            state.db.save_testnet(&t).unwrap();
+            let res = call(&state, "tools", "testnet_restart", json!({"testnet_id": id}), wm.clone()).await;
+            assert!(is_err(&res), "{id}: {res}");
+            assert!(text(&res).contains(want), "{id}: {}", text(&res));
+            assert_eq!(
+                state.db.get_testnet(id).unwrap().unwrap().status,
+                TestnetStatus::Stopped,
+                "{id} must stay stopped after a rejected restart"
+            );
+        }
+
+        // Slot cap: 3 active others + a stopped target -> restart is refused before the
+        // core is called; the stopped target is left untouched. (The "restarting an
+        // already-running target adds no slot" rule is covered by the pure helper test.)
+        let mut tn_3 = state.db.get_testnet("tn_3").unwrap().unwrap();
+        tn_3.status = TestnetStatus::Running;
+        state.db.save_testnet(&tn_3).unwrap();
+        let stopped = Testnet {
+            id: "tn_stopped".into(),
+            name: "tn_stopped".into(),
+            status: TestnetStatus::Stopped,
+            gateways: 1,
+            peers: 1,
+            created_at: now_iso(),
+            ..Default::default()
+        };
+        state.db.save_testnet(&stopped).unwrap();
+        let res = call(&state, "tools", "testnet_restart", json!({"testnet_id": "tn_stopped"}), wm.clone()).await;
+        assert!(is_err(&res), "{res}");
+        assert!(
+            text(&res).contains("lab testnet limit reached (3 running); stop one first"),
+            "{}",
+            text(&res)
+        );
+        let after = state.db.get_testnet("tn_stopped").unwrap().unwrap();
+        assert_eq!(
+            after.status,
+            TestnetStatus::Stopped,
+            "rejected restart must not mutate the record"
+        );
+        assert!(after.nodes.is_empty(), "rejected restart must not provision nodes");
+        // Restore the failed status for the import checks below.
+        tn_3.status = TestnetStatus::Failed;
+        state.db.save_testnet(&tn_3).unwrap();
 
         // import validation
         let res = call(&state, "tools", "testnet_import", json!({"testnet_id": "tn_1"}), wm.clone()).await;

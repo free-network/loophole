@@ -177,7 +177,7 @@ LOOPHOLE_BROWSER_DISABLED=0 LOOPHOLE_BROWSER_WIDTH=1440 LOOPHOLE_BROWSER_HEIGHT=
   deployed web contracts (`/v1/contract/web/<instance_id_b58>/`). Refreshable by the operator; a
   real Calliope web contract renders inside the app.
 - **Agent browser tools** (tools role only — worker/reverse; never goals/planner/retester; 9 new
-  tools, counts **62 control / 71 tools**): `browser_navigate`, `browser_snapshot` (visible text +
+  tools, counts **63 control / 72 tools**): `browser_navigate`, `browser_snapshot` (visible text +
   `eN` element refs, max 150), `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
   `browser_eval` (expression/promise/arrow/async; 32 KiB JSON bound), `browser_screenshot` (PNG
   under `<run workspace>/browser/screenshots/`) and `browser_wait`, plus the
@@ -250,7 +250,8 @@ Data lives in `./data/` by default (`--data-dir` / `LOOPHOLE_DATA_DIR`):
 data/loophole.db       SQLite: artifacts, instances, testnets, runs, intents, agents, events,
                        findings, evidence metadata, graph, settings, reports
 data/artifacts/        imported WASM modules
-data/states/           default states
+data/states/           default states + persisted testnet instance-state snapshots
+data/testnets/         testnet node run roots (fresh per start/restart/resize)
 data/evidence/         content-addressed blobs (blake3)
 data/reports/          generated markdown / JSON / CSV reports
 data/contract-assets/  asset version bytes (<asset>/<version>/contract.wasm, state.bin)
@@ -261,10 +262,19 @@ data/crate-cache/      crates.io sources fetched by fetch_crate_source (mounted 
 
 - **Multi-node test network.** `freenet-test-network` starts a loopback gateway + N peers.
   Contracts are imported on **every** node with a real `Put` and verified with `Get`; the node
-  cards show WS URLs, ports, data dirs, hosted instances and logs. A running testnet can be
-  **resized after creation** (`PATCH /api/testnets/:id`, `testnet resize`, or the **Resize**
-  button): the old nodes are stopped, a fresh topology starts with the requested gateways/peers,
-  and imported instances are re-materialized with the state captured from the old nodes.
+  cards show WS URLs, ports, data dirs, hosted instances and logs. Testnet records and their
+  imported instances **persist across workbench restarts**: running testnets are re-provisioned
+  automatically on boot from persisted instance-state snapshots (saved on graceful shutdown,
+  stop, resize, restart, import and `manual_update`), and `serve --testnet` reuses/restarts a persisted `primary`
+  instead of creating duplicates. Testnet names are **unique** (trimmed, case-insensitive;
+  explicit duplicates are rejected with `409`, omitted names get `lab-<6hex>`). A testnet can be
+  **stopped** (`POST /api/testnets/:id/stop`, keeping the record and state), **restarted**
+  (`POST /api/testnets/:id/restart`, `testnet restart`, or the **Restart** button: old nodes
+  stopped, fresh topology, instances re-materialized with live/snapshot state, same id/name),
+  **removed** (hard delete) or **resized after creation** (`PATCH /api/testnets/:id`,
+  `testnet resize`, or the **Resize** button): the old nodes are stopped, a fresh topology starts
+  with the requested gateways/peers, and imported instances are re-materialized with the state
+  captured from the old nodes.
 - **Real-WASM attack catalog.** 30 vectors (21 executable in this build) across backdating, stale state, signature spoofing,
   order execution, authorization, availability, host trust and negative controls. Attacks run
   against real contracts on real nodes and against the pinned vulnerable Radica client snapshot —
@@ -404,9 +414,12 @@ an oracle and an evidence checklist. See `docs/SKILLS.md` for the playbooks.
   testnet. Verdicts update the finding (`fixed` → `FindingStatus::Fixed` with fixed-version link
   and evidence). Optional automatic clean-room retests of confirmed findings are controlled by
   the `clean_room_retest` setting (`off` default | `high_critical` | `all`).
-- **Agent lab-testnet + source tools.** Autonomous agents can create/resize/stop/inspect/smoke/
-  log lab testnets (bounded: ≤3 running, ≤1 gateway, ≤2 peers; never the live node), import
-  artifacts or asset versions, fetch crates.io sources into `/crate-src` (`fetch_crate_source` /
+- **Agent lab-testnet + source tools.** Autonomous agents can create/restart/resize/stop/inspect/
+  smoke/log lab testnets (bounded: ≤3 running, ≤1 gateway, ≤2 peers; never the live node).
+  Testnet names are unique: explicit duplicate names are rejected and auto-derived names get a
+  `-2`/`-3` suffix. `testnet_stop` keeps the record as `stopped` (restartable) and
+  `testnet_restart` re-provisions under the same id/name. Agents can also import artifacts or
+  asset versions, fetch crates.io sources into `/crate-src` (`fetch_crate_source` /
   `crate_source_list`, sha256-verified and safely extracted) and read skill reference resources
   (`skill_resource`).
 - **Reverse worker + Calliope reverse skills.** `loophole-reverse` (mixture `reverse`) is a
@@ -509,8 +522,10 @@ runtime instead of the deterministic planner:
   verdict slips (`observations` as an object, invalid severity/confidence, a malformed evidence
   item) are coerced/skipped with visible notes rather than discarding a proven finding.
   **Re-pin a run to a live testnet:** `POST /api/runs/:id/retarget {testnet_id}` moves an active
-  run's sandbox/vector target to a running lab testnet when its pinned one is stopped (e.g. after
-  a workbench restart replaced the primary) — re-provision target assets/instances on the new
+  run's sandbox/vector target to a running lab testnet when its pinned one is stopped/removed or
+  failed to restore. Persisted running testnets now auto-restore on boot under the same ids/names
+  and `serve --testnet` reuses/restarts the persisted `primary`, so re-pinning is a recovery path
+  rather than the expected post-restart step — re-provision target assets/instances on the new
   testnet afterwards. Agent-authored **skills** (`skill_create`/`skill_update`/
   `skill_resource_write`/`skill_delete`) let an agent record the target map, provisioning steps
   and oracle templates; bundled/operator skills are protected by a `.agent-created` marker and
@@ -653,6 +668,11 @@ runtime instead of the deterministic planner:
 ```bash
 # start a live testnet and UI
 freenet-loophole serve --testnet --peers 2
+# restart a persisted testnet under the same id/name (re-provisions nodes, restores instance state)
+freenet-loophole testnet restart <testnet-id>
+# stop nodes but keep the record (restart later); hard-delete a stopped record
+freenet-loophole testnet stop <testnet-id>
+freenet-loophole testnet remove <testnet-id>
 # resize a running testnet after creation (peers only, or --gateways too)
 freenet-loophole testnet resize <testnet-id> --peers 3
 # run one vector through the agent pipeline
@@ -670,6 +690,40 @@ freenet-loophole assets show <asset-id>
 freenet-loophole findings retest <finding-id> --mode clean_room
 freenet-loophole retests list --finding <finding-id>
 ```
+
+### Startup, recovery and testnet persistence
+
+- **Testnets persist.** Testnet records live in SQLite and imported-instance state snapshots under
+  `data/states/`. On `serve` boot, any testnet whose persisted status is `running`/`starting` is
+  re-provisioned automatically under the same id/name/configuration (same gateways/peers/binary,
+  fresh nodes/run root/ports); imported instances are re-materialized from the persisted state
+  snapshots (falling back to artifact defaults). The `testnet` SSE `restarting`/`restarted` events
+  carry `automatic: true`; a client connecting while the restore is in flight has the
+  `restarting` event replayed so it sees the in-progress state and only one completion toast.
+  `stopped`/`failed` testnets stay that way until restarted.
+- **Graceful shutdown** (SIGINT/SIGTERM) snapshots live testnets' instance state before the node
+  processes stop and leaves their statuses as `running`, so the next boot restores the same
+  networks and state. The snapshot wait is bounded and open SSE streams are closed so UI tabs do
+  not block exit. Snapshots are also saved on `stop`, `resize`, `restart`, `import` and
+  `manual_update`; if live replicas disagree and one matches the persisted snapshot (a manual
+  update applied to one node), the persisted state is restored onto every node on the next
+  resize/restart. After a hard crash the last persisted snapshots are the restore source.
+- **`serve --testnet` ensures `primary`.** It reuses a live persisted `primary`, restarts an
+  existing persisted stopped/failed/stale `primary` under the same id/name (preserving instances
+  and state; `--gateways`/`--peers` only apply when creating a fresh one), or creates a new
+  `primary` when none exists — never a duplicate.
+- **Explicit lifecycle.** `freenet-loophole testnet stop <id>` (or `POST /api/testnets/:id/stop`)
+  terminates nodes and keeps the record as `stopped`; `testnet restart <id>` (or
+  `POST /api/testnets/:id/restart`, or the UI **Restart** button) brings a running/stopped/failed
+  testnet back under the same id/name, restoring instances from live state or saved
+  snapshots/artifact defaults; `testnet remove <id>` (`DELETE /api/testnets/:id`) hard-deletes the
+  record. Explicit duplicate testnet names are rejected (`409`), omitted names get `lab-<6hex>`.
+  Existing databases are migrated on open: legacy names are trimmed/backfilled and duplicate
+  legacy rows are renamed deterministically (`<name>-<id suffix>`) before the case-insensitive
+  unique index is applied.
+- **Runs** are recovered independently from their event logs on boot; see the Agent pipeline
+  section. A run pinned to a testnet that was stopped/removed or failed to restore can be re-pinned
+  with `POST /api/runs/:id/retarget` (see above).
 
 ## Skills
 

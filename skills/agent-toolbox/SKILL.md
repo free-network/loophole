@@ -34,7 +34,10 @@ evidence, sandbox metadata) and streams it to the UI/SSE.
   oracle that aborts (missing `/vector` resource/WASM, stopped testnet, script/relay error, or a
   verdict marked `aborted: true` / `"oracle aborted: …"`) returns a **tool error** — that is NOT a
   negative result: fix the oracle/target and re-run; never record the hypothesis as not proven
-  while the oracle never actually ran.
+  while the oracle never actually ran. Persisted running testnets auto-restore after a workbench
+  restart; if the pinned target is stopped/failed, `testnet_restart` (when exposed to your role)
+  re-provisions it under the same id/name and restores imported instances from live state or
+  persisted state snapshots/artifact defaults — otherwise record the blocker for the operator.
 - `tools.intent_complete` — finish your intent with a summary (outcome `done|failed|blocked`).
 - `tools.evidence_read`, `tools.testnet_info`, `tools.vectors_list`, `tools.skills_list`,
   `tools.skills_read` — read-only helpers.
@@ -208,7 +211,9 @@ python3 /workspace/probe.py
    with an oracle abort (missing `/vector` resource, dead testnet, verdict `aborted`), the
    hypothesis was **not tested** — fix the oracle resources/target and re-run; do not report it
    as "not proven". If the pinned testnet is stopped, record the blocker + resume steps for the
-   operator instead of abandoning the issue as not vulnerable.
+   operator instead of abandoning the issue as not vulnerable. (Persisted running testnets
+   auto-restore after a workbench restart; a stopped/failed pinned testnet can be brought back
+   with `testnet_restart` if your role exposes it, or the operator restarts/re-pins it.)
 5. `tools.intent_complete(intent_id, summary, outcome)` with what was done, evidence/fact/finding
    ids, and remaining work. Then report to the planner.
 

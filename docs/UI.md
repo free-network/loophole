@@ -41,7 +41,7 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; the worker-budget mode pill shows `worker budgets: unbounded` (default) or `bounded (½ planner share)`; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with a **Sessions** side panel: left list grouped by role (Planner, Goals, Workers, Reverse, Retesters, Other) with named agents, status dot + phase, current/live/outdated/superseded markers, assigned-intent/last-activity subtitle and message/event count (the sidebar collapses into a grouped `<select>` at ≤900 px); right pane = selected-session head + transcript + foot + steer box. Conversation renders the selected hub session (default = current planner `run.subnet_planner_id`, not the first historical planner; user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`); Events is the raw event log with an **All agents** item + per-agent filter (note/report events Markdown-rendered when they look like Markdown; event rows show agent names with raw ids in `data-agent-id`/`title`); both live-refresh while the run is non-terminal (SSE + polling fallback). Agent names (`subnet_agents[].name`, fallback derived per role from payload order) are used in the Agent tree, facts, intents, approvals, tool calls, steer `Send to` options, transcript head/meta/loading/empty/error text and event rows; see **Transcript sessions side panel & agent names** below, Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the current planner name or a specific named run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
-| `#/testnet` | **Test network** | `GET/POST /api/testnets`, `PATCH /api/testnets/:id` / `POST .../resize`, `DELETE /api/testnets/:id`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form, network cards with status/progress, Resize button + modal (gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting |
+| `#/testnet` | **Test network** | `GET/POST /api/testnets`, `GET/DELETE /api/testnets/:id`, `POST .../stop`, `POST .../restart`, `PATCH /api/testnets/:id` / `POST .../resize`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form (unique name hint: trimmed/case-insensitive, max 80 chars, blank → auto `lab-<6hex>`) and page copy noting testnets/instances persist across workbench restarts and are auto-restored; network cards with status/progress and restart metadata (`restarted X ago · N×`), **Restart** button + confirm modal on running/stopped/failed cards (not while `starting` or re-provisioning; explains node re-provisioning, live/snapshot state restore and kept identity; busy + inline error + success flow), **Stop** on running/starting cards (keeps the record as `stopped`; replaced by a disabled **Restarting…** button while a restart/re-provisioning is in flight), **Remove** on stopped/failed cards (hard-deletes the record), Resize button + modal (running only; gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting; see **Testnet persistence, restart, stop & unique names** below |
 | `#/browser` | **Browser** (shared Chromium) | `GET /api/browser/status` (3 s poll), `GET /api/browser/stream?session=<id>&fps=2` (per-session SSE), `POST /api/browser/{session,navigate,history,input,close}`, `GET /api/testnets`, `GET /api/testnets/:id/instances` | Live headless-Chromium view shared by Operator + agents: session selector (Operator first, then agent sessions labelled with role/agent/run short ids; agent-session count badge; **Close session** for agents), URL bar + **Go** (auto-scheme for bare hosts, accepts only `http(s)`/`about:blank`, inline validation and server errors), Back/Forward/Reload via `POST /api/browser/history`, live `<img>` fed by SSE `frame` events (aspect-preserving fit; overlay states: connecting/starting/waiting for first frame/error/missing session/disabled/no executable/status unavailable, each with `LOOPHOLE_CHROMIUM_BIN` guidance where relevant), click → `input.click` viewport coordinates, wheel → throttled/accumulated `input.scroll`, keyboard capture (focusable frame + focus ring + "Keyboard captured" badge + Release keyboard; single characters and Enter/Tab/Esc/Backspace/Delete/arrows/Home/End/PageUp/PageDown/Space; Shift+Tab leaves; Ctrl/Cmd/Alt chords stay with the workbench), status bar (connection, current URL/title, viewport), runtime panel (feature/process/session/executable/version/viewport/launch error), **Testnet quick-open** (running testnets by cluster name + short id; per-node **Open node** → `http://127.0.0.1:<port>/`; per-testnet web-contract + node selects → `/v1/contract/web/<instance_id_b58>/`), help notes (shared profile, egress restrictions, Testnet app URLs, keyboard/input limits); quick-open always navigates the Operator session |
 | `#/contracts` | **Contracts & artifacts** | `GET/POST /api/contracts`, `GET /api/instances`, `GET /api/testnets`, `GET /api/contracts/:id/wasm` | Artifact cards (kind/source/hashes/params/WASM/default state), "WASM & state" modal with raw JSON + download, register modal (preset / WASM path / base64 + params/state), instances table, "Import to testnet" deep link |
 | `#/vectors` | **Attack Lab** | `GET /api/vectors`, `POST /api/vectors/:id/run`, `POST /api/runs`, `GET /api/testnets`, `GET /api/instances` | Class chips, search, status filter (all/implemented/proven/unproven), vector cards with severity, class, targets, implemented/**custom**/proven/state-write chips, expandable description/preconditions/steps/tags/references (custom vectors also show language, script file/sha256, timeout, author and a note that they are agent-authored sandbox scripts editable via the `vector_*` MCP tools), per-vector run modal (testnet, instance, node, params JSON), resulting proven/finding/observations inline + persistent banner, "Run all compatible" sweep modal, playbook links. Custom vectors created by agents through MCP appear alongside the built-in catalog (same run modal works for them) |
@@ -71,6 +71,65 @@ strings are parsed into `state.route.query`; all ids in links are
 | `#/testnet` | `import=<artifact_id>` | Open the import modal preselected (used by "Import to testnet" on Contracts) |
 | `#/browser` | — | No query parameters. The selected session is in-page state; it resets to `operator` when the page is re-entered |
 | `#/code-artifacts` | `q`, `kind`, `language`, `asset_id`, `finding_id`, `new=1` | Initial filters; `new=1` opens the create modal (optionally prefilled with `asset_id` / `finding_id`) then clears the query |
+
+### Testnet persistence, restart, stop & unique names
+
+The Test network page reflects the persistent testnet model (see `docs/API.md`):
+
+- **Start form:** the name input is `maxlength="160"` UTF-16 code units (so any valid name of up to
+  80 Unicode scalar values can be typed) with a hint that names are unique across all
+  testnets (trimmed, case-insensitive), at most 80 characters with no control characters, and
+  optional (blank generates an auto `lab-<6hex>` name). The client checks the length/control
+  characters and shows the server's message inline (`#tn-start-error`) when `POST /api/testnets`
+  rejects a duplicate name with `409` ("testnet name '…' is already in use by testnet <id>; testnet
+  names must be unique"; shown with the error toast).
+- **Page copy:** the page header, start panel and tip strip note that testnets and imported
+  instances persist across workbench restarts, running testnets auto-restore on boot, and Restart
+  re-provisions nodes and restores instance state.
+- **Card metadata:** a card with `restart_count > 0` or `last_restarted_at` shows
+  `restarted <timeAgo> · <N>×` in its meta line (title: full timestamp + restart count). A
+  provisioning error is shown as a "Provisioning failed" alert with `error`.
+- **Restart (`data-tn-action="restart"`):** shown for `running`, `stopped` and `failed` cards (not
+  while `starting`). Opens the confirm-style **Restart testnet** modal (`openRestartModal`): a
+  warning explains that every current node is stopped and replaced with fresh nodes (new run root
+  and WebSocket ports), that imported instances are re-materialized from live state (running) or
+  from the last saved state snapshot/artifact default (stopped/failed), and that id, name, binary,
+  `created_at`, gateways/peers, findings, evidence, run history and instance records are kept while
+  `restart_count`/`last_restarted_at` update. A running testnet with an active run is noted as not
+  restartable. Submitting sends `POST /api/testnets/:id/restart` `{}` with a busy
+  "Restarting network…" button and a non-closable modal; success closes the modal, shows a "Testnet
+  restarted" toast and reloads cards/shell; failure stays in the modal with an inline
+  "Restart failed" alert (`#rst-error`) + error toast and reloads the list. (The synchronous
+  response and the SSE `restarted` event each surface the success, matching the Resize flow.)
+- **Stop (`data-tn-action="stop"`):** shown on `running`/`starting` cards unless the testnet is
+  being re-provisioned (the server rejects stop with `409` while the restart guard is held, so the
+  card shows a disabled **Restarting…** button in place of Stop/Resize/Restart during that window,
+  including a boot auto-restore observed while it is still running). The confirm dialog
+  explains that node processes are terminated and the record is **kept** as `stopped` with its
+  imported instances and latest snapshots, restartable later, and that findings/evidence/run
+  history are kept; its note adds that a run targeting the testnet would be interrupted. It sends
+  `POST /api/testnets/:id/stop` (no body) with busy "Stopping…",
+  then toasts "Testnet stopped — kept as stopped; restart it any time" and reloads.
+- **Remove (`data-tn-action="remove"`):** shown on `stopped`/`failed` cards. The confirm dialog
+  explains that the record is deleted (the local imported-instance registry, findings, evidence and
+  run history stay), sends `DELETE /api/testnets/:id` (hard delete) with busy "Removing…", and
+  toasts "Testnet removed". Errors toast and reload the list.
+- **SSE actions:** `restarting` → feed row "… — restarting · re-provisioning nodes · N instance(s)"
+  (or "automatic restore after workbench restart"), with an info "Restoring testnet" toast for
+  `automatic: true` while the restart is in flight. The server replays an in-flight `restarting`
+  event to clients that connect mid-restore (the event was emitted before the HTTP server started
+  listening), so a page opened during a boot auto-restore still gets the info toast and the
+  in-progress card state; if the restore finished before the page connected, the card simply loads
+  as running (no toast). A reconnect also rebuilds `state.sse.restarting` from the replay.
+  `restarted` → "… — restarted · N node(s) ready · N instance(s) re-materialized"
+  (plus "automatic restore" and a "some instances not hosted on all nodes" note when
+  `all_instances_hosted === false`) and a green "Testnet restarted" / "Testnet restored" toast with
+  node/instance counts and `restart #N`. Generic "Testnet online" toasts are suppressed while a
+  restart is in flight so the restart does not produce two success toasts; `failed` clears that
+  state and shows the error toast.
+- **Live refresh:** the existing Test network SSE reload (500 ms) plus the 1.3 s poll while any
+  testnet is `starting` cover the `restarting`/`restarted` and stop transitions; the count chip and
+  nav badges update via the shell refresh.
 
 ### Extending the wall clock (run detail)
 
@@ -499,8 +558,9 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 
 `GET /api/health` · `GET /api/dashboard` · `GET /api/settings` · `PUT /api/settings` ·
 `GET /api/events` (SSE) ·
-`GET/POST /api/testnets` · `GET/DELETE /api/testnets/:id` · `GET /api/testnets/:id/logs` ·
-`POST /api/testnets/:id/smoke` · `POST /api/testnets/:id/import` · `GET /api/testnets/:id/instances` ·
+`GET/POST /api/testnets` · `GET/DELETE /api/testnets/:id` · `PATCH /api/testnets/:id` ·
+`POST /api/testnets/:id/{stop,restart,resize,smoke,import}` ·
+`GET /api/testnets/:id/logs` · `GET /api/testnets/:id/instances` ·
 `GET/POST /api/contracts` · `GET /api/contracts/:id` · `GET /api/contracts/:id/wasm` ·
 `GET /api/instances` · `GET /api/instances/:id` · `DELETE /api/instances/:id` ·
 `GET /api/instances/:id/state?node=` ·
@@ -550,7 +610,10 @@ and empty state with a call-to-action. Partial/404 responses degrade gracefully
 
 ### Request bodies sent
 
-- `POST /api/testnets` → `{name?, gateways, peers, binary?}` (only non-empty optionals).
+- `POST /api/testnets` → `{name?, gateways, peers, binary?}` (only non-empty optionals; the name is
+  trimmed, optional, max 80 chars and no control characters; duplicates return `409`).
+- `POST /api/testnets/:id/stop` → no JSON body (`postNoBody`); `POST /api/testnets/:id/restart` → `{}`
+  (both endpoints accept an empty/optional body).
 - `POST /api/testnets/:id/import` → `{artifact_id, name?, params_hex?, state_hex?, all_nodes}` (empty overrides omitted).
 - `POST /api/testnets/:id/smoke`, `POST /api/skills/reload`, `POST /api/runs/:id/{pause,resume,cancel}` → no JSON body.
 - `POST /api/contracts` → `{name, kind, description?, preset | wasm_path | wasm_base64, params_hex?, state_hex?, default_state_path?}`.
@@ -692,7 +755,7 @@ route change).
 | `agent_event` | `AgentEvent` in `data` | Title from event kind (finding/tool/plan/fact/completed/failed/pause/resume/…) + message; links to the run |
 | `finding` | `Finding` in `data` | "Finding · <severity>", title; links to `#/findings/:id` |
 | `run` | `Run` in `data`; also action payloads `tokens_added`, `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`) and `agents_upgraded` (`upgraded`, `mapping`, `cluster_version`) | goal + status; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; **Agents upgraded** — `run <shortId> — 2 agents upgraded to cluster v5`; links to `#/runs/:id` |
-| `testnet` | `{action, testnet, ws_urls?, alive_nodes?}` (also tolerates a flat `Testnet`); `action` ∈ `running`, `failed`, `instance_imported`, … | e.g. "ui-real-verify — running · 3 node(s) alive", "… — instance imported: name", "… — failed: error" |
+| `testnet` | `{action, testnet, ws_urls?, alive_nodes?, automatic?, instances?, all_instances_hosted?}` (also tolerates a flat `Testnet`); `action` ∈ `running`, `failed`, `starting`, `stopped`, `restarting`, `restarted`, `resizing`, `resized`, `instance_imported`, … | e.g. "ui-real-verify — running · 3 node(s) alive", "… — restarting · re-provisioning nodes · 2 instance(s)", "… — restarted · 3 node(s) ready · 2 instance(s) re-materialized", "… — instance imported: name", "… — failed: error" |
 | `instance` | `{action, instance}` | name + action; links to Test network |
 | `contract` | `{action, artifact}` | artifact name + action; links to Contracts |
 | `report` | `ReportInfo` | title + format; links to `#/reports/:id` |
@@ -710,8 +773,17 @@ Unknown kinds fall back to a generic terminal row.
 - **Run** events: only terminal (`completed`, `failed`, `cancelled`); skipped on
   that run's own page; deduped by `(run id, status)`; links to the run; 8 s.
 - **Testnet** events: `running` (except `instance_imported`) → green "Testnet
-  online" with node count; `failed` → red toast with error; deduped by
-  `(testnet id, status)`.
+  online" with node count, suppressed while that testnet is mid-restart
+  (`state.sse.restarting`, replayed on connect for restores already in flight and rebuilt on
+  reconnect); `restarting` → info "Restoring testnet" only for
+  `automatic` boot restores (manual restarts rely on the modal); `restarted` →
+  green "Testnet restarted" (or "Testnet restored" when `automatic`) with node
+  count, re-materialized instance count, optional "some instances not hosted on
+  all nodes" and `restart #N`; `resized` → green "Testnet resized" with
+  gateway/peer/node counts; `failed` → red toast with error; deduped by
+  `(testnet id, status)` plus the action for `resizing`/`resized`/`restarting`/
+  `restarted` so those are not swallowed by the already-notified `running`
+  event.
 - Action toasts cover copy, launch, import, run-vector failures, triage, settings
   save, report generation, etc. Max 4 visible; 8 s for errors, 4.8 s default.
 - Dedupe sets are capped (~240 entries) to avoid unbounded growth.
@@ -830,8 +902,10 @@ filtered out. Older runs without `display`/`result_excerpt` fall back to
 ## 5. State & persistence
 
 Client state (`state` in `app.js`) is intentionally small: route, cleanup stack,
-page event handler, SSE status/ring, feed, shell snapshot, search cache, view
-preferences, last vector result. Nothing sensitive is stored.
+page event handler, SSE status/ring (plus the transient set of testnet ids
+currently being restarted, used to avoid duplicate online/restarted toasts),
+feed, shell snapshot, search cache, view preferences, last vector result.
+Nothing sensitive is stored.
 
 `localStorage` keys (best-effort, wrapped in try/catch):
 
@@ -867,9 +941,11 @@ tightening server-side):
    handler returns `{finding, evidence}`. The UI accepts both; keep one consistent
    if the shape changes again.
 3. **Testnet SSE payloads** are wrapped: `{action, testnet, …}` (running/failed/
-   instance_imported), not a bare `Testnet`. The UI unwraps them and also accepts
-   a flat `Testnet`. `instance`, `contract` and `report` events exist on the
-   server beyond the list in `docs/API.md`; the UI listens for them.
+   starting/stopped/restarting/restarted/resizing/resized/instance_imported,
+   with `automatic`, `instances` and `all_instances_hosted` on restart events),
+   not a bare `Testnet`. The UI unwraps them and also accepts a flat `Testnet`.
+   `instance`, `contract` and `report` events exist on the server beyond the
+   list in `docs/API.md`; the UI listens for them.
 4. **`POST /api/vectors/:id/run` response**: the handler returns
    `result = finding.details["result"]`, but findings produced by the agent
    engine store observations/facts at `details.observations` (and do not set
@@ -990,6 +1066,22 @@ Exercised in headless Chromium (Playwright) against the real release server:
   resize re-provisioned the network to the new node count with imported instances still hosted
   (`smoke ok`). An ignored integration test (`freenet::testnet::tests::resize_roundtrip`) covers
   grow, multi-gateway reshape, shrink, state-hash preservation and post-stop rejection.
+- **Testnet restart/stop/remove + unique names (2026-12-28, mock E2E)** — verified in headless
+  Chromium (Playwright) against a local **mock** API serving the real `web/` SPA (the backend
+  restart/persistence work was landing concurrently; no real testnet or data was touched):
+  **57/57 checks passed**, zero unexpected console/page errors (only the intentionally triggered
+  409/500 responses). Covered: card actions per status (running restart+resize+stop, stopped/failed
+  restart+remove, starting stop-only; a starting card hides Stop and shows a disabled
+  "Restarting…" while a re-provisioning event is in flight), restart metadata
+  `restarted X ago · N×` + full title, `Provisioning failed` error, name `maxlength=160` UTF-16
+  units + scalar-count >80 client validation + hint/page copy, duplicate-name 409 message
+  inline + toast, running restart modal (live-state capture, active-run
+  note), stopped restart modal (snapshot/artifact-default restore, identity kept, restart
+  metadata), busy label/disabled submit, `{}` body, success toast + card refresh, 500 inline error
+  + toast + modal stays open, Stop confirm → `POST /stop` kept record + toast + card becomes
+  stopped, Remove confirm → `DELETE` + toast, and SSE `restarting`/`running`/`restarted` feed
+  labels + toasts (automatic "Restoring testnet"/"Testnet restored", manual "Testnet restarted",
+  `restart #N`, no duplicate "Testnet online" mid-restart).
 - **Re-verified 2026-12-26 (`.env`):** with a local `.env` (`LOOPHOLE_LLM_API_KEY` + model
   `deepseek-flash`), the binary logs `loaded .env`, `/api/health` reports LLM ready with the model,
   and the Settings page shows the base URL/model with the key masked (`********`) and absent from the

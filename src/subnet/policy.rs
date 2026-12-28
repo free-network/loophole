@@ -2076,6 +2076,7 @@ mod tests {
         for tool in [
             "control.testnet_list",
             "control.testnet_create",
+            "control.testnet_restart",
             "control.asset_register",
             "control.asset_capture_real",
             "control.retest_start",
@@ -2095,7 +2096,12 @@ mod tests {
         }
 
         // Planner may use the new asset/testnet/retest control tools.
-        for tool in ["control.testnet_list", "control.asset_register", "control.skill_resource"] {
+        for tool in [
+            "control.testnet_list",
+            "control.testnet_restart",
+            "control.asset_register",
+            "control.skill_resource",
+        ] {
             assert_eq!(
                 evaluate(&state, &run, AgentRole::Planner, planner, tool, &json!({})).decision,
                 Decision::Allow,
@@ -2218,6 +2224,7 @@ mod tests {
             "tools.testnet_create",
             "tools.testnet_stop",
             "tools.testnet_resize",
+            "tools.testnet_restart",
             "tools.testnet_import",
             "tools.asset_list",
             "tools.asset_register",
@@ -2623,6 +2630,7 @@ mod tests {
             "artifact_create",
             "artifact_version_add",
             "artifact_update",
+            "testnet_restart",
         ] {
             assert_eq!(
                 ev(AgentRole::Planner, planner, &format!("control.{tool}"), json!({})),
@@ -2656,6 +2664,7 @@ mod tests {
             "artifact_create",
             "artifact_version_add",
             "artifact_update",
+            "testnet_restart",
         ] {
             assert_eq!(
                 ev(AgentRole::Worker, worker, &format!("tools.{tool}"), json!({})),
@@ -2678,6 +2687,7 @@ mod tests {
             "artifact_version_add",
             "artifact_update",
             "artifact_materialize",
+            "testnet_restart",
         ] {
             let d = evaluate(&state, &run, AgentRole::Goals, goals, &format!("control.{tool}"), &json!({}));
             assert_eq!(d.decision, Decision::Deny, "goals must be denied control.{tool}");

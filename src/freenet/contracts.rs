@@ -11,7 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,6 +201,10 @@ pub async fn import_instance(
                 .map(|s| (Some(ws::blake3_hex(s)), Some(s.len())))
         })
         .unwrap_or((None, None));
+    let initial_persisted_state = imports
+        .iter()
+        .find_map(|i| i.get.state.clone())
+        .unwrap_or_else(|| init_state.clone());
 
     let per_node: Vec<Value> = imports
         .iter()
@@ -239,7 +243,7 @@ pub async fn import_instance(
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| format!("{} · {}", artifact.name, &inst_id[5..]));
-    let instance = ContractInstance {
+    let mut instance = ContractInstance {
         id: inst_id.clone(),
         artifact_id: artifact.id.clone(),
         testnet_id: testnet_id.to_string(),
@@ -266,6 +270,8 @@ pub async fn import_instance(
             "per_node": per_node,
         }),
     };
+    let persisted_path = write_persisted_instance_state(state, &instance.id, &initial_persisted_state)?;
+    mark_instance_state_persisted(&mut instance, &persisted_path, &initial_persisted_state);
     state.db.save_instance(&instance)?;
 
     // Update NodeInfo.hosted + events for the testnet record.
@@ -324,64 +330,145 @@ pub struct InstanceSnapshot {
     pub wasm: Vec<u8>,
     pub params: Vec<u8>,
     pub state: Vec<u8>,
-    /// `live` when read from an old node, `artifact-default` when no node served it.
+    /// `live` when read from an old node, `persisted` when read from the saved
+    /// state snapshot, `artifact-default` when neither was available.
     pub state_source: String,
     pub fetched_from_node: Option<usize>,
 }
 
-/// Capture the current state of every instance imported on `testnet_id` from the live nodes.
-///
-/// Read-only: connects to the old nodes and GETs each instance, preferring nodes recorded as
-/// hosting it. A stale record that no node serves falls back to the artifact's initial state so
-/// the instance can still be re-materialized after a resize.
-pub async fn snapshot_testnet_instances(
+/// Directory holding persisted on-chain state snapshots of imported instances
+/// (used to re-materialize them after a testnet restart or workbench restart).
+pub fn instance_state_dir(state: &AppState) -> PathBuf {
+    state.config.state_dir().join("testnet-instances")
+}
+
+/// Path of the persisted state snapshot for one `inst_*` record.
+pub fn persisted_instance_state_path(state: &AppState, instance_id: &str) -> PathBuf {
+    instance_state_dir(state).join(format!("{instance_id}.state"))
+}
+
+/// Write an instance's state snapshot atomically and return its path.
+pub fn write_persisted_instance_state(
+    state: &AppState,
+    instance_id: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let dir = instance_state_dir(state);
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("create instance state dir {}", dir.display()))?;
+    let path = persisted_instance_state_path(state, instance_id);
+    let tmp = dir.join(format!(
+        "{instance_id}.{}.state.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, bytes)
+        .with_context(|| format!("write persisted state {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("rename persisted state to {}", path.display()))?;
+    Ok(path)
+}
+
+/// Read the saved state snapshot for an instance, if one was persisted.
+pub fn load_persisted_instance_state(state: &AppState, instance_id: &str) -> Option<Vec<u8>> {
+    std::fs::read(persisted_instance_state_path(state, instance_id)).ok()
+}
+
+/// Remove the persisted state snapshot for an instance (when the instance record is deleted).
+pub fn remove_persisted_instance_state(state: &AppState, instance_id: &str) {
+    let _ = std::fs::remove_file(persisted_instance_state_path(state, instance_id));
+}
+
+fn mark_instance_state_persisted(inst: &mut ContractInstance, path: &Path, bytes: &[u8]) {
+    inst.metadata["persisted_state_at"] = json!(now_iso());
+    inst.metadata["persisted_state_hash"] = json!(ws::blake3_hex(bytes));
+    inst.metadata["persisted_state_len"] = json!(bytes.len());
+    inst.metadata["persisted_state_file"] = json!(path.display().to_string());
+}
+
+async fn collect_testnet_snapshots(
     state: &Arc<AppState>,
     testnet_id: &str,
+    try_live: bool,
 ) -> Result<Vec<InstanceSnapshot>> {
     let testnet = state.require_testnet(testnet_id)?;
     let instances = state.db.list_instances_for_testnet(testnet_id)?;
     let mut snapshots = Vec::with_capacity(instances.len());
-    for inst in instances {
+    for mut inst in instances {
         let artifact = resolve_artifact(state, &inst.artifact_id).with_context(|| {
             format!(
-                "resolve artifact {} for instance {} during resize",
+                "resolve artifact {} for instance {} during testnet snapshot",
                 inst.artifact_id, inst.id
             )
         })?;
         let (wasm, params, initial_state) =
             load_artifact_parts(state, &artifact, Some(&inst.params_hex), None)?;
-        // Prefer nodes recorded as hosting this instance, then any other alive node.
-        let mut order: Vec<&NodeInfo> = testnet.nodes.iter().filter(|n| n.alive).collect();
-        order.sort_by_key(|n| if n.hosted.contains(&inst.id) { 0 } else { 1 });
-        let mut captured: Option<(Vec<u8>, usize)> = None;
+        let persisted = load_persisted_instance_state(state, &inst.id);
+        let mut live_reads: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut persisted_matched_by_live = false;
         let mut failures: Vec<String> = Vec::new();
-        for node in order {
-            match WsClient::connect(&node.ws_url).await {
-                Ok(mut client) => match client.get_by_instance(&inst.instance_id_b58, BIG_TIMEOUT).await {
-                    reply if reply.is_get_ok() => {
-                        if let Some(bytes) = reply.state {
-                            captured = Some((bytes, node.index));
-                            break;
+        if try_live {
+            // Prefer nodes recorded as hosting this instance, then any other alive node.
+            let mut order: Vec<&NodeInfo> = testnet.nodes.iter().filter(|n| n.alive).collect();
+            order.sort_by_key(|n| if n.hosted.contains(&inst.id) { 0 } else { 1 });
+            for node in order {
+                match WsClient::connect(&node.ws_url).await {
+                    Ok(mut client) => match client.get_by_instance(&inst.instance_id_b58, BIG_TIMEOUT).await {
+                        reply if reply.is_get_ok() => {
+                            if let Some(bytes) = reply.state {
+                                let matches_persisted =
+                                    persisted.as_deref() == Some(bytes.as_slice());
+                                live_reads.push((bytes, node.index));
+                                if live_reads.len() == 1 {
+                                    // Normal case: the first replica is authoritative. Only
+                                    // probe further when a persisted snapshot exists and the
+                                    // first replica disagrees with it (e.g. a manual update
+                                    // applied to a different node).
+                                    if persisted.is_none() || matches_persisted {
+                                        break;
+                                    }
+                                } else if matches_persisted {
+                                    persisted_matched_by_live = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            failures.push(format!("node {}: GET ok but returned no state", node.index));
                         }
-                        failures.push(format!("node {}: GET ok but returned no state", node.index));
-                    }
-                    reply => failures.push(format!("node {}: {}", node.index, reply.error_text())),
-                },
-                Err(e) => failures.push(format!("node {}: {e:#}", node.index)),
+                        reply => failures.push(format!("node {}: {}", node.index, reply.error_text())),
+                    },
+                    Err(e) => failures.push(format!("node {}: {e:#}", node.index)),
+                }
             }
         }
-        let (state_bytes, state_source, fetched_from_node) = match captured {
-            Some((bytes, idx)) => (bytes, "live".to_string(), Some(idx)),
-            None => {
-                tracing::warn!(
-                    instance = %inst.id,
-                    testnet = %testnet_id,
-                    errors = %failures.join("; "),
-                    "could not read live state while snapshotting instance; using artifact initial state"
-                );
-                (initial_state, "artifact-default".to_string(), None)
-            }
-        };
+        if !live_reads.is_empty()
+            && persisted_matched_by_live
+            && persisted.as_deref() != live_reads.first().map(|(b, _)| b.as_slice())
+        {
+            tracing::warn!(
+                instance = %inst.id,
+                testnet = %testnet_id,
+                "live replicas of the instance disagree; preferring the persisted snapshot that matches one of them"
+            );
+        }
+        let (state_bytes, state_source, fetched_from_node) = select_snapshot_state(
+            persisted.as_deref(),
+            &live_reads,
+            persisted_matched_by_live,
+            initial_state,
+        );
+        if state_source == "artifact-default" && try_live {
+            tracing::warn!(
+                instance = %inst.id,
+                testnet = %testnet_id,
+                errors = %failures.join("; "),
+                "could not read live state while snapshotting instance; using artifact initial state"
+            );
+        }
+        // Persist the chosen state so a later stop/restart/workbench restart can
+        // re-materialize the instance even after its node processes are gone.
+        let path = write_persisted_instance_state(state, &inst.id, &state_bytes)?;
+        mark_instance_state_persisted(&mut inst, &path, &state_bytes);
+        state.db.save_instance(&inst)?;
         snapshots.push(InstanceSnapshot {
             id: inst.id,
             name: inst.name,
@@ -397,6 +484,59 @@ pub async fn snapshot_testnet_instances(
     Ok(snapshots)
 }
 
+/// Choose the state bytes used to re-materialize one instance.
+///
+/// Live replicas are normally authoritative, but a manual update can be applied to
+/// one node only: `manual_update` persists the mutated state, so when the first live
+/// replica disagrees with a persisted snapshot that matches another live replica we
+/// prefer the persisted snapshot. That converges every node to the updated state on
+/// the next resize/restart instead of silently losing the manual update. When no live
+/// replica matches the persisted snapshot (external state change), the live replica
+/// wins; when no live node answers, persisted state (then artifact default) is used.
+fn select_snapshot_state(
+    persisted: Option<&[u8]>,
+    live_reads: &[(Vec<u8>, usize)],
+    persisted_matched_by_live: bool,
+    initial_state: Vec<u8>,
+) -> (Vec<u8>, String, Option<usize>) {
+    if let Some((first_bytes, first_idx)) = live_reads.first() {
+        if persisted_matched_by_live && persisted != Some(first_bytes.as_slice()) {
+            if let Some(disk) = persisted {
+                return (disk.to_vec(), "persisted".to_string(), None);
+            }
+        }
+        return (first_bytes.clone(), "live".to_string(), Some(*first_idx));
+    }
+    match persisted {
+        Some(disk) => (disk.to_vec(), "persisted".to_string(), None),
+        None => (initial_state, "artifact-default".to_string(), None),
+    }
+}
+
+/// Capture the current state of every instance imported on `testnet_id` from the live nodes.
+///
+/// Read-only: connects to the old nodes and GETs each instance, preferring nodes recorded as
+/// hosting it. A stale record that no node serves falls back to the persisted state snapshot (or
+/// the artifact's initial state) so the instance can still be re-materialized after a resize.
+/// If the first live replica disagrees with the persisted snapshot and another live replica
+/// matches it (e.g. a manual update was applied to that node), the persisted snapshot wins.
+pub async fn snapshot_testnet_instances(
+    state: &Arc<AppState>,
+    testnet_id: &str,
+) -> Result<Vec<InstanceSnapshot>> {
+    collect_testnet_snapshots(state, testnet_id, true).await
+}
+
+/// Snapshots for restarting a testnet without live nodes: read each imported
+/// instance's persisted state (falling back to the artifact initial state).
+/// Does not try to connect to dead/legacy node addresses.
+pub async fn persisted_testnet_instances(
+    state: &Arc<AppState>,
+    testnet_id: &str,
+) -> Result<Vec<InstanceSnapshot>> {
+    collect_testnet_snapshots(state, testnet_id, false).await
+}
+
 /// Re-materialize snapshotted instances onto a freshly built testnet.
 ///
 /// Each snapshot is PUT with its captured state on every new node and verified with a GET;
@@ -407,6 +547,33 @@ pub async fn rematerialize_instances(
     testnet: &Testnet,
     snapshots: Vec<InstanceSnapshot>,
 ) -> Result<Vec<Value>> {
+    rematerialize_instances_for(state, testnet, snapshots, "resize").await
+}
+
+/// Like [`rematerialize_instances`], recording metadata under `{action}_*`
+/// (`resize` for a resize, `restart` for a restart) and clearing the matching
+/// prior error key on success.
+pub async fn rematerialize_instances_for(
+    state: &Arc<AppState>,
+    testnet: &Testnet,
+    snapshots: Vec<InstanceSnapshot>,
+    action: &str,
+) -> Result<Vec<Value>> {
+    let (at_key, source_key, from_key, error_key) = if action == "restart" {
+        (
+            "restarted_at",
+            "restart_state_source",
+            "restart_state_from_node",
+            "restart_error",
+        )
+    } else {
+        (
+            "resized_at",
+            "resize_state_source",
+            "resize_state_from_node",
+            "resize_error",
+        )
+    };
     let mut summary: Vec<Value> = Vec::new();
     let mut imported_by_node: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for snap in snapshots {
@@ -472,10 +639,10 @@ pub async fn rematerialize_instances(
         let ok = !imported_nodes.is_empty();
         let all_nodes_hosted = hosted_nodes.len() == testnet.nodes.len() && !testnet.nodes.is_empty();
         if let Some(mut inst) = state.db.get_instance(&snap.id)? {
-            inst.metadata["resized_at"] = json!(now_iso());
-            inst.metadata["resize_state_source"] = json!(snap.state_source);
+            inst.metadata[at_key] = json!(now_iso());
+            inst.metadata[source_key] = json!(snap.state_source);
             if let Some(idx) = snap.fetched_from_node {
-                inst.metadata["resize_state_from_node"] = json!(idx);
+                inst.metadata[from_key] = json!(idx);
             }
             inst.metadata["per_node"] = json!(per_node);
             if ok {
@@ -485,7 +652,7 @@ pub async fn rematerialize_instances(
                 inst.metadata["hosted_nodes"] = json!(hosted_nodes);
                 inst.metadata["imported_nodes"] = json!(imported_nodes);
                 if let Some(meta) = inst.metadata.as_object_mut() {
-                    meta.remove("resize_error");
+                    meta.remove(error_key);
                 }
                 for idx in &hosted_nodes {
                     imported_by_node.entry(*idx).or_default().push(inst.id.clone());
@@ -506,7 +673,7 @@ pub async fn rematerialize_instances(
                 // Nothing could be imported on the new nodes: reflect reality and keep the
                 // failure detail on the instance for diagnostics.
                 inst.imported_nodes = Vec::new();
-                inst.metadata["resize_error"] = json!(failures.join("; "));
+                inst.metadata[error_key] = json!(failures.join("; "));
                 state.db.save_instance(&inst)?;
             }
         }
@@ -632,6 +799,16 @@ pub async fn manual_update(
             out["state_hash"] = json!(ws::blake3_hex(&bytes));
             out["state_len"] = json!(bytes.len());
             out["summary_hex"] = json!(reply.summary.as_ref().map(hex::encode));
+            // Keep the durable state snapshot in sync with the mutated node state
+            // so a later testnet/workbench restart restores it.
+            if let Ok(path) = write_persisted_instance_state(state, instance_id, &bytes) {
+                if let Ok(Some(mut saved)) = state.db.get_instance(instance_id) {
+                    saved.state_hash = Some(ws::blake3_hex(&bytes));
+                    saved.state_len = Some(bytes.len());
+                    mark_instance_state_persisted(&mut saved, &path, &bytes);
+                    let _ = state.db.save_instance(&saved);
+                }
+            }
         }
     }
     Ok(out)
@@ -763,4 +940,44 @@ pub async fn get_state_bytes(ws_url: &str, instance_b58: &str, timeout: Duration
 pub fn unique_suffix(prefix: &str) -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}{}", &raw[..10])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_state_selection_prefers_persisted_after_single_node_manual_update() {
+        let persisted = b"new".to_vec();
+        let old = (b"old".to_vec(), 0usize);
+        let new = (b"new".to_vec(), 1usize);
+        let init = b"init".to_vec();
+
+        // First live replica disagrees with persisted; another live replica matches it.
+        let (state, source, from) =
+            select_snapshot_state(Some(&persisted), &[old.clone(), new], true, init.clone());
+        assert_eq!(state, persisted);
+        assert_eq!(source, "persisted");
+        assert_eq!(from, None);
+
+        // No live replica matches persisted (external divergence): first live replica wins.
+        let (state, source, from) =
+            select_snapshot_state(Some(&persisted), &[old.clone()], false, init.clone());
+        assert_eq!(state, old.0);
+        assert_eq!(source, "live");
+        assert_eq!(from, Some(0));
+
+        // Normal case: the first live replica matches persisted; report it as live.
+        let (state, source, from) =
+            select_snapshot_state(Some(&persisted), &[(b"new".to_vec(), 0)], false, init.clone());
+        assert_eq!(state, persisted);
+        assert_eq!(source, "live");
+        assert_eq!(from, Some(0));
+
+        // No live nodes: persisted snapshot, then artifact default.
+        let (state, source, from) = select_snapshot_state(Some(&persisted), &[], false, init.clone());
+        assert_eq!((state, source, from), (persisted, "persisted".to_string(), None));
+        let (state, source, from) = select_snapshot_state(None, &[], false, init.clone());
+        assert_eq!((state, source, from), (init, "artifact-default".to_string(), None));
+    }
 }

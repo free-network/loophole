@@ -43,7 +43,7 @@ autonomous agents can also author new skills at runtime with `skill_create`/`ski
 | `freenet-host-trust` | host | FDA-H-01..H-09 (advisories, catalog-only) | Host write state machine, first-install asymmetry, StateAndDelta drop, coalescing, dedup/anti-entropy, update_validates, related state, init queue, ordering, web boundary. Documented as versioned advisories in `docs/ADVISORIES.md`; not executable findings. |
 | `freenet-contract-recon` | recon | FDA-N-01/N-03/N-04/N-05 | Contract identification, thread merge parity, update-seq control, blob immutability, web signature/version controls. |
 | `contract-reverse-engineering` | recon | — (`vector_ids: []`) | Generic Freenet contract reverse method for `loophole-reverse`: WASM inspection, host/stdlib/crate sources, reconstruct state/validate/update/signatures, lab probes, asset registration, read-only real capture, facts/oracle, retest fixtures. |
-| `freenet-testnet-harness` | workflow | — | Start/verify/import/stop isolated multi-node testnets; resize a running network after creation (gateways/peers, instance state preserved); disk and port hygiene; never 7509. |
+| `freenet-testnet-harness` | workflow | — | Start/verify/import/stop/restart isolated multi-node testnets; testnets and imported instance state persist across workbench restarts (auto-restore on boot, `serve --testnet` reuses `primary`); unique names (trimmed/case-insensitive, explicit duplicates rejected, auto names suffixed); resize a running network after creation (gateways/peers, instance state preserved); disk and port hygiene; never 7509. |
 | `freenet-contract-state-engineering` | workflow | — | Params/key derivations, canonical CBOR/JSON layouts, post ids, signatures, PoW, harnesses and manual updates. |
 | `freenet-vector-catalog` | workflow | — | Catalog map (30 vectors, 21 executable), classes/flags, coverage audit, how to add/change vectors and skills. |
 | `loophole-pipeline-usage` | workflow | — | Runs, intents, agents, events, deterministic/LLM planning, pause/resume/cancel/fork, budgets, reports. |
@@ -328,7 +328,10 @@ curl -s http://127.0.0.1:8787/api/skills/calliope-thread-cap-eviction | jq '{nam
   `/workspace/testnet.json`); `testnet_create` creates additional isolated lab testnets for
   `testnet_import`/`asset_import`/`testnet_smoke`/`testnet_logs` and retest fixtures, not new sandbox
   targets. The clean-room retester's run target is set to the prepared retest testnet/instance, so
-  `retest_context` reports the reachable target.
+  `retest_context` reports the reachable target. `testnet_stop` keeps the lab testnet record as
+  stopped (restartable); `testnet_restart` re-provisions it under the same id/name, restoring
+  imported instances from live state (running) or persisted state snapshots/artifact defaults
+  (stopped/failed); a restarted testnet keeps its id/name, so run pins and instances stay valid.
 - **Calliope web fixture:** `assets/states/calliope_web.params` was corrected (commit `668f5eb`) from the
   probe key `a10b01cf…` to the verified real key `ba30a13e…`; the bundle copy matches. The host-only
   `target-contract/web_pub_params.bin` still holds the stale probe key — don't use it. `preset-calliope-web`

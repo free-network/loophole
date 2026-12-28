@@ -155,7 +155,7 @@ fn seed_testnet_and_instance(state: &AppState, net_id: &str, inst_id: &str) {
         .db
         .save_testnet(&Testnet {
             id: net_id.into(),
-            name: "testnet".into(),
+            name: format!("testnet-{net_id}"),
             status: TestnetStatus::Running,
             gateways: 1,
             peers: 1,

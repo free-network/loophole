@@ -89,8 +89,9 @@ Workbench path (catalog vector, `implemented: true`):
 
 ```bash
 BASE=http://127.0.0.1:8787
-curl -s -X POST $BASE/api/testnets -H 'content-type: application/json' -d '{"name":"radica","gateways":1,"peers":2}' | jq -r .id
-TN=$(curl -s $BASE/api/testnets | jq -r '.[]|select(.status=="running")|.id'|head -1)
+# Testnet names are unique (trimmed, case-insensitive); omit "name" for a fresh lab-<6hex>,
+# or pass a unique name. Poll GET /api/testnets/$TN until status=="running" before running the vector.
+TN=$(curl -s -X POST $BASE/api/testnets -H 'content-type: application/json' -d '{"gateways":1,"peers":2}' | jq -r .id)
 curl -s -X POST $BASE/api/vectors/radica.handle-backdate/run \
   -H 'content-type: application/json' -d '{"testnet_id":"'"$TN"'"}' | jq
 # CLI: freenet-loophole vector run radica.handle-backdate

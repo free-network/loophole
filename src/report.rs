@@ -1564,6 +1564,8 @@ mod tests {
                 alive: true,
                 hosted: vec![],
             }],
+            restart_count: 0,
+            last_restarted_at: None,
         };
         let instance = ContractInstance {
             id: "inst_test".into(),

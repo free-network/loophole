@@ -13,7 +13,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -81,6 +81,8 @@ pub fn router(state: App) -> Router {
         // --- testnets
         .route("/api/testnets", get(list_testnets).post(start_testnet))
         .route("/api/testnets/{id}", get(get_testnet).delete(delete_testnet).patch(resize_testnet))
+        .route("/api/testnets/{id}/stop", post(stop_testnet))
+        .route("/api/testnets/{id}/restart", post(restart_testnet))
         .route("/api/testnets/{id}/resize", post(resize_testnet))
         .route("/api/testnets/{id}/logs", get(node_logs))
         .route("/api/testnets/{id}/smoke", post(smoke_test))
@@ -571,24 +573,54 @@ async fn sse_events(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();
     let filter = q.get("run_id").cloned().filter(|s| !s.is_empty());
-    let stream = futures::stream::unfold((rx, filter), |(mut rx, filter)| async move {
+    let mut shutdown_rx = state.shutdown.subscribe();
+    // Replay in-flight restart notices to clients that connect mid-restart (e.g. while a
+    // persisted testnet is being restored in the background after a workbench restart).
+    // Without this the original `restarting` event is missed because it was emitted before
+    // the client connected, so the generic `running` event raises a competing toast.
+    let replay: Vec<ServerEvent> = {
+        let map = state.restarting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<ServerEvent> = map.values().cloned().collect();
+        items.sort_by_key(|e| e.seq);
+        items
+    };
+    let replay_events: Vec<Result<Event, Infallible>> = replay
+        .into_iter()
+        .filter(|ev| match &filter {
+            Some(f) => ev.run_id.as_deref() == Some(f.as_str()),
+            None => true,
+        })
+        .map(|ev| {
+            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+            Ok(Event::default().event(ev.kind).data(data))
+        })
+        .collect();
+    let live = futures::stream::unfold((rx, filter, shutdown_rx), |(mut rx, filter, mut shutdown_rx)| async move {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Some(f) = &filter {
-                        if ev.run_id.as_deref() != Some(f.as_str()) {
-                            continue;
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => return None,
+                msg = rx.recv() => match msg {
+                    Ok(ev) => {
+                        if let Some(f) = &filter {
+                            if ev.run_id.as_deref() != Some(f.as_str()) {
+                                continue;
+                            }
                         }
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        let sse = Event::default().event(ev.kind.clone()).data(data);
+                        return Some((Ok::<_, Infallible>(sse), (rx, filter, shutdown_rx)));
                     }
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    let sse = Event::default().event(ev.kind.clone()).data(data);
-                    return Some((Ok::<_, Infallible>(sse), (rx, filter)));
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
+    let stream = futures::stream::iter(replay_events).chain(live);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }
 
@@ -606,10 +638,33 @@ async fn start_testnet(
 ) -> Result<Json<Testnet>, ApiError> {
     // Errors before the background build starts are request/validation problems (e.g. a
     // multi-gateway network with no peer to connect the gateways).
+    // Testnet names are unique across all records; check before spawning so a duplicate
+    // returns 409 with the existing record id.
+    if let Err(e) = freenet::testnet::resolve_new_testnet_name(&state, req.name.as_deref()) {
+        return Err(match e {
+            freenet::testnet::TestnetNameError::Duplicate(m) => ApiError {
+                status: StatusCode::CONFLICT,
+                message: m,
+            },
+            freenet::testnet::TestnetNameError::Invalid(m) => ApiError::bad(m),
+        });
+    }
     freenet::start_testnet(&state, req)
         .await
         .map(Json)
-        .map_err(|e| ApiError::bad(format!("{e:#}")))
+        .map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("already in use by testnet")
+                || msg.contains("UNIQUE constraint failed: testnets.name")
+            {
+                ApiError {
+                    status: StatusCode::CONFLICT,
+                    message: msg,
+                }
+            } else {
+                ApiError::bad(msg)
+            }
+        })
 }
 
 async fn get_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Testnet>, ApiError> {
@@ -629,24 +684,70 @@ async fn resize_testnet(
 ) -> Result<Json<Testnet>, ApiError> {
     match freenet::resize_testnet(&state, &id, req).await {
         Ok(t) => Ok(Json(t)),
-        Err(e) => Err(match e {
-            freenet::testnet::ResizeError::NotFound(id) => {
-                ApiError::not_found(format!("unknown testnet {id}"))
+        Err(e) => Err(testnet_lifecycle_error(e)),
+    }
+}
+
+fn testnet_lifecycle_error(e: freenet::testnet::ResizeError) -> ApiError {
+    match e {
+        freenet::testnet::ResizeError::NotFound(id) => {
+            ApiError::not_found(format!("unknown testnet {id}"))
+        }
+        freenet::testnet::ResizeError::Invalid(m) => ApiError::bad(m),
+        freenet::testnet::ResizeError::Conflict(m) => ApiError {
+            status: StatusCode::CONFLICT,
+            message: m,
+        },
+        freenet::testnet::ResizeError::Internal(e) => ApiError::from(e),
+    }
+}
+
+/// Stop a testnet's node processes but keep its record (status `stopped`), so it
+/// can be restarted later with `POST /api/testnets/:id/restart`.
+async fn stop_testnet(
+    State(state): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Testnet>, ApiError> {
+    if state.db.get_testnet(&id)?.is_none() {
+        return Err(ApiError::not_found(format!("unknown testnet {id}")));
+    }
+    match freenet::stop_testnet(&state, &id).await {
+        Ok(()) => {}
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("being re-provisioned") {
+                return Err(ApiError {
+                    status: StatusCode::CONFLICT,
+                    message: msg,
+                });
             }
-            freenet::testnet::ResizeError::Invalid(m) => ApiError::bad(m),
-            freenet::testnet::ResizeError::Conflict(m) => ApiError {
-                status: StatusCode::CONFLICT,
-                message: m,
-            },
-            freenet::testnet::ResizeError::Internal(e) => ApiError::from(e),
-        }),
+            return Err(ApiError::bad(msg));
+        }
+    }
+    state
+        .db
+        .get_testnet(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("unknown testnet {id}")))
+}
+
+/// Restart a persisted testnet under the same id/name: stop live nodes, re-provision
+/// nodes and re-materialize imported instances from live/persisted state.
+async fn restart_testnet(
+    State(state): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Testnet>, ApiError> {
+    match freenet::restart_testnet(&state, &id).await {
+        Ok(t) => Ok(Json(t)),
+        Err(e) => Err(testnet_lifecycle_error(e)),
     }
 }
 
 async fn delete_testnet(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    freenet::stop_testnet(&state, &id).await?;
-    state.db.delete_testnet(&id)?;
-    Ok(Json(json!({ "ok": true, "stopped": true })))
+    match freenet::testnet::delete_testnet(&state, &id).await {
+        Ok(()) => Ok(Json(json!({ "ok": true, "stopped": true }))),
+        Err(e) => Err(testnet_lifecycle_error(e)),
+    }
 }
 
 async fn node_logs(
@@ -724,6 +825,7 @@ async fn get_instance(State(state): State<App>, Path(id): Path<String>) -> Resul
 
 async fn delete_instance(State(state): State<App>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     state.db.delete_instance(&id)?;
+    crate::freenet::contracts::remove_persisted_instance_state(&state, &id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1753,9 +1855,9 @@ struct RetargetRunRequest {
 
 /// `POST /api/runs/:id/retarget {testnet_id}` — re-pin an active run to a running lab testnet.
 ///
-/// Operator recovery for the "pinned target testnet is dead" blocker: after a workbench restart
-/// replaces the primary testnet, runs pinned to the old (now stopped) testnet cannot run vectors
-/// or sandbox relays against it. Re-pinning makes the run's sandbox relay, `/workspace/testnet.json`
+/// Operator recovery for the "pinned target testnet is dead" blocker: when the run's pinned
+/// testnet is stopped/failed/removed (or failed to restore), the run cannot run vectors or
+/// sandbox relays against it. Re-pinning makes the run's sandbox relay, `/workspace/testnet.json`
 /// and `vector_run` use the chosen running testnet; contracts/instances deployed only on the old
 /// testnet are NOT moved — re-provision target assets/instances on the new testnet (`asset_import`)
 /// first. A target instance that belongs to another testnet is cleared.
@@ -2171,6 +2273,10 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
     println!("  UI:  http://{local}/");
     println!("  API: http://{local}/api/health");
     println!("  MCP: http://{local}/mcp");
+    // Testnet persistence: re-provision testnets that were running/starting before
+    // this workbench process started (in the background; records become `starting`).
+    // A testnet already started by `serve --testnet` is live here and skipped.
+    crate::freenet::testnet::restore_persisted_testnets(&state).await;
     // Start the managed subagent-net sidecar (hub+node) only after this server is
     // accepting requests: the node's control/tools MCP servers immediately call
     // `/api/agent/tools` during startup, so starting earlier makes them fail to load
@@ -2197,8 +2303,9 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
             crate::subnet::ensure_started(&boot_state).await;
         });
     }
+    let shutdown_state = state.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             #[cfg(unix)]
             {
                 use tokio::signal::unix::{signal, SignalKind};
@@ -2218,6 +2325,28 @@ pub async fn serve(state: App, addr: &str) -> anyhow::Result<()> {
                 let _ = tokio::signal::ctrl_c().await;
             }
             println!("\nshutting down…");
+            // Persist live testnet instance state before the node processes stop;
+            // statuses stay `running` so the next boot restores the testnets under
+            // the same ids/names. Bound the snapshot wait so an unresponsive node cannot
+            // block shutdown forever; earlier persisted snapshots remain as a fallback.
+            let persist_timeout = std::time::Duration::from_secs(
+                shutdown_state.config.testnet_timeout_secs.max(30) + 30,
+            );
+            match tokio::time::timeout(
+                persist_timeout,
+                crate::freenet::testnet::persist_live_testnets(&shutdown_state),
+            )
+            .await
+            {
+                Ok(n) => tracing::info!(testnets = n, "persisted live testnet state before shutdown"),
+                Err(_) => tracing::warn!(
+                    timeout_secs = persist_timeout.as_secs(),
+                    "timed out persisting live testnet state before shutdown; last persisted snapshots remain"
+                ),
+            }
+            // End long-lived SSE streams (UI event feed, browser stream) so axum can drain
+            // and the workbench exits instead of waiting for open browser tabs.
+            let _ = shutdown_state.shutdown.send(true);
         })
         .await?;
     Ok(())
@@ -2842,6 +2971,138 @@ mod tests {
         assert_eq!(err.status, StatusCode::NOT_FOUND);
         assert!(err.message.contains("nope") && err.message.contains("also_missing"), "{}", err.message);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn testnet_name_uniqueness_restart_and_stop_endpoints() {
+        let (state, dir) = temp_state("tn-lifecycle");
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: "tn_primary".into(),
+                name: "primary".into(),
+                status: TestnetStatus::Stopped,
+                gateways: 1,
+                peers: 2,
+                binary: "freenet".into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Duplicate names (trimmed, case-insensitive) are 409 with the existing id.
+        let err = start_testnet(
+            State(state.clone()),
+            Json(StartTestnetRequest {
+                name: Some("  PRIMARY  ".into()),
+                gateways: Some(1),
+                peers: Some(2),
+                binary: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(err.message.contains("already in use by testnet tn_primary"), "{}", err.message);
+        assert!(err.message.contains("names must be unique"), "{}", err.message);
+
+        // Invalid names are 400 and nothing is persisted.
+        let long = "x".repeat(81);
+        for bad in ["bad\nname", long.as_str()] {
+            let err = start_testnet(
+                State(state.clone()),
+                Json(StartTestnetRequest {
+                    name: Some(bad.into()),
+                    gateways: Some(1),
+                    peers: Some(2),
+                    binary: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad:?}: {}", err.message);
+            assert!(err.message.contains("testnet name"), "{bad:?}: {}", err.message);
+        }
+        assert_eq!(state.db.list_testnets().unwrap().len(), 1);
+
+        // Restart unknown -> 404; restart a starting record -> 409 before provisioning.
+        let err = restart_testnet(State(state.clone()), Path("tn_missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND, "{}", err.message);
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: "tn_starting".into(),
+                name: "starting-lab".into(),
+                status: TestnetStatus::Starting,
+                gateways: 1,
+                peers: 2,
+                binary: "freenet".into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+        let err = restart_testnet(State(state.clone()), Path("tn_starting".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT, "{}", err.message);
+        assert!(err.message.contains("still starting"), "{}", err.message);
+
+        // Stop keeps the record (status stopped, restartable) instead of deleting it.
+        let stopped = stop_testnet(State(state.clone()), Path("tn_starting".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(stopped.id, "tn_starting");
+        assert_eq!(stopped.status, TestnetStatus::Stopped);
+        assert!(state.db.get_testnet("tn_starting").unwrap().is_some());
+        // Stop unknown -> 404.
+        let err = stop_testnet(State(state.clone()), Path("tn_missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        // Delete unknown -> 404; delete a persisted stopped record -> hard delete.
+        let err = delete_testnet(State(state.clone()), Path("tn_missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        state
+            .db
+            .save_testnet(&Testnet {
+                id: "tn_delete_me".into(),
+                name: "delete-me".into(),
+                status: TestnetStatus::Stopped,
+                gateways: 1,
+                peers: 2,
+                binary: "freenet".into(),
+                created_at: now_iso(),
+                ..Default::default()
+            })
+            .unwrap();
+        let deleted = delete_testnet(State(state.clone()), Path("tn_delete_me".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(deleted["ok"], json!(true));
+        assert!(state.db.get_testnet("tn_delete_me").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_instance_removes_persisted_state_snapshot() {
+        let (state, dir) = temp_state("instance-delete");
+        let path = crate::freenet::contracts::persisted_instance_state_path(&state, "inst_delete_me");
+        crate::freenet::contracts::write_persisted_instance_state(&state, "inst_delete_me", b"state")
+            .unwrap();
+        assert!(path.exists(), "snapshot file written");
+
+        delete_instance(State(state.clone()), Path("inst_delete_me".into()))
+            .await
+            .unwrap();
+        assert!(!path.exists(), "snapshot file removed with the instance record");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

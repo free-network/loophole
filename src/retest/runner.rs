@@ -1148,6 +1148,11 @@ async fn prepare_lab_target(
 ) -> Result<PreparedLabTarget> {
     let label = retest_label(finding, retest);
     let explicit_testnet = trim_opt(req.testnet_id.as_deref());
+    let fresh_testnet_name = if explicit_testnet.is_none() {
+        Some(crate::freenet::testnet::unique_testnet_name(state, &label)?)
+    } else {
+        None
+    };
     let import_req = ImportToTestnetRequest {
         asset_id: target.asset.as_ref().map(|a| a.id.clone()),
         version_id: target.version.as_ref().map(|v| v.id.clone()),
@@ -1158,7 +1163,7 @@ async fn prepare_lab_target(
         name: Some(label.clone()),
         all_nodes: Some(true),
         create_testnet: Some(explicit_testnet.is_none()),
-        testnet_name: Some(label),
+        testnet_name: fresh_testnet_name,
         gateways: None,
         peers: None,
     };

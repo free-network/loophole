@@ -1,11 +1,11 @@
 ---
 name: freetunes-target-playbook
-description: "Load when auditing/exploiting or re-testing scobru/freetunes (Freenet comments/labels/directory/reports contracts): repo map + WASM hashes, proven oracle vectors FT-01..FT-04 (bundled resources), how to run them, the ante proof format for reports, and the pitfalls that previously buried good findings (missing /vector WASM, stopped target testnet, aborted verdicts)."
+description: "Load when auditing/exploiting or re-testing scobru/freetunes (Freenet comments/labels/directory/reports contracts): repo map + WASM hashes, proven oracle vectors FT-01..FT-04 (bundled resources), how to run them, the ante proof format for reports, and the pitfalls that previously buried good findings (missing /vector WASM, stopped target testnet — persisted testnets auto-restore/restart, aborted verdicts)."
 category: workflow
 tags: [freetunes, freenet, target-playbook, oracle-vectors, ft01, ft02, ft03, ft04, authorization, availability, ante, whoiam]
 vector_ids: []
-version: "1.0.0"
-updated_at: 2026-12-27
+version: "1.1.0"
+updated_at: 2026-12-28
 ---
 
 # Freetunes (https://github.com/scobru/freetunes) target playbook
@@ -16,7 +16,7 @@ instead of re-authoring or re-deriving them.
 
 ## Proven findings & oracle vectors (all confirmed, high/high)
 
-| Finding | Vector id | Code | Oracle artifact | Proof (2026-12-27, primary tn_0d0d87b70f39) |
+| Finding | Vector id | Code | Oracle artifact | Proof (2026-12-27, testnet tn_0d0d87b70f39, now named `primary-0d0d87b70f39` after the unique-name migration) |
 |---|---|---|---|---|
 | FT-01 comments: `ts=u64::MAX` flood evicts all honest comments and owner removals (state freeze) | `custom.ft01-comments-evict` | `FT-01` | `data/vectors/custom.ft01-comments-evict/` (`attack.py` + `comments.wasm` resource; script can also fetch comments.wasm from the chunk contract) | confirmed findings `finding_8665d7dc3a60` (autonomous run `run_d85d4081b3ec`) and `finding_12ee8887302a` (single-vector run `run_75c47ff89232`) |
 | FT-02 labels: permanent label-name squatting — any self-minted persona takes a name forever; the real owner's later claim is ignored at any ts | `custom.ft02-labels-squat` | `FT-02` | `data/vectors/custom.ft02-labels-squat/` (`attack.py` + `labels.wasm` resource) | confirmed finding `FT-02` (run `run_504d46b65ee6`, ~7 s; gateway+peer readback, negative controls) |
@@ -42,9 +42,14 @@ prove them. `asset_id`/`version_id` only link the confirmed finding to the catal
   `{run, result, findings, facts}` (synchronous; e.g. FT-02 ~7 s, FT-03 ~25 s, FT-04 ~20-30 s
   wall). `proven=true` creates the confirmed finding with the vector's code; the Findings page
   then shows FT-01..FT-04.
-- Need a fresh run target? `POST /api/runs/:id/retarget {"testnet_id":"<running tn>"}` re-pins an
-  active run when its pinned testnet is stopped (e.g. after a workbench restart replaced the
-  primary). Re-import target assets/instances on the new testnet if an oracle needs them — these
+- Need a fresh run target? Persisted running testnets are re-provisioned automatically after a
+  workbench restart under the same id/name (and `serve --testnet` reuses/restarts the persisted
+  `primary`), so the run's pinned target normally comes back by itself. If it was explicitly
+  stopped, removed or failed to restore, restart it under the same id/name with
+  `POST /api/testnets/:id/restart` (`testnet_restart {testnet_id}`, or the UI **Restart** button;
+  imported instances are restored from state snapshots/artifact defaults), or re-pin the active
+  run to another running testnet with `POST /api/runs/:id/retarget {"testnet_id":"<running tn>"}`.
+  Re-import target assets/instances on a different testnet if an oracle needs them — these
   vectors do **not** (they PUT their own WASM), but `asset_link_finding`/`asset_import` still make
   the asset pages/retests useful.
 
@@ -84,11 +89,15 @@ All four contracts are built from `ui/src/{comments,labels,directory,reports}.wa
    were recorded as `proven=false` (hidden as "no finding"). All FT vectors now bundle their
    contract WASM (`comments.wasm`, `labels.wasm`, `directory.wasm`, `reports.wasm`) as `/vector`
    resources; `vector_validate` warns about `/workspace/...` paths and unbundled `.wasm` names.
-2. **Stopped target testnet.** After a workbench restart the old primary testnet is stopped; every
-   oracle then fails (`target testnet … is not running` / WS handshake errors). That is an
-   **infrastructure blocker, not a negative result**: run the oracle against a running testnet
-   (`POST /api/vectors/:id/run {"testnet_id": …}` or operator re-pin), record the blocker + resume
-   steps, and never abandon the goal as "not vulnerable".
+2. **Stopped target testnet.** Persisted running testnets are auto-restored on workbench boot under
+   the same id/name, so the old primary normally comes back on its own; a testnet that was
+   explicitly stopped (`testnet_stop` / `POST /api/testnets/:id/stop`) or failed stays down, and
+   every oracle then fails (`target testnet … is not running` / WS handshake errors). That is an
+   **infrastructure blocker, not a negative result**: bring the same testnet back with
+   `testnet_restart {testnet_id}` / `POST /api/testnets/:id/restart` (or the UI **Restart** button;
+   imported instances are restored from state snapshots/artifact defaults), or run the oracle
+   against another running testnet (`POST /api/vectors/:id/run {"testnet_id": …}` or operator
+   re-pin); record the blocker + resume steps, and never abandon the goal as "not vulnerable".
 3. **Aborted oracle recorded as `proven=false`.** An oracle that could not run must set
    `"aborted": true` (or `"error"`; legacy `"oracle aborted: …"` / traceback summaries are also
    detected) so the workbench fails the run and returns an error instead of a silent `proven=false`.

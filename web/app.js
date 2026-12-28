@@ -429,7 +429,7 @@ const state = {
   token: 0,
   cleanup: [],
   pageEventHandler: null,
-  sse: { connected: false, status: 'connecting', lastAt: null, seq: 0, notified: new Set() },
+  sse: { connected: false, status: 'connecting', lastAt: null, seq: 0, notified: new Set(), restarting: new Set() },
   feed: [],
   feedKeys: new Set(),
   shell: { health: null, testnets: [], counts: null, loadedAt: 0 },
@@ -3372,10 +3372,15 @@ function eventPresentation(ev) {
   if (kind === 'testnet') {
     const t = asObject(d.testnet || d);
     const action = String(d.action || t.status || 'updated');
+    const automatic = d.automatic === true;
+    const instN = Array.isArray(d.instances) ? d.instances.length : (typeof d.instances === 'number' ? d.instances : null);
+    const nodeN = safeArray(t.nodes).length || (d.alive_nodes != null ? Number(d.alive_nodes) : 0);
     let text;
     if (action === 'running') text = `${t.name || t.id || 'testnet'} — running${d.alive_nodes != null ? ` · ${d.alive_nodes} node(s) alive` : ''}`;
     else if (action === 'resizing') text = `${t.name || t.id || 'testnet'} — resizing from ${asObject(d.from).gateways ?? '?'} gateway(s) / ${asObject(d.from).peers ?? '?'} peer(s) to ${asObject(d.to).gateways ?? t.gateways} / ${asObject(d.to).peers ?? t.peers}`;
     else if (action === 'resized') text = `${t.name || t.id || 'testnet'} — resized to ${t.gateways} gateway(s) / ${t.peers} peer(s)`;
+    else if (action === 'restarting') text = `${t.name || t.id || 'testnet'} — restarting${automatic ? ' · automatic restore after workbench restart' : ' · re-provisioning nodes'}${instN ? ` · ${instN} instance(s)` : ''}`;
+    else if (action === 'restarted') text = `${t.name || t.id || 'testnet'} — restarted${automatic ? ' · automatic restore' : ''}${nodeN ? ` · ${nodeN} node(s) ready` : ''}${instN != null ? ` · ${instN} instance(s) re-materialized` : ''}${d.all_instances_hosted === false ? ' · some instances not hosted on all nodes' : ''}${Number(t.restart_count) ? ` · restart #${Number(t.restart_count)}` : ''}`;
     else if (action === 'failed') text = `${t.name || t.id || 'testnet'} — failed${t.error ? ': ' + String(t.error).slice(0, 90) : ''}`;
     else if (action === 'instance_imported') text = `${t.name || t.id || 'testnet'} — instance imported${d.instance && d.instance.name ? ': ' + d.instance.name : ''}`;
     else text = `${t.name || t.id || 'testnet'} — ${action}`;
@@ -3485,6 +3490,9 @@ function connectSSE() {
     state.sse.connected = true;
     state.sse.status = 'live';
     state.sse.lastAt = Date.now();
+    // Recompute in-flight restores from the server's replay after a reconnect; otherwise
+    // a `restarted` event missed while disconnected would keep suppressing "online" toasts.
+    state.sse.restarting = new Set();
     updateSseUi();
   };
   es.onerror = () => {
@@ -3562,11 +3570,18 @@ function maybeToastForEvent(ev) {
     const d = asObject(ev.data);
     const t = asObject(d.testnet || d);
     const tid = t.id || ev.run_id;
-    const status = t.status || d.action;
+    const action = String(d.action || '');
+    const status = t.status || action;
     if (!tid || !status) return;
-    // `resized` shares status=running with the generic `running` event; give it its own key so
-    // the resize toast is not swallowed by the already-notified running event.
-    const actionTag = d.action === 'resized' || d.action === 'resizing' ? `:${d.action}` : '';
+    const automatic = d.automatic === true;
+    const instN = Array.isArray(d.instances) ? d.instances.length : (typeof d.instances === 'number' ? d.instances : null);
+    // Remember a testnet that is being re-provisioned so the generic `running` event emitted
+    // mid-restart does not raise a competing "Testnet online" toast before `restarted`.
+    if (action === 'restarting') state.sse.restarting.add(tid);
+    else if (action === 'restarted' || action === 'stopped' || status === 'failed') state.sse.restarting.delete(tid);
+    // `resized`/`restarted` share status=running with the generic `running` event; give them
+    // their own key so the specific toast is not swallowed by the already-notified running event.
+    const actionTag = ['resizing', 'resized', 'restarting', 'restarted'].includes(action) ? `:${action}` : '';
     const key = `tn:${tid}:${status}${actionTag}`;
     if (state.sse.notified.has(key)) return;
     state.sse.notified.add(key);
@@ -3576,7 +3591,24 @@ function maybeToastForEvent(ev) {
       toast({ type: 'success', title: 'Testnet resized', message: `${t.name || tid} — ${t.gateways} gateway${Number(t.gateways) === 1 ? '' : 's'} + ${t.peers} peer${Number(t.peers) === 1 ? '' : 's'} · ${count} node${count === 1 ? '' : 's'} live`, href: '#/testnet', timeout: 6500 });
       return;
     }
-    if (status === 'running' && d.action !== 'instance_imported') {
+    if (action === 'restarting') {
+      if (automatic) toast({ type: 'info', title: 'Restoring testnet', message: `${t.name || tid} — re-provisioning persisted testnet after a workbench restart`, href: '#/testnet', timeout: 5500 });
+      return;
+    }
+    if (action === 'restarted') {
+      const count = safeArray(t.nodes).length || (d.alive_nodes != null ? Number(d.alive_nodes) : 0) || (Number(t.gateways) || 0) + (Number(t.peers) || 0);
+      const restarts = Number(t.restart_count) || 0;
+      toast({
+        type: 'success',
+        title: automatic ? 'Testnet restored' : 'Testnet restarted',
+        message: `${t.name || tid} — ${count} node${count === 1 ? '' : 's'} ready${instN != null ? ` · ${instN} instance${instN === 1 ? '' : 's'} re-materialized` : ''}${d.all_instances_hosted === false ? ' · some instances not hosted on all nodes' : ''}${restarts ? ` · restart #${restarts}` : ''}${automatic ? ' · automatic restore' : ''}`,
+        href: '#/testnet',
+        timeout: 6500,
+      });
+      return;
+    }
+    if (status === 'running' && action !== 'instance_imported') {
+      if (state.sse.restarting.has(tid)) return;
       const count = safeArray(t.nodes).length || (d.alive_nodes != null ? Number(d.alive_nodes) : 0) || (Number(t.gateways) || 0) + (Number(t.peers) || 0);
       toast({ type: 'success', title: 'Testnet online', message: `${t.name || tid} — ${count} node${count === 1 ? '' : 's'} ready`, href: '#/testnet', timeout: 5000 });
     } else if (status === 'failed') {
@@ -4091,20 +4123,20 @@ async function pageTestnet(view, token) {
   view.innerHTML = `${pageHead({
     kicker: 'NETWORK',
     title: 'Test network',
-    sub: 'Spawn an isolated local Freenet network, import real contract WASM, read live state and tail node logs. Attack vectors run against these nodes and every import is verified over WebSocket.',
+    sub: 'Spawn an isolated local Freenet network, import real contract WASM, read live state and tail node logs. Testnets and their imported instances persist across workbench restarts and are restored automatically on boot; Restart re-provisions fresh nodes and re-materializes instances from live or saved state.',
     actions: `<button class="btn btn-sm btn-secondary" type="button" id="tn-refresh-btn">${icon('refresh')} Refresh</button><a class="btn btn-sm btn-ghost" href="#/contracts">${icon('box')} Contract library</a>`,
   })}
   <section class="panel start-panel reveal" aria-labelledby="tn-start-title">
-    <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('plus')} New network</div><div class="panel-title" id="tn-start-title">Spawn a testnet</div><div class="panel-sub">One gateway plus N peers on loopback, each with an isolated data dir and WebSocket endpoint. Starting is asynchronous — cards update while nodes boot.</div></div></div>
+    <div class="panel-head"><div class="panel-head-main"><div class="panel-kicker">${icon('plus')} New network</div><div class="panel-title" id="tn-start-title">Spawn a testnet</div><div class="panel-sub">One gateway plus N peers on loopback, each with an isolated data dir and WebSocket endpoint. Starting is asynchronous — cards update while nodes boot. A testnet record and its imported instances persist across workbench restarts: running testnets are re-provisioned automatically on boot, and stopped or failed ones stay as they are until you Restart them.</div></div></div>
     <form class="start-form" id="tn-start-form" novalidate>
-      <div class="field"><label class="field-label" for="tn-name">Network name <span class="field-optional">optional</span></label><input class="input" id="tn-name" name="name" type="text" placeholder="calliope-lab" maxlength="60" autocomplete="off"></div>
+      <div class="field"><label class="field-label" for="tn-name">Network name <span class="field-optional">optional</span></label><input class="input" id="tn-name" name="name" type="text" placeholder="calliope-lab" maxlength="160" autocomplete="off"><p class="hint">Names are unique across all testnets (trimmed, case-insensitive) and at most 80 characters with no control characters. Leave blank for an auto-generated <span class="mono">lab-&lt;6hex&gt;</span> name.</p></div>
       <div class="field"><label class="field-label" for="tn-gateways">Gateways</label><input class="input" id="tn-gateways" name="gateways" type="number" min="1" max="5" step="1" value="1"></div>
       <div class="field"><label class="field-label" for="tn-peers">Peers</label><input class="input" id="tn-peers" name="peers" type="number" min="0" max="12" step="1" value="2"></div>
       <div class="field"><label class="field-label" for="tn-binary">Freenet binary <span class="field-optional">optional</span></label><input class="input mono" id="tn-binary" name="binary" type="text" placeholder="stdio → PATH lookup" autocomplete="off" spellcheck="false"></div>
       <div class="field btn-field"><button class="btn btn-primary" type="submit" id="tn-start-btn">${icon('play')} Spawn network</button></div>
     </form>
     <div class="form-error" id="tn-start-error" hidden></div>
-    <div class="tn-tips"><span>${icon('cpu')} 1 gateway + N peers on loopback</span><span>${icon('lock')} Isolated data dirs per node</span><span>${icon('radio')} WebSocket endpoints on localhost</span><span>${icon('archive')} Logs tailed from the drawer</span></div>
+    <div class="tn-tips"><span>${icon('cpu')} 1 gateway + N peers on loopback</span><span>${icon('lock')} Isolated data dirs per node</span><span>${icon('radio')} WebSocket endpoints on localhost</span><span>${icon('archive')} Logs tailed from the drawer</span><span>${icon('refresh')} Testnets &amp; instances survive workbench restarts</span><span>${icon('play')} Restart re-provisions nodes &amp; restores instance state</span></div>
   </section>
   <div id="tn-list" class="stack"><div class="sk sk-card" style="height:170px"></div><div class="sk sk-card" style="height:170px"></div></div>
   <section class="panel instances-panel reveal" id="tn-instances-panel"><div class="sk sk-line w-30"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></section>`;
@@ -4159,21 +4191,31 @@ async function pageTestnet(view, token) {
     const nodes = safeArray(t.nodes);
     const alive = nodes.filter((n) => n.alive).length;
     const isStarting = t.status === 'starting';
+    const isRestarting = state.sse.restarting.has(t.id);
     const isActive = t.status === 'running' || t.status === 'starting';
+    const restarts = Number(t.restart_count) || 0;
+    const restartMeta = (t.last_restarted_at || restarts > 0)
+      ? `<span class="sep">·</span><span title="${esc(t.last_restarted_at ? `Last restarted ${fmtDateTime(t.last_restarted_at, true)} (${t.last_restarted_at}) · ${restarts} restart${restarts === 1 ? '' : 's'}` : `Restarted ${restarts} time${restarts === 1 ? '' : 's'}`)}">restarted ${esc(t.last_restarted_at ? timeAgo(t.last_restarted_at) : '—')} · ${esc(restarts)}×</span>`
+      : '';
     const instancesForTn = data.instances.filter((i) => i.testnet_id === t.id);
     return `<article class="panel tn-card reveal" data-testnet-id="${esc(t.id)}">
       <div class="tn-head">
-        <div class="tn-title"><div class="tn-icon">${icon('network')}</div><div><div class="tn-name">${esc(t.name || 'testnet')} ${testnetStatusPill(t.status)}</div><div class="tn-meta"><span>${esc(t.id)}</span><span class="sep">·</span><span>${esc(t.gateways)} gateway${t.gateways === 1 ? '' : 's'} / ${esc(t.peers)} peer${t.peers === 1 ? '' : 's'}</span><span class="sep">·</span><span>created ${esc(timeAgo(t.created_at))}</span></div></div></div>
+        <div class="tn-title"><div class="tn-icon">${icon('network')}</div><div><div class="tn-name">${esc(t.name || 'testnet')} ${testnetStatusPill(t.status)}</div><div class="tn-meta"><span>${esc(t.id)}</span><span class="sep">·</span><span>${esc(t.gateways)} gateway${t.gateways === 1 ? '' : 's'} / ${esc(t.peers)} peer${t.peers === 1 ? '' : 's'}</span><span class="sep">·</span><span>created ${esc(timeAgo(t.created_at))}</span>${restartMeta}</div></div></div>
         <div class="tn-actions">
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="import" data-tn-id="${esc(t.id)}">${icon('upload')} Import contract</button>
-          ${t.status === 'running' ? `<button class="btn btn-sm btn-secondary" type="button" data-tn-action="resize" data-tn-id="${esc(t.id)}">${icon('sliders')} Resize</button>` : ''}
+          ${t.status === 'running' && !isRestarting ? `<button class="btn btn-sm btn-secondary" type="button" data-tn-action="resize" data-tn-id="${esc(t.id)}">${icon('sliders')} Resize</button>` : ''}
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="smoke" data-tn-id="${esc(t.id)}">${icon('wifi')} Smoke test</button>
           <button class="btn btn-sm btn-secondary" type="button" data-tn-action="logs" data-tn-id="${esc(t.id)}">${icon('terminal')} Logs</button>
-          <button class="btn btn-sm ${isActive ? 'btn-danger-ghost' : 'btn-secondary'}" type="button" data-tn-action="stop" data-tn-id="${esc(t.id)}">${icon(isActive ? 'stop' : 'trash')} ${isActive ? 'Stop' : 'Remove'}</button>
+          ${isStarting || isRestarting ? '' : `<button class="btn btn-sm btn-secondary" type="button" data-tn-action="restart" data-tn-id="${esc(t.id)}" title="Stop the nodes, provision fresh ones and re-materialize imported instances">${icon('refresh')} Restart</button>`}
+          ${isRestarting
+            ? `<button class="btn btn-sm btn-secondary" type="button" disabled title="Re-provisioning nodes and restoring instance state — stop/restart are unavailable until it finishes">${icon('refresh')} Restarting…</button>`
+            : isActive
+              ? `<button class="btn btn-sm btn-danger-ghost" type="button" data-tn-action="stop" data-tn-id="${esc(t.id)}" title="Stop the nodes and keep the testnet record">${icon('stop')} Stop</button>`
+              : `<button class="btn btn-sm btn-secondary" type="button" data-tn-action="remove" data-tn-id="${esc(t.id)}" title="Remove the stopped testnet record">${icon('trash')} Remove</button>`}
         </div>
       </div>
-      ${t.error ? `<div class="alert alert-error tn-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Startup failed</span>${esc(t.error)}</div></div>` : ''}
-      ${isStarting ? `<div class="tn-progress"><div class="meter is-indeterminate"><span></span></div><div class="tn-progress-text">${spinner()} PROVISIONING NODES — polling until running or failed</div></div>` : ''}
+      ${t.error ? `<div class="alert alert-error tn-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Provisioning failed</span>${esc(t.error)}</div></div>` : ''}
+      ${isStarting ? `<div class="tn-progress"><div class="meter is-indeterminate"><span></span></div><div class="tn-progress-text">${spinner()} ${isRestarting ? 'RE-PROVISIONING NODES — restoring nodes and instance state' : 'PROVISIONING NODES — polling until running or failed'}</div></div>` : ''}
       <div class="tn-stats">
         <div class="tn-stat"><div class="tn-stat-label">Nodes</div><div class="tn-stat-value">${nodes.length || (Number(t.gateways) || 0) + (Number(t.peers) || 0)} <span class="muted">· ${alive} alive</span></div></div>
         <div class="tn-stat"><div class="tn-stat-label">WebSocket endpoints</div><div class="tn-stat-value mono" title="${esc(nodes.map((n) => n.ws_url).join('\n'))}">${nodes.length ? `${nodes.length} ws://` : 'pending'}</div></div>
@@ -4392,6 +4434,63 @@ async function pageTestnet(view, token) {
     });
   }
 
+  // ---- restart (re-provision the same testnet record, restore instances) ----
+  function openRestartModal(tn) {
+    const isStarting = tn.status === 'starting';
+    const isRunning = tn.status === 'running';
+    const instances = data.instances.filter((i) => i.testnet_id === tn.id);
+    const stateSentence = isRunning
+      ? (instances.length
+        ? `The <strong>${instances.length}</strong> imported instance${instances.length === 1 ? '' : 's'} will be re-materialized with the state captured from the current live nodes.`
+        : 'There are no imported instances to re-materialize.')
+      : (instances.length
+        ? `The <strong>${instances.length}</strong> imported instance${instances.length === 1 ? '' : 's'} will be re-materialized from the last saved state snapshot (falling back to the artifact default when no snapshot exists).`
+        : 'There are no imported instances to re-materialize.');
+    openModal({
+      kicker: 'RESTART TESTNET',
+      title: `Restart "${tn.name || tn.id}"?`,
+      subtitle: `${safeArray(tn.nodes).length || (Number(tn.gateways) || 0) + (Number(tn.peers) || 0)} node(s) will be replaced with a fresh topology`,
+      size: 'md',
+      body: `<form id="restart-form" class="stack-sm" novalidate>
+        <div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">Restarting re-provisions this network</span>Every current node process is stopped and replaced with fresh nodes (new run root and WebSocket ports). ${stateSentence} Findings, evidence, run history and instance records stay in the workspace; the testnet keeps its id, name, binary, created_at, gateways and peers, and its restart count and last-restarted time are updated.</div></div>
+        ${isStarting ? `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Testnet is starting</span>Wait until it is running, stopped or failed before restarting it.</div></div>` : ''}
+        ${isRunning ? `<div class="hint">${icon('info')} A running testnet with an active run targeting it cannot be restarted — let the run finish or cancel it first.</div>` : `<div class="hint">${icon('info')} Restarting a stopped or failed testnet brings it back online with the same id and name; instances are restored from the saved snapshots or artifact defaults.</div>`}
+        <div id="rst-error" hidden></div>
+      </form>`,
+      footer: `<span class="foot-note">${icon('info')} Restarting can take a few seconds while nodes boot and instances are re-materialized.</span><button class="btn btn-secondary" type="button" data-rst-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="restart-form" id="rst-submit"${isStarting ? ' disabled' : ''}>${icon('refresh')} Restart network</button>`,
+      onMount: (m) => {
+        const formEl = m.el.querySelector('#restart-form');
+        const errBox = m.el.querySelector('#rst-error');
+        const submitBtn = m.el.querySelector('#rst-submit');
+        const showErr = (msg) => { errBox.hidden = false; errBox.innerHTML = `<div class="alert alert-error">${icon('alert')}<div class="alert-body"><span class="alert-title">Restart failed</span>${esc(msg)}</div></div>`; };
+        m.el.querySelector('[data-rst-cancel]').addEventListener('click', () => m.close());
+        formEl.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          errBox.hidden = true;
+          if (isStarting) return;
+          m.setClosable(false);
+          await withBusy(submitBtn, 'Restarting network…', async () => {
+            try {
+              const updated = await api.post(`/api/testnets/${enc(tn.id)}/restart`, {});
+              const count = safeArray(updated && updated.nodes).length || (Number(updated && updated.gateways) || 0) + (Number(updated && updated.peers) || 0);
+              const restarts = Number(updated && updated.restart_count) || 0;
+              toast({ type: 'success', title: 'Testnet restarted', message: `${(updated && updated.name) || tn.name || tn.id} — ${count} node${count === 1 ? '' : 's'} ready${instances.length ? ` · ${instances.length} instance${instances.length === 1 ? '' : 's'} re-materialized` : ''}${restarts ? ` · restart #${restarts}` : ''}`, timeout: 6500 });
+              m.close();
+              await load();
+              refreshShell();
+            } catch (err) {
+              m.setClosable(true);
+              showErr(err.message || 'Restart failed');
+              toast({ type: 'error', title: 'Could not restart testnet', message: err.message || 'Restart failed' });
+              await load();
+              refreshShell();
+            }
+          });
+        });
+      },
+    });
+  }
+
   // ---- smoke test ----
   async function runSmokeTest(tn) {
     const modal = openModal({
@@ -4420,26 +4519,51 @@ async function pageTestnet(view, token) {
 
   // ---- stop / remove testnet ----
   async function stopTestnet(tn, btn) {
-    const active = tn.status === 'running' || tn.status === 'starting';
     const ok = await confirmDialog({
-      kicker: active ? 'STOP TESTNET' : 'REMOVE TESTNET',
-      title: active ? `Stop "${tn.name || tn.id}"?` : `Remove "${tn.name || tn.id}"?`,
-      message: active
-        ? 'All local Freenet nodes in this testnet are terminated and the network record is removed. Findings, evidence and run history are kept.'
-        : 'Remove the stopped testnet record. Nothing is running.',
-      confirmLabel: active ? 'Stop network' : 'Remove record',
+      kicker: 'STOP TESTNET',
+      title: `Stop "${tn.name || tn.id}"?`,
+      message: 'All local Freenet nodes in this testnet are terminated and the testnet record is kept as stopped together with its imported instances and latest state snapshots. You can restart it later; findings, evidence and run history are kept.',
+      confirmLabel: 'Stop network',
       danger: true,
-      note: active ? 'Imported instances on this testnet become unreachable for live state reads.' : '',
+      note: 'The testnet id, name and configuration are kept; imported instances are unreachable for live state reads until you restart it. A run targeting this testnet would be interrupted — let it finish or cancel it first.',
     });
     if (!ok) return;
-    await withBusy(btn, active ? 'Stopping…' : 'Removing…', async () => {
+    await withBusy(btn, 'Stopping…', async () => {
       try {
-        await api.del(`/api/testnets/${enc(tn.id)}`);
-        toast({ type: 'success', title: active ? 'Testnet stopped' : 'Testnet removed', message: tn.name || tn.id });
+        await api.postNoBody(`/api/testnets/${enc(tn.id)}/stop`);
+        toast({ type: 'success', title: 'Testnet stopped', message: `${tn.name || tn.id} — kept as stopped; restart it any time` });
         await load();
         refreshShell();
       } catch (err) {
         toast({ type: 'error', title: 'Could not stop testnet', message: err.message });
+        await load();
+        refreshShell();
+      }
+    });
+  }
+
+  // Hard-delete the record (stopped/failed testnets only): DELETE /api/testnets/:id stops any
+  // lingering processes and removes the row; use Restart instead to keep the identity.
+  async function removeTestnet(tn, btn) {
+    const ok = await confirmDialog({
+      kicker: 'REMOVE TESTNET',
+      title: `Remove "${tn.name || tn.id}"?`,
+      message: 'Remove the stopped testnet record. Nothing is running. Findings, evidence, run history and the local imported-instance registry entries are kept.',
+      confirmLabel: 'Remove record',
+      danger: true,
+      note: 'This deletes the testnet record and id; to bring the same network back later, use Restart instead.',
+    });
+    if (!ok) return;
+    await withBusy(btn, 'Removing…', async () => {
+      try {
+        await api.del(`/api/testnets/${enc(tn.id)}`);
+        toast({ type: 'success', title: 'Testnet removed', message: tn.name || tn.id });
+        await load();
+        refreshShell();
+      } catch (err) {
+        toast({ type: 'error', title: 'Could not remove testnet', message: err.message });
+        await load();
+        refreshShell();
       }
     });
   }
@@ -4522,6 +4646,8 @@ async function pageTestnet(view, token) {
     if (!Number.isFinite(gateways) || gateways < 1 || gateways > 5 || !Number.isInteger(gateways)) { showStartError('Gateways must be a whole number between 1 and 5.'); return; }
     if (!Number.isFinite(peers) || peers < 0 || peers > 12 || !Number.isInteger(peers)) { showStartError('Peers must be a whole number between 0 and 12.'); return; }
     if (gateways > 1 && peers === 0) { showStartError('A network with more than one gateway needs at least one peer to connect the gateways.'); return; }
+    if (Array.from(name).length > 80) { showStartError('Network name must be 80 characters or fewer.'); return; }
+    if (/[\u0000-\u001f\u007f]/.test(name)) { showStartError('Network name must not contain control characters.'); return; }
     const body = { gateways, peers };
     if (name) body.name = name;
     if (binary) body.binary = binary;
@@ -4550,9 +4676,11 @@ async function pageTestnet(view, token) {
     const action = btn.getAttribute('data-tn-action');
     if (action === 'import') openImportModal(tn.id);
     else if (action === 'resize') openResizeModal(tn);
+    else if (action === 'restart') openRestartModal(tn);
     else if (action === 'smoke') runSmokeTest(tn);
     else if (action === 'logs') openLogsDrawer(tn, 0);
     else if (action === 'stop') stopTestnet(tn, btn);
+    else if (action === 'remove') removeTestnet(tn, btn);
   });
 
   q('#tn-refresh-btn')?.addEventListener('click', async (e) => {

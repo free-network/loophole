@@ -1435,6 +1435,8 @@ mod tests {
             stopped_at: None,
             error: None,
             nodes: Vec::new(),
+            restart_count: 0,
+            last_restarted_at: None,
         };
         state.db.save_testnet(&t).unwrap();
         t

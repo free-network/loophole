@@ -196,10 +196,11 @@ where
     F: FnOnce(Testnet) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
+    let name = crate::freenet::testnet::unique_testnet_name(state, name)?;
     let t = crate::freenet::start_testnet_blocking(
         state,
         StartTestnetRequest {
-            name: Some(name.to_string()),
+            name: Some(name),
             gateways: Some(1),
             peers: Some(0),
             binary: None,

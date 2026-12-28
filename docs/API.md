@@ -30,15 +30,21 @@ data: {"seq":17,"kind":"agent_event","run_id":"run_...","agent_id":"agent_...","
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | GET | `/api/testnets` | — | `Testnet[]` |
-| POST | `/api/testnets` | `StartTestnetRequest` | `Testnet` (status `starting`; poll until `running`/`failed`) |
+| POST | `/api/testnets` | `StartTestnetRequest` (`{name?, gateways, peers, binary?}`) | `Testnet` (status `starting`; poll until `running`/`failed`). `409` when `name` is already in use |
 | GET | `/api/testnets/:id` | — | `Testnet` |
+| POST | `/api/testnets/:id/stop` | — (optional/empty body) | `Testnet` — synchronous stop; node processes terminated, record kept as `stopped` (restartable) |
+| POST | `/api/testnets/:id/restart` | — (optional/empty body) | `Testnet` — synchronous restart/re-provision under the same record; response is `running` |
 | PATCH | `/api/testnets/:id` | `ResizeTestnetRequest` (`{gateways?, peers?}`) | `Testnet` — synchronous resize of a running testnet |
 | POST | `/api/testnets/:id/resize` | same as `PATCH` | alias of `PATCH /api/testnets/:id` |
-| DELETE | `/api/testnets/:id` | — | `{ ok: true, stopped: true }` |
+| DELETE | `/api/testnets/:id` | — | `{ ok: true, stopped: true }` — stops any live nodes and hard-deletes the testnet record |
 | GET | `/api/testnets/:id/logs?node=<index>&lines=<n>` | — | `{ node, path, lines: string[], tail: string }` |
 | POST | `/api/testnets/:id/smoke` | — | `{ ok, nodes: [{index, ws_url, connected, hosted: string[]}], detail }` |
 | POST | `/api/testnets/:id/import` | `ImportContractRequest` | `ContractInstance` |
 | GET | `/api/testnets/:id/instances` | — | `ContractInstance[]` |
+
+A `Testnet` record carries `id`, `name`, `status` (`starting` | `running` | `stopped` | `failed`),
+`gateways`, `peers`, `binary`, `run_root`, `created_at`/`started_at`/`stopped_at`, `error`, `nodes[]`,
+`restart_count` (integer, default `0`) and `last_restarted_at` (RFC3339 string or `null`).
 
 Starting a testnet spawns `freenet network` processes via `freenet-test-network`: one gateway
 plus `peers` regular peers, all loopback, isolated data dirs. Import connects to **every** node
@@ -46,6 +52,22 @@ over WebSocket, PUTs the contract WASM + params + initial state, then GETs it ba
 hosting. `gateways` is limited to 1–8 and `peers` to 0–16; a network with more than one gateway
 needs at least one peer to connect the gateways (a `POST /api/testnets` request with
 `gateways > 1, peers = 0` is rejected with `400`).
+
+### Unique testnet names
+
+Testnet names are **unique across all persisted records** (`running`, `starting`, `stopped`,
+`failed`), compared trimmed and case-insensitively. `POST /api/testnets`:
+
+- `name` is trimmed; an explicit name must be non-empty, at most **80 characters** and contain no
+  control characters (`400` otherwise). A duplicate name is rejected with **`409`**:
+  `{"error":"testnet name '<name>' is already in use by testnet <id>; testnet names must be unique"}`.
+- An omitted or blank name gets a fresh unique auto-generated name (`lab-<6hex>` via the HTTP API;
+  agent-created lab testnets use `agent-lab-<6hex>`).
+- Other auto-derived names (asset imports, retests, agent-created lab testnets, auxiliary networks)
+  get a `-2`, `-3`, ... suffix on collision; only explicit operator/agent-supplied names are rejected.
+- Existing databases are migrated when opened: legacy names are trimmed/backfilled, duplicates are
+  deduplicated deterministically (the running/starting then newest record keeps the name; the others
+  become `<name>-<id suffix>`), and a case-insensitive unique index is created.
 
 ### Changing network size after creation
 
@@ -57,8 +79,9 @@ launched, so the server re-provisions the network under the same `Testnet` recor
   `nodes`/`run_root`/`started_at` are replaced with the fresh topology (node indices restart at
   `#0`). A missing field keeps its current value.
 - Before stopping the old nodes, the server GETs the current state of every imported instance
-  (preferring a node recorded as hosting it). Records that no node serves fall back to the
-  artifact's initial state (`resize_state_source: "artifact-default"`).
+  (preferring a node recorded as hosting it). Records that no node serves fall back to the persisted
+  state snapshot (`resize_state_source: "persisted"`), then to the artifact's initial state
+  (`"artifact-default"`). The captured state is also persisted for later restarts.
 - After the new network is up, each instance is PUT with the captured state on **every** new node
   and verified with GET. Existing `inst_*` records keep their ids and `state_hash`/`state_len`, and
   gain `resized_at`, `resize_state_source`, `resize_state_from_node` (when live) and refreshed
@@ -77,6 +100,98 @@ launched, so the server re-provisions the network under the same `Testnet` recor
 Provisioning retries once with fresh ports on a startup failure (a node that exits during startup,
 e.g. a port collision, fails fast instead of waiting for the connectivity timeout). A stopped or
 failed testnet cannot be resized — spawn a new network instead.
+
+### Stopping and removing a testnet
+
+`POST /api/testnets/:id/stop` terminates every node process of a live testnet but **keeps the
+record** with `status: "stopped"` (id, name, binary, topology, nodes marked dead, instance records
+and latest persisted state snapshots are kept), so it can be restarted later. Before stopping, the
+server snapshots the live state of every imported instance (best effort) so a later restart restores
+it. Response: the updated `Testnet`. Errors: `404` unknown testnet; `409` while a resize/restart is
+in flight (stop and delete hold the re-provisioning guard for their whole operation, including the
+state snapshot, so a restart cannot interleave and a slow snapshot cannot race the status
+transition). Stopping is not blocked by an active run, but it interrupts that run (resize/restart are
+refused with `409` while a running testnet has an active run) — let it finish or cancel it first.
+CLI: `freenet-loophole testnet stop <id>`; agent tool `testnet_stop {testnet_id}`.
+
+`DELETE /api/testnets/:id` stops any live nodes and **hard-deletes** the record (CLI:
+`freenet-loophole testnet remove <id>`). Imported `ContractInstance` records, persisted state
+snapshots, findings, evidence and run history are kept; the testnet id can no longer be fetched or
+restarted. Errors: `404` unknown testnet; `409` while a resize/restart is in flight. Deleting an
+instance (`DELETE /api/instances/:id`) removes its persisted state snapshot file as well. Use
+`stop` + `restart` to keep the same network identity.
+
+### Restarting a testnet
+
+`POST /api/testnets/:id/restart` (optional/empty JSON body) re-provisions an existing testnet
+**synchronously** under the same record:
+
+- Keeps `id`, `name`, `binary`, `created_at`, `gateways` and `peers`.
+- Stops any old node processes and provisions fresh nodes (new `run_root` and WebSocket ports; node
+  indices restart at `#0`).
+- Re-materializes every imported instance: from the state captured from the live nodes when the
+  testnet is running, or from the persisted state snapshot (falling back to the artifact default when
+  no snapshot exists) when it is stopped/failed. Existing `inst_*` records keep their ids; they gain
+  `restarted_at`, `restart_state_source` (`live` | `persisted` | `artifact-default`) and
+  `restart_state_from_node` (when live) plus refreshed
+  `per_node`/`hosted_nodes`/`imported_nodes` metadata.
+- Increments `restart_count`, sets `last_restarted_at`, and emits `instance` `rematerialized` events.
+- Emits SSE `testnet` actions `restarting` (`{testnet, instances: <count>, automatic}`) and
+  `restarted` (`{testnet, instances: [summary], all_instances_hosted, automatic}`); the existing
+  `running`/`failed` events still occur while the fresh nodes come up. `automatic: true` marks a
+  restore performed by boot auto-restore or by `serve --testnet` ensuring `primary`.
+- The `restarting` event is replayed to clients that connect while the restart is still in flight
+  (for example during boot auto-restore, whose `restarting` event is emitted before the HTTP
+  server starts listening), so the UI keeps its in-progress state and suppresses the generic
+  `running` toast until `restarted` arrives.
+- Runs, findings and evidence are untouched.
+
+A **stopped or failed** testnet can always be restarted (snapshot/artifact defaults are used). A
+**running** testnet can be restarted when no active run targets it. Response `200` is the updated
+`Testnet` (already `running`). CLI: `freenet-loophole testnet restart <id>`; agent tool
+`testnet_restart {testnet_id}` (lab limits apply: restarting a stopped/failed lab testnet consumes
+one of the 3 running/starting slots).
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Restarted and already `running`; response body is the updated `Testnet` |
+| `400` | Persisted topology is invalid (gateways/peers out of range, or multiple gateways with no peer) |
+| `404` | Unknown testnet |
+| `409` | Testnet is still `starting`, is already being re-provisioned (resize/restart in flight), or a running testnet has an active run targeting it |
+| `500` | The fresh network could not be provisioned; the record is marked `failed` |
+
+### Persistence and automatic restore
+
+Testnet records persist in SQLite across workbench restarts. Imported-instance **state snapshots**
+are persisted on disk whenever the server captures state — on graceful workbench shutdown, `stop`,
+`resize`, `restart`, `import` and `manual_update` — and each instance records `persisted_state_at`,
+`persisted_state_hash` and `persisted_state_len` in its metadata. On workbench boot:
+
+When snapshotting live nodes, the first alive replica that answers is authoritative, except when
+it disagrees with the persisted snapshot and another live replica matches the persisted snapshot:
+that is the expected state after `manual_update` applied an update to one node, so the persisted
+snapshot wins and is re-materialized onto every node at the next resize/restart. When no live
+replica matches the persisted snapshot (an external state change), the live replica wins.
+
+- Testnets whose persisted status is `running` or `starting` are re-provisioned automatically with
+  the same `id`/`name`/configuration (same `gateways`/`peers`/`binary`; fresh nodes, `run_root` and
+  ports). Instances are re-materialized from the persisted snapshots (fallback artifact default),
+  `restart_count`/`last_restarted_at` are updated, and the `testnet` SSE `restarting`/`restarted`
+  events carry `automatic: true`. Records are marked `starting` synchronously so the API/UI see the
+  restore in progress; provisioning continues in the background.
+- `stopped` and `failed` testnets stay `stopped`/`failed` (their node `alive` flags are corrected to
+  reflect that no process is live); restart them explicitly to bring them back.
+- Graceful shutdown (SIGINT/SIGTERM) snapshots live testnets' instance state before the node
+  processes stop and leaves their statuses as `running`, so the next boot restores them under the
+  same ids/names. The snapshot pass is bounded by `LOOPHOLE_TESTNET_TIMEOUT` + 30 s and long-lived
+  SSE streams are closed before draining, so open UI tabs do not block exit; if the bound is hit,
+  the last persisted snapshots remain the restore source. After a hard crash, the last persisted
+  snapshots are the restore source.
+- `serve --testnet` ensures a **running** testnet named `primary` exists: it reuses a live persisted
+  `primary`, restarts an existing persisted stopped/failed/stale `primary` under the same id/name
+  (preserving instances and state; `--gateways`/`--peers` apply only when creating a fresh one), or
+  creates a new `primary` when none exists. Because names are unique, no duplicate `primary` is
+  created.
 
 ## Contracts / instances
 
@@ -327,10 +442,15 @@ registration (an unmirrored reverse agent registered as a worker) corrects its a
 UI shows these names in the run's transcript sessions sidebar, agent tree, facts/approvals and
 the steer target picker.
 
-**Retargeting a run's testnet ("re-pin")** — `POST /api/runs/:id/retarget {testnet_id}`. A
-workbench restart stops every lab testnet and creates a new primary, so an active run pinned to
-the old testnet can no longer run vectors or sandbox relays (`target testnet … is not running`).
-Re-pinning an active (`queued`/`planning`/`running`/`paused`) run makes its sandbox relay,
+**Retargeting a run's testnet ("re-pin")** — `POST /api/runs/:id/retarget {testnet_id}`. Testnet
+persistence now covers the common case: persisted running lab testnets are re-provisioned
+automatically on workbench boot under the same ids/names, and `serve --testnet` reuses/restarts the
+existing `primary` instead of creating a new one (see **Persistence and automatic restore**).
+Re-pinning is still the recovery path when the pinned testnet is explicitly stopped/removed, failed
+to restore, was replaced under a different id, or when you deliberately move an active run to
+another running lab testnet — otherwise the run can no longer run vectors or sandbox relays
+(`target testnet … is not running`). Re-pinning an active (`queued`/`planning`/`running`/`paused`)
+run makes its sandbox relay,
 `/workspace/testnet.json` and `vector_run` use the chosen running testnet. Contracts/instances
 deployed only on the old testnet are **not** moved — re-provision target assets/instances on the
 new testnet (`asset_import`) before running vectors; a `target_instance_id` that belongs to
@@ -525,7 +645,7 @@ Groups added beyond the original planner/worker set:
 
 | Group | Tools |
 | --- | --- |
-| Agent lab testnets (lab-only; ≤3 running, ≤1 gateway, ≤2 peers; never the live node) | `testnet_list`, `testnet_get`, `testnet_create`, `testnet_stop`, `testnet_resize`, `testnet_smoke`, `testnet_logs`, `testnet_import` |
+| Agent lab testnets (lab-only; ≤3 running, ≤1 gateway, ≤2 peers; never the live node) | `testnet_list`, `testnet_get`, `testnet_create`, `testnet_stop`, `testnet_restart`, `testnet_resize`, `testnet_smoke`, `testnet_logs`, `testnet_import` |
 | Sources (crates.io + skill resources) | `fetch_crate_source`, `crate_source_list`, `skill_resource` |
 | Contract assets | `asset_list`, `asset_get`, `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_unlink`, `asset_capture_real`, `asset_import`, `asset_link_finding` |
 | Shared code artifacts | `artifact_list`, `artifact_get`, `artifact_materialize`, `artifact_create`, `artifact_version_add`, `artifact_update` |
@@ -534,6 +654,20 @@ Groups added beyond the original planner/worker set:
 | Target provisioning — agent-authored skills (both roles) | `skill_create`, `skill_update`, `skill_delete`, `skill_resource_write`; bundled/operator skills are read-only (`.agent-created` marker) |
 | Target provisioning — evidence + lab state | `evidence_write` (tools role: store run-scoped evidence bytes for `record_fact`/`propose_finding`/retest citations), `lab_instance_state` (both roles: bounded GET of a lab instance's state from a node) |
 | Shared Chromium browser (tools role only: worker/reverse; denied to retester/goals/planner) | `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_eval`, `browser_screenshot`, `browser_wait` |
+
+**Lab testnet names and lifecycle (agent tools).** Testnet names are unique across all records
+(trimmed, case-insensitive): `testnet_create` rejects an explicit duplicate name (`testnet name
+'<name>' is already in use by testnet <id>; testnet names must be unique`) and validates the same
+80-char / no-control-char rule; an omitted name gets an auto-generated `agent-lab-<6hex>` name, and
+colliding auto-derived names (including asset/retest/auxiliary testnets) get a `-2`, `-3`, ...
+suffix. `testnet_stop` terminates the nodes but **keeps** the record as `stopped` (restartable);
+`testnet_restart {testnet_id}` stops any live nodes, provisions fresh nodes and re-materializes the
+imported instances under the same id/name (from live state when running, or persisted state
+snapshots/artifact defaults when stopped/failed), returning `{restarted: true, testnet, limits,
+note}`. A restart is refused while the testnet is `starting` or while a running testnet has an
+active run targeting it; restarting a stopped/failed lab testnet consumes one of the 3
+running/starting lab slots, and the persisted size must stay within the agent limits
+(≤1 gateway, ≤2 peers).
 
 **Browser tools** (shared headless Chromium; full contract in
 [`docs/plans/browser-and-nix.md`](plans/browser-and-nix.md) §2/§4). Each worker/reverse agent
@@ -602,7 +736,7 @@ code-artifact library**: no artifact tool is in the retester allowlist and `arti
 `retest_context`/the retester prompt. Browser tools are tools-role-only (worker/reverse): denied
 to the retester (not in its allowlist), goals and planner; `browser_navigate` is validated before
 the `allow_hosts` approval ask so blocked loopback/private targets cannot be approved. Tool
-counts: 62 control / 71 tools.
+counts: 63 control / 72 tools.
 `agent_concurrency`/limits and budgets live in `docs/plans/contract-assets-retest-and-agent-tools.md`.
 
 ## Code artifacts
@@ -656,7 +790,7 @@ Rules and limits:
   `artifact_materialize` (copy version into `/workspace`), `artifact_create`,
   `artifact_version_add`, `artifact_update` (mutating). `artifact_create`/`artifact_version_add`
   accept `workspace_path` per file (agent-only). Clean-room retesters are excluded; the goals
-  role is read-only. Tool counts: 62 control / 71 tools.
+  role is read-only. Tool counts: 63 control / 72 tools.
 - **Events:** create/version/update/delete emit SSE `code_artifact` with
   `{action, artifact_id, name, latest_version, summary}`.
 

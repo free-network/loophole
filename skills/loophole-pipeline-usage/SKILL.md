@@ -115,8 +115,11 @@ implemented non-control vectors, prints findings and writes a report; `--serve` 
 
 ## Pitfalls
 
-- **No running testnet:** runs need a target; start one first. Don't create a run against a stopped testnet
-  and read failures as vector results.
+- **No running testnet:** runs need a target; start (or restart) one first. Persisted running
+  testnets auto-restore after a workbench restart; a stopped/failed testnet can be brought back
+  under the same id/name with `testnet_restart` / `POST /api/testnets/:id/restart` (or the UI
+  **Restart** button). Don't create a run against a stopped testnet and read failures as vector
+  results.
 - **Destructive vectors share state:** a board cap flood destroys the board state that a metadata or
   equal-bump vector needs. Run those on separate instances (or restore from a snapshot) rather than
   assuming per-vector isolation inside one instance.

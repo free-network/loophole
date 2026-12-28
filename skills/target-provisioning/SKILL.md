@@ -26,7 +26,7 @@ is Calliope/Radica.
 |---|---|
 | Fetch / inspect the target | `sandbox_exec` (`network="web"` for allowlisted egress incl. github.com, raw.githubusercontent.com, codeload.github.com, crates.io), `workspace_list/read/write`, `get_freenet_source_path` (`/freenet-src`), `fetch_crate_source` (`/crate-src`) |
 | Contract assets | `asset_register`, `asset_update`, `asset_version_add`, `asset_link`, `asset_get`, `asset_list`, `asset_capture_real` (read-only, never mutates :7509) |
-| Lab target | `testnet_list/get/create/stop/resize/smoke/logs/import`, `asset_import`, `lab_instance_state` |
+| Lab target | `testnet_list/get/create/stop/restart/resize/smoke/logs/import`, `asset_import`, `lab_instance_state` |
 | Custom oracle vector | `vector_create`, `vector_update`, `vector_get`, `vector_delete`, `vector_validate`, `vector_resource_write`, `vector_run`, `vectors_list` |
 | Shared code artifacts | `artifact_list`, `artifact_get`, `artifact_materialize`, `artifact_create`, `artifact_version_add`, `artifact_update` (publish decompiled output/scripts/patches; `workspace_path` uploads from `/workspace`) |
 | Evidence / facts / findings | `evidence_write`, `evidence_read`, `record_fact`, `propose_finding`, `findings_list`, `facts_list` |
@@ -75,8 +75,11 @@ Use the target's own names — never reuse a Calliope/Radica preset alias.
 ## 3. Import into the lab target (never :7509)
 
 1. `testnet_list` to find the run's pinned lab testnet (`run_context.testnet.id`, e.g. `tn_...`, usually
-   already running). If needed, `testnet_create(gateways=1, peers=2)` — but prefer the pinned testnet
-   so `sandbox_exec(network="lab")` and the natural `target_testnet_id` work.
+   already running). If the pinned testnet is stopped/failed, `testnet_restart(testnet_id)` brings it
+   back under the same id/name (fresh nodes; imported instances restored from live state or
+   persisted state snapshots/artifact defaults). Persisted running testnets auto-restore after a
+   workbench restart. If needed, `testnet_create(gateways=1, peers=2)` — but prefer the pinned
+   testnet so `sandbox_exec(network="lab")` and the natural `target_testnet_id` work.
 2. `asset_import(asset_id, version_id, testnet_id?, params_hex?, state_hex?)` imports the version into
    the lab testnet and returns the created `instance` (`instance_id`, `instance_id_b58`, node list,
    `state_hash`/`state_len`, `code_hash`). Imported instances also appear in `/workspace/testnet.json`
@@ -132,9 +135,12 @@ The built-in vectors cannot prove a new target's issue: write an oracle.
 5. Prove it with `vector_run(vector_id, instance_id?, asset_id?, version_id?, params?, node_index?, intent_id?)`.
    - **Check the target first:** `testnet_get`/`testnet_info` — the run's pinned target testnet must
      be `running`; a stopped testnet makes every oracle fail (the tool returns a clear error:
-     "target testnet … is not running"). That is an **infrastructure blocker, not a negative
-     result**: record the blocker + exact resume steps, ask the operator to re-pin/restart the
-     testnet, and do not mark the issue disproven or abandon the goal as "not vulnerable".
+     "target testnet … is not running"). Persisted running testnets auto-restore on workbench boot
+     under the same id/name; a stopped/failed one can be brought back with
+     `testnet_restart(testnet_id)` (or the operator can restart/re-pin it). That is an
+     **infrastructure blocker, not a negative result**: record the blocker + exact resume steps,
+     ask the operator to re-pin/restart if the restart is refused (starting / active run), and do
+     not mark the issue disproven or abandon the goal as "not vulnerable".
    - It executes the script on the run's pinned lab testnet; the script's `proven` verdict becomes a
      **confirmed** finding (only when `proven=true`) with the vector's code, evidence blobs and facts.
    - **Oracle aborted ≠ not proven.** If the script could not run to a verdict (missing resource,

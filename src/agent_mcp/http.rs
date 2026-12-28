@@ -344,8 +344,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
         assert_eq!(body["role"], "tools");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 71);
-        assert_eq!(body["count"], 71);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 72);
+        assert_eq!(body["count"], 72);
         let names: Vec<&str> = body["tools"]
             .as_array()
             .unwrap()
@@ -354,6 +354,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"sandbox_exec"));
         assert!(names.contains(&"testnet_list"));
+        assert!(names.contains(&"testnet_restart"));
         assert!(names.contains(&"fetch_crate_source"));
         assert!(names.contains(&"asset_list"));
         assert!(names.contains(&"skill_resource"));
@@ -388,7 +389,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap();
-        assert_eq!(body["tools"].as_array().unwrap().len(), 62);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 63);
         let r = client
             .get(format!("{base}/api/agent/tools?role=ops"))
             .bearer_auth(TOKEN)

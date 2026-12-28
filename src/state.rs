@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::{broadcast, Mutex as TokioMutex, Notify};
+use tokio::sync::{broadcast, watch, Mutex as TokioMutex, Notify};
 
 pub struct LiveTestnet {
     pub testnet_id: String,
@@ -110,9 +110,21 @@ pub struct AppState {
     seq: AtomicU64,
     pub started_at: Instant,
     pub testnets: TokioMutex<HashMap<String, LiveTestnet>>,
-    /// Testnet ids currently being re-provisioned by a resize; stop/resize requests for them are
-    /// rejected while the resize is in flight.
+    /// Testnet ids currently being re-provisioned by a resize or restart; stop/resize/restart
+    /// requests for them are rejected while re-provisioning is in flight.
     pub resizing: Mutex<HashSet<String>>,
+    /// Testnets currently in a restart (manual or automatic boot restore). The value is the
+    /// original `restarting` SSE event, replayed to clients that connect while the restart is
+    /// still running so the UI can show the in-progress state and suppress the generic
+    /// "online" toast.
+    pub restarting: Mutex<HashMap<String, ServerEvent>>,
+    /// Build generation per testnet. Bumped when a build/restart starts and when a testnet is
+    /// stopped/removed; an in-flight build whose generation is stale discards itself instead of
+    /// registering nodes for a stopped, deleted or newer generation of the same record.
+    pub testnet_epochs: Mutex<HashMap<String, u64>>,
+    /// Signaled on graceful shutdown; long-lived SSE streams watch it and end so the HTTP
+    /// server can drain without waiting for browsers to disconnect.
+    pub shutdown: watch::Sender<bool>,
     pub controls: Mutex<HashMap<String, Arc<RunControl>>>,
     pub http: reqwest::Client,
     /// Guards one-time bootstrap (preset artifacts + demo findings).
@@ -143,6 +155,9 @@ impl AppState {
             started_at: Instant::now(),
             testnets: TokioMutex::new(HashMap::new()),
             resizing: Mutex::new(HashSet::new()),
+            restarting: Mutex::new(HashMap::new()),
+            testnet_epochs: Mutex::new(HashMap::new()),
+            shutdown: watch::channel(false).0,
             controls: Mutex::new(HashMap::new()),
             http,
             bootstrap_lock: TokioMutex::new(()),
@@ -195,6 +210,24 @@ impl AppState {
             serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null),
         );
         Ok(ev)
+    }
+
+    /// Current build generation for a testnet (0 when none has been bumped yet).
+    pub fn testnet_epoch(&self, id: &str) -> u64 {
+        self.testnet_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Start a new build generation for a testnet and return it.
+    pub fn bump_testnet_epoch(&self, id: &str) -> u64 {
+        let mut epochs = self.testnet_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = epochs.entry(id.to_string()).or_insert(0);
+        *epoch = epoch.wrapping_add(1);
+        *epoch
     }
 
     /// Resolve mutable settings from the DB with environment/default fallbacks.

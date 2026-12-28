@@ -5,6 +5,7 @@
 //! directory per node. Owning the `TestNetwork` in [`crate::state::LiveTestnet`] keeps the child
 //! `freenet` processes alive; dropping it stops them.
 
+use crate::freenet::contracts;
 use crate::freenet::ws::WsClient;
 use crate::model::*;
 use crate::state::{AppState, LiveTestnet};
@@ -21,6 +22,110 @@ use std::time::Duration;
 pub const MIN_GATEWAYS: usize = 1;
 pub const MAX_GATEWAYS: usize = 8;
 pub const MAX_PEERS: usize = 16;
+/// Maximum length of a testnet name in Unicode scalar values.
+pub const MAX_TESTNET_NAME_CHARS: usize = 80;
+
+/// Why a requested testnet name was rejected.
+#[derive(Debug, thiserror::Error)]
+pub enum TestnetNameError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Duplicate(String),
+}
+
+fn validate_testnet_name(raw: &str) -> std::result::Result<String, TestnetNameError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(TestnetNameError::Invalid(
+            "testnet name must not be empty".into(),
+        ));
+    }
+    let n = name.chars().count();
+    if n > MAX_TESTNET_NAME_CHARS {
+        return Err(TestnetNameError::Invalid(format!(
+            "testnet name is too long ({n} chars; max {MAX_TESTNET_NAME_CHARS})"
+        )));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(TestnetNameError::Invalid(
+            "testnet name must not contain control characters".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn name_taken_by(state: &AppState, name: &str, except_id: Option<&str>) -> Result<Option<String>> {
+    let key = name.trim().to_lowercase();
+    Ok(state
+        .db
+        .list_testnets()?
+        .into_iter()
+        .find(|t| Some(t.id.as_str()) != except_id && t.name.trim().to_lowercase() == key)
+        .map(|t| t.id))
+}
+
+/// Look up one testnet by its unique name (trimmed, case-insensitive).
+pub fn find_testnet_by_name(state: &AppState, name: &str) -> Result<Option<Testnet>> {
+    state.db.get_testnet_by_name(name.trim())
+}
+
+/// Resolve the name for a new testnet: an explicit name is validated and must be
+/// unique (case-insensitive across all persisted testnet records); an omitted or
+/// blank name gets a fresh unique `lab-<6hex>`.
+pub fn resolve_new_testnet_name(
+    state: &AppState,
+    raw: Option<&str>,
+) -> std::result::Result<String, TestnetNameError> {
+    if let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let name = validate_testnet_name(raw)?;
+        if let Some(existing) = name_taken_by(state, &name, None)
+            .map_err(|e| TestnetNameError::Invalid(format!("{e:#}")))?
+        {
+            return Err(TestnetNameError::Duplicate(format!(
+                "testnet name '{name}' is already in use by testnet {existing}; testnet names must be unique"
+            )));
+        }
+        return Ok(name);
+    }
+    for _ in 0..64 {
+        let candidate = format!(
+            "lab-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        );
+        if name_taken_by(state, &candidate, None)
+            .map_err(|e| TestnetNameError::Invalid(format!("{e:#}")))?
+            .is_none()
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(TestnetNameError::Invalid(
+        "could not generate a unique testnet name".into(),
+    ))
+}
+
+/// Make an auto-derived testnet name unique by appending `-2`, `-3`, ... when
+/// needed (used for asset/retest/auxiliary/agent-derived names). Explicit
+/// operator/agent-supplied names use [`resolve_new_testnet_name`] and are
+/// rejected when already in use.
+pub fn unique_testnet_name(state: &AppState, desired: &str) -> Result<String> {
+    let base = validate_testnet_name(desired).map_err(|e| anyhow!("{e}"))?;
+    if name_taken_by(state, &base, None)?.is_none() {
+        return Ok(base);
+    }
+    let mut n = 2u32;
+    loop {
+        let suffix = format!("-{n}");
+        let max_base = MAX_TESTNET_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let truncated: String = base.chars().take(max_base).collect();
+        let candidate = format!("{}{}", truncated.trim_end(), suffix);
+        if name_taken_by(state, &candidate, None)?.is_none() {
+            return Ok(candidate);
+        }
+        n += 1;
+    }
+}
 
 fn live_node_from_peer(peer: &freenet_test_network::TestPeer, index: usize) -> NodeInfo {
     NodeInfo {
@@ -102,9 +207,7 @@ pub fn create_testnet_record(state: &AppState, req: &StartTestnetRequest) -> Res
     let requested = req.binary.clone().unwrap_or(settings.freenet_binary.clone());
     let binary = state.config.resolve_binary(Some(&requested));
     let id = new_id("tn");
-    let name = req.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-        format!("lab-{}", uuid::Uuid::new_v4().simple().to_string().chars().take(6).collect::<String>())
-    });
+    let name = resolve_new_testnet_name(state, req.name.as_deref()).map_err(|e| anyhow!("{e}"))?;
     Ok(Testnet {
         id,
         name,
@@ -118,6 +221,8 @@ pub fn create_testnet_record(state: &AppState, req: &StartTestnetRequest) -> Res
         stopped_at: None,
         error: None,
         nodes: vec![],
+        restart_count: 0,
+        last_restarted_at: None,
     })
 }
 
@@ -163,27 +268,31 @@ impl From<anyhow::Error> for ResizeError {
     }
 }
 
-/// RAII guard marking one testnet as being resized, so concurrent resize/stop requests fail fast.
-struct ResizeGuard<'a> {
-    state: &'a AppState,
+/// RAII guard marking one testnet as being re-provisioned (resize/restart), so
+/// concurrent resize/restart/stop requests fail fast. Owns an `Arc<AppState>`
+/// so automatic boot restores can hold it while they run in a background task.
+struct ResizeGuard {
+    state: Arc<AppState>,
     id: String,
 }
 
-impl<'a> ResizeGuard<'a> {
-    fn acquire(state: &'a AppState, id: &str) -> Result<Self> {
+impl ResizeGuard {
+    fn acquire(state: &Arc<AppState>, id: &str) -> Result<Self> {
         let mut resizing = state.resizing.lock().unwrap_or_else(|e| e.into_inner());
         if resizing.contains(id) {
-            return Err(anyhow!("testnet {id} is already being resized"));
+            return Err(anyhow!(
+                "testnet {id} is already being re-provisioned (resize/restart)"
+            ));
         }
         resizing.insert(id.to_string());
         Ok(Self {
-            state,
+            state: state.clone(),
             id: id.to_string(),
         })
     }
 }
 
-impl Drop for ResizeGuard<'_> {
+impl Drop for ResizeGuard {
     fn drop(&mut self) {
         let mut resizing = self.state.resizing.lock().unwrap_or_else(|e| e.into_inner());
         resizing.remove(&self.id);
@@ -198,6 +307,20 @@ fn is_resizing(state: &AppState, id: &str) -> bool {
         .contains(id)
 }
 
+/// Removes a testnet's in-flight restart notice (and its replayable SSE event) when the
+/// restart finishes, fails or is superseded.
+struct RestartNoticeGuard {
+    state: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for RestartNoticeGuard {
+    fn drop(&mut self) {
+        let mut map = self.state.restarting.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.id);
+    }
+}
+
 fn set_testnet_base_dir(state: &AppState) {
     // Node data directories are large-ish and /tmp is frequently under pressure on the lab
     // host; keep them under the loophole data dir unless the operator chose a location.
@@ -209,17 +332,20 @@ fn set_testnet_base_dir(state: &AppState) {
 }
 
 /// Build the network (blocking) and register it in `AppState.testnets` + the DB.
-pub async fn build_and_register(state: &Arc<AppState>, record: Testnet) -> Result<Testnet> {
-    build_and_register_attempt(state, record, true).await
+pub async fn build_and_register(state: &Arc<AppState>, record: Testnet, epoch: u64) -> Result<Testnet> {
+    build_and_register_attempt(state, record, true, epoch).await
 }
 
 /// One provisioning attempt. `report_failure` controls whether a failed build marks the testnet
 /// failed and emits a `failed` event, so a retry can be attempted without surfacing a transient
-/// failure to the UI.
+/// failure to the UI. `epoch` is the build generation captured when this build started; if the
+/// record was stopped, removed or superseded while the nodes were starting, the freshly built
+/// network is discarded instead of being registered.
 async fn build_and_register_attempt(
     state: &Arc<AppState>,
     record: Testnet,
     report_failure: bool,
+    epoch: u64,
 ) -> Result<Testnet> {
     let id = record.id.clone();
     set_testnet_base_dir(state);
@@ -229,7 +355,7 @@ async fn build_and_register_attempt(
             "freenet binary not found at '{}' (set FREENET_BIN or the freenet_binary setting)",
             record.binary
         );
-        if report_failure {
+        if report_failure && state.testnet_epoch(&id) == epoch {
             fail_testnet(state, &id, &msg).await;
         }
         return Err(anyhow!(msg));
@@ -256,14 +382,14 @@ async fn build_and_register_attempt(
         Ok(Ok(n)) => n,
         Ok(Err(e)) => {
             let msg = format!("testnet build failed: {e:#}");
-            if report_failure {
+            if report_failure && state.testnet_epoch(&id) == epoch {
                 fail_testnet(state, &id, &msg).await;
             }
             return Err(anyhow!(msg));
         }
         Err(e) => {
             let msg = format!("testnet build task failed: {e}");
-            if report_failure {
+            if report_failure && state.testnet_epoch(&id) == epoch {
                 fail_testnet(state, &id, &msg).await;
             }
             return Err(anyhow!(msg));
@@ -283,19 +409,38 @@ async fn build_and_register_attempt(
     if let Err(e) = wait_ws_ready(&nodes, Duration::from_secs(20)).await {
         let msg = format!("testnet nodes did not become reachable: {e:#}");
         drop(network);
-        if report_failure {
+        if report_failure && state.testnet_epoch(&id) == epoch {
             fail_testnet(state, &id, &msg).await;
         }
         return Err(anyhow!(msg));
     }
-    // If the operator stopped the testnet while it was still starting, do not register the
-    // freshly built network (that would leak child processes behind a "stopped" record).
-    if let Ok(Some(t)) = state.db.get_testnet(&id) {
-        if matches!(t.status, TestnetStatus::Stopped | TestnetStatus::Failed) {
+    // If the operator stopped/removed the testnet (or a newer build generation started) while
+    // this build was running, discard the freshly built network instead of leaking child
+    // processes behind a stopped record or resurrecting a deleted one.
+    match state.db.get_testnet(&id) {
+        Ok(Some(t)) if matches!(t.status, TestnetStatus::Stopped | TestnetStatus::Failed) => {
             let msg = format!("testnet {id} was stopped/failed while starting; discarding built network");
             drop(network);
             return Err(anyhow!(msg));
         }
+        Ok(None) => {
+            let msg = format!("testnet {id} was removed while starting; discarding built network");
+            drop(network);
+            return Err(anyhow!(msg));
+        }
+        Ok(Some(_)) => {}
+        Err(e) => {
+            let msg = format!("could not re-read testnet {id} while starting: {e:#}");
+            drop(network);
+            return Err(anyhow!(msg));
+        }
+    }
+    if state.testnet_epoch(&id) != epoch {
+        let msg = format!(
+            "testnet {id} was stopped or re-provisioned while starting; discarding built network"
+        );
+        drop(network);
+        return Err(anyhow!(msg));
     }
     let run_root = network.run_root().display().to_string();
     let started_at = now_iso();
@@ -333,15 +478,23 @@ async fn build_and_register_attempt(
 /// Build with one automatic retry. Random port allocation can occasionally collide with a port
 /// already used on TCP/TIME_WAIT; the failed attempt is discarded silently and a fresh build gets
 /// new ports. A testnet that was stopped while the first attempt ran is not retried.
-async fn build_and_register_with_retry(state: &Arc<AppState>, record: Testnet) -> Result<Testnet> {
+async fn build_and_register_with_retry(
+    state: &Arc<AppState>,
+    record: Testnet,
+    epoch: u64,
+) -> Result<Testnet> {
     let id = record.id.clone();
-    match build_and_register_attempt(state, record.clone(), false).await {
+    match build_and_register_attempt(state, record.clone(), false, epoch).await {
         Ok(t) => Ok(t),
         Err(first) => {
-            if let Ok(Some(t)) = state.db.get_testnet(&id) {
-                if matches!(t.status, TestnetStatus::Stopped | TestnetStatus::Failed) {
-                    return Err(first);
-                }
+            // Only retry a genuine build failure for the current generation while the record is
+            // still starting; a stopped/removed/superseded record must not be retried.
+            let retryable = matches!(
+                state.db.get_testnet(&id),
+                Ok(Some(t)) if t.status == TestnetStatus::Starting
+            ) && state.testnet_epoch(&id) == epoch;
+            if !retryable {
+                return Err(first);
             }
             tracing::warn!(testnet = %id, error = %first, "testnet build failed; retrying once with fresh ports");
             let mut retry = record;
@@ -358,7 +511,7 @@ async fn build_and_register_with_retry(state: &Arc<AppState>, record: Testnet) -
                 None,
                 json!({"action": "starting", "testnet": &retry, "retry": true}),
             );
-            build_and_register(state, retry).await
+            build_and_register(state, retry, epoch).await
         }
     }
 }
@@ -368,6 +521,9 @@ async fn fail_testnet(state: &Arc<AppState>, id: &str, msg: &str) {
         t.status = TestnetStatus::Failed;
         t.error = Some(msg.to_string());
         t.stopped_at = Some(now_iso());
+        for n in &mut t.nodes {
+            n.alive = false;
+        }
         let _ = state.db.save_testnet(&t);
         state.emit("testnet", None, None, json!({"action": "failed", "testnet": t}));
     }
@@ -377,12 +533,13 @@ async fn fail_testnet(state: &Arc<AppState>, id: &str, msg: &str) {
 pub async fn start_testnet(state: &Arc<AppState>, req: StartTestnetRequest) -> Result<Testnet> {
     let record = create_testnet_record(state, &req)?;
     state.db.save_testnet(&record)?;
+    let epoch = state.bump_testnet_epoch(&record.id);
     state.emit("testnet", None, None, json!({"action": "starting", "testnet": &record}));
     let st = state.clone();
     let rec = record.clone();
     let rec_id = rec.id.clone();
     tokio::spawn(async move {
-        if let Err(e) = build_and_register_with_retry(&st, rec).await {
+        if let Err(e) = build_and_register_with_retry(&st, rec, epoch).await {
             tracing::error!(testnet = %rec_id, error = %e, "background testnet start failed");
         }
     });
@@ -394,37 +551,478 @@ pub async fn start_testnet(state: &Arc<AppState>, req: StartTestnetRequest) -> R
 pub async fn start_testnet_blocking(state: &Arc<AppState>, req: StartTestnetRequest) -> Result<Testnet> {
     let record = create_testnet_record(state, &req)?;
     state.db.save_testnet(&record)?;
+    let epoch = state.bump_testnet_epoch(&record.id);
     state.emit("testnet", None, None, json!({"action": "starting", "testnet": &record}));
-    build_and_register_with_retry(state, record).await
+    build_and_register_with_retry(state, record, epoch).await
 }
 
 /// Stop a testnet: drop the `TestNetwork` (killing its child processes) and mark it stopped.
+///
+/// Holds the re-provisioning guard for the whole operation (snapshot + transition) so a
+/// concurrent restart/resize cannot interleave with it; an in-flight initial start is
+/// invalidated via the build epoch.
 pub async fn stop_testnet(state: &Arc<AppState>, id: &str) -> Result<()> {
-    if is_resizing(state, id) {
-        return Err(anyhow!(
-            "testnet {id} is being resized; wait for the resize to finish before stopping it"
-        ));
-    }
-    let removed = state.testnets.lock().await.remove(id);
-    let existing = state.db.get_testnet(id)?;
-    if removed.is_none() && existing.is_none() {
+    if state.db.get_testnet(id)?.is_none() {
         return Err(anyhow!("unknown testnet {id}"));
     }
-    if let Some(t) = existing {
-        if t.status != TestnetStatus::Stopped {
-            let mut t = t;
-            t.status = TestnetStatus::Stopped;
-            t.stopped_at = Some(now_iso());
-            for n in &mut t.nodes {
-                n.alive = false;
-            }
-            state.db.save_testnet(&t)?;
-            state.emit("testnet", None, None, json!({"action": "stopped", "testnet": t}));
+    let _guard = ResizeGuard::acquire(state, id)?;
+    let existing = state
+        .db
+        .get_testnet(id)?
+        .ok_or_else(|| anyhow!("unknown testnet {id}"))?;
+    stop_testnet_locked(state, id, existing).await
+}
+
+/// Stop a testnet while the caller already holds its [`ResizeGuard`].
+async fn stop_testnet_locked(state: &Arc<AppState>, id: &str, existing: Testnet) -> Result<()> {
+    // Invalidate any in-flight build (e.g. an initial start) for this record.
+    state.bump_testnet_epoch(id);
+    // Persist the latest instance state before stopping so a later restart can
+    // re-materialize the same state (best effort: never block stopping on a
+    // snapshot failure).
+    let live = state.testnets.lock().await.contains_key(id);
+    if live {
+        if let Err(e) = crate::freenet::contracts::snapshot_testnet_instances(state, id).await {
+            tracing::warn!(
+                testnet = %id,
+                error = %format!("{e:#}"),
+                "could not snapshot instance state before stopping testnet"
+            );
         }
+    }
+    let removed = state.testnets.lock().await.remove(id);
+    if existing.status != TestnetStatus::Stopped {
+        let mut t = existing;
+        t.status = TestnetStatus::Stopped;
+        t.stopped_at = Some(now_iso());
+        for n in &mut t.nodes {
+            n.alive = false;
+        }
+        state.db.save_testnet(&t)?;
+        state.emit("testnet", None, None, json!({"action": "stopped", "testnet": t}));
     }
     // Dropping `removed` here kills the child processes.
     drop(removed);
     Ok(())
+}
+
+/// Hard-delete a testnet record: stop any live nodes (snapshotting state best effort) and
+/// remove the record, all while holding the re-provisioning guard. Imported instance records
+/// and persisted state snapshots are kept (matching `DELETE /api/testnets/:id` semantics).
+pub async fn delete_testnet(
+    state: &Arc<AppState>,
+    id: &str,
+) -> std::result::Result<(), ResizeError> {
+    state
+        .db
+        .get_testnet(id)
+        .map_err(ResizeError::from)?
+        .ok_or_else(|| ResizeError::NotFound(id.to_string()))?;
+    let _guard =
+        ResizeGuard::acquire(state, id).map_err(|e| ResizeError::Conflict(format!("{e:#}")))?;
+    let existing = state
+        .db
+        .get_testnet(id)
+        .map_err(ResizeError::from)?
+        .ok_or_else(|| ResizeError::NotFound(id.to_string()))?;
+    stop_testnet_locked(state, id, existing)
+        .await
+        .map_err(ResizeError::from)?;
+    state.db.delete_testnet(id).map_err(ResizeError::from)?;
+    Ok(())
+}
+
+fn active_run_for_testnet(state: &AppState, id: &str) -> Result<Option<Run>> {
+    Ok(state
+        .db
+        .list_runs(500)?
+        .into_iter()
+        .find(|r| r.target_testnet_id.as_deref() == Some(id) && !r.status.is_terminal()))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RestartMode {
+    automatic: bool,
+    allow_active_run: bool,
+    allow_starting: bool,
+}
+
+/// Restart a persisted lab testnet under its existing record (same `id`, `name`,
+/// `binary`, `created_at` and `gateways`/`peers`): stop any live nodes, provision
+/// fresh nodes and re-materialize the imported instances from their latest state
+/// (live snapshot when running, persisted state snapshot otherwise).
+///
+/// Restarting a running testnet that has an active run targeting it is refused
+/// (409) so a live run is not disrupted; stopped/failed testnets can always be
+/// restarted (this is how a run pinned to a stopped testnet is recovered).
+pub async fn restart_testnet(
+    state: &Arc<AppState>,
+    id: &str,
+) -> std::result::Result<Testnet, ResizeError> {
+    restart_testnet_inner(
+        state,
+        id,
+        RestartMode {
+            automatic: false,
+            allow_active_run: false,
+            allow_starting: false,
+        },
+    )
+    .await
+}
+
+async fn restart_testnet_inner(
+    state: &Arc<AppState>,
+    id: &str,
+    mode: RestartMode,
+) -> std::result::Result<Testnet, ResizeError> {
+    let existing = state
+        .db
+        .get_testnet(id)
+        .map_err(ResizeError::from)?
+        .ok_or_else(|| ResizeError::NotFound(id.to_string()))?;
+    let guard =
+        ResizeGuard::acquire(state, id).map_err(|e| ResizeError::Conflict(format!("{e:#}")))?;
+    // Re-read after taking the guard in case another operation just finished.
+    let existing = state
+        .db
+        .get_testnet(id)
+        .map_err(ResizeError::from)?
+        .unwrap_or(existing);
+    if existing.status == TestnetStatus::Starting && !mode.allow_starting {
+        return Err(ResizeError::Conflict(format!(
+            "testnet {id} is still starting; wait for it to finish (or fail) before restarting it"
+        )));
+    }
+    validate_topology(existing.gateways, existing.peers)
+        .map_err(|e| ResizeError::Invalid(format!("{e:#}")))?;
+    let live = state.testnets.lock().await.contains_key(id);
+    if live && existing.status == TestnetStatus::Running && !mode.allow_active_run {
+        if let Some(run) = active_run_for_testnet(state, id).map_err(ResizeError::from)? {
+            return Err(ResizeError::Conflict(format!(
+                "run {} is {} against this testnet; let it finish or cancel it before restarting",
+                run.id, run.status
+            )));
+        }
+    }
+    let snapshots = if live {
+        contracts::snapshot_testnet_instances(state, id)
+            .await
+            .map_err(ResizeError::from)?
+    } else {
+        contracts::persisted_testnet_instances(state, id)
+            .await
+            .map_err(ResizeError::from)?
+    };
+    // Stop the old node processes before re-provisioning under the same record.
+    let removed = state.testnets.lock().await.remove(id);
+    drop(removed);
+    let (record, notice) = mark_restarting(state, &existing, mode.automatic, snapshots.len())
+        .map_err(ResizeError::from)?;
+    finish_restart(state, id, record, snapshots, mode.automatic, guard, notice).await
+}
+
+fn mark_restarting(
+    state: &Arc<AppState>,
+    existing: &Testnet,
+    automatic: bool,
+    instance_count: usize,
+) -> Result<(Testnet, RestartNoticeGuard)> {
+    let mut record = existing.clone();
+    record.status = TestnetStatus::Starting;
+    record.nodes.clear();
+    record.run_root = None;
+    record.started_at = None;
+    record.stopped_at = None;
+    record.error = None;
+    state.db.save_testnet(&record)?;
+    state.bump_testnet_epoch(&record.id);
+    let event = state.emit(
+        "testnet",
+        None,
+        None,
+        json!({
+            "action": "restarting",
+            "testnet": &record,
+            "instances": instance_count,
+            "automatic": automatic,
+        }),
+    );
+    state
+        .restarting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(record.id.clone(), event);
+    tracing::info!(testnet = %record.id, instances = instance_count, automatic, "restarting testnet");
+    let notice = RestartNoticeGuard {
+        state: state.clone(),
+        id: record.id.clone(),
+    };
+    Ok((record, notice))
+}
+
+async fn finish_restart(
+    state: &Arc<AppState>,
+    id: &str,
+    record: Testnet,
+    snapshots: Vec<contracts::InstanceSnapshot>,
+    automatic: bool,
+    _guard: ResizeGuard,
+    notice: RestartNoticeGuard,
+) -> std::result::Result<Testnet, ResizeError> {
+    let instance_count = snapshots.len();
+    let epoch = state.testnet_epoch(id);
+    let running = match build_and_register_with_retry(state, record, epoch).await {
+        Ok(r) => r,
+        Err(e) => {
+            // `fail_testnet` (when the epoch is current) already emitted `failed`.
+            drop(notice);
+            return Err(ResizeError::from(e));
+        }
+    };
+    let summary = match contracts::rematerialize_instances_for(state, &running, snapshots, "restart")
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            // The fresh nodes came up but instance restoration failed: stop them and
+            // mark the record failed so it is clear the restart did not complete.
+            drop(notice);
+            let removed = state.testnets.lock().await.remove(id);
+            drop(removed);
+            fail_testnet(
+                state,
+                id,
+                &format!("restart failed while re-materializing instances: {e:#}"),
+            )
+            .await;
+            return Err(ResizeError::Internal(e));
+        }
+    };
+    if let Err(e) = state.sync_asset_graph() {
+        tracing::warn!(error = %e, "sync_asset_graph after testnet restart failed");
+    }
+    let mut final_testnet = state.require_testnet(id).map_err(ResizeError::from)?;
+    final_testnet.restart_count = final_testnet.restart_count.saturating_add(1);
+    final_testnet.last_restarted_at = Some(now_iso());
+    state
+        .db
+        .save_testnet(&final_testnet)
+        .map_err(ResizeError::from)?;
+    let all_instances_hosted = summary
+        .iter()
+        .all(|s| s.get("all_nodes_hosted").and_then(Value::as_bool).unwrap_or(false));
+    // Clear the in-flight indicator before announcing completion so a client connecting
+    // right after the `restarted` event is not replayed a stale `restarting` event.
+    drop(notice);
+    state.emit(
+        "testnet",
+        None,
+        None,
+        json!({
+            "action": "restarted",
+            "testnet": &final_testnet,
+            "instances": summary,
+            "all_instances_hosted": all_instances_hosted,
+            "automatic": automatic,
+        }),
+    );
+    tracing::info!(
+        testnet = %id,
+        nodes = final_testnet.nodes.len(),
+        instances = instance_count,
+        all_instances_hosted,
+        automatic,
+        "testnet restarted"
+    );
+    Ok(final_testnet)
+}
+
+/// Persist the on-chain state of every imported instance of every live testnet.
+/// Called on graceful workbench shutdown before the node processes stop; testnet
+/// statuses are left as `running` so the next boot restores them.
+pub async fn persist_live_testnets(state: &Arc<AppState>) -> usize {
+    let ids: Vec<String> = {
+        let map = state.testnets.lock().await;
+        map.keys().cloned().collect()
+    };
+    let mut persisted = 0usize;
+    for id in ids {
+        match contracts::snapshot_testnet_instances(state, &id).await {
+            Ok(snaps) => {
+                persisted += 1;
+                tracing::info!(
+                    testnet = %id,
+                    instances = snaps.len(),
+                    "persisted testnet instance state before shutdown"
+                );
+            }
+            Err(e) => tracing::warn!(
+                testnet = %id,
+                error = %format!("{e:#}"),
+                "could not persist testnet instance state before shutdown"
+            ),
+        }
+    }
+    persisted
+}
+
+/// Re-provision testnets that were running/starting before this workbench
+/// process started. Runs in the background; records are marked `starting`
+/// synchronously so the API/UI see the restore in progress.
+pub async fn restore_persisted_testnets(state: &Arc<AppState>) {
+    let testnets = match state.db.list_testnets() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not list persisted testnets for restore");
+            return;
+        }
+    };
+    for testnet in testnets {
+        match testnet.status {
+            TestnetStatus::Running | TestnetStatus::Starting => {
+                if state.testnets.lock().await.contains_key(&testnet.id) {
+                    continue;
+                }
+                if let Err(e) = validate_topology(testnet.gateways, testnet.peers) {
+                    let msg = format!("persisted topology is invalid: {e:#}");
+                    tracing::warn!(testnet = %testnet.id, error = %msg, "cannot restore persisted testnet");
+                    fail_testnet(state, &testnet.id, &msg).await;
+                    continue;
+                }
+                let guard = match ResizeGuard::acquire(state, &testnet.id) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        tracing::warn!(testnet = %testnet.id, error = %format!("{e:#}"), "skipping persisted testnet restore");
+                        continue;
+                    }
+                };
+                let instance_count = state
+                    .db
+                    .list_instances_for_testnet(&testnet.id)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let (record, notice) = match mark_restarting(state, &testnet, true, instance_count) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(testnet = %testnet.id, error = %format!("{e:#}"), "could not mark persisted testnet as starting");
+                        continue;
+                    }
+                };
+                let st = state.clone();
+                let id = testnet.id.clone();
+                tokio::spawn(async move {
+                    let guard = guard;
+                    let snapshots = match contracts::persisted_testnet_instances(&st, &id).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let msg = format!("restore testnet state failed: {e:#}");
+                            tracing::error!(testnet = %id, error = %msg, "restoring persisted testnet failed");
+                            drop(notice);
+                            fail_testnet(&st, &id, &msg).await;
+                            drop(guard);
+                            return;
+                        }
+                    };
+                    if let Err(e) = finish_restart(&st, &id, record, snapshots, true, guard, notice).await {
+                        tracing::error!(testnet = %id, error = %format!("{e:#}"), "restoring persisted testnet failed");
+                        if let Ok(Some(cur)) = st.db.get_testnet(&id) {
+                            if cur.status == TestnetStatus::Starting {
+                                fail_testnet(&st, &id, &format!("{e:#}")).await;
+                            }
+                        }
+                    }
+                });
+            }
+            _ => {
+                // Stopped/failed records stay stopped/failed; make their stale node
+                // snapshots reflect that no process is live.
+                let mut t = testnet;
+                let mut changed = false;
+                for n in &mut t.nodes {
+                    if n.alive {
+                        n.alive = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = state.db.save_testnet(&t);
+                }
+            }
+        }
+    }
+    // Also fix stale "alive" flags on stopped/failed records even when no live
+    // testnet was restored (handled above per-record).
+}
+
+/// Ensure a running testnet named `primary` exists for `serve --testnet`: reuse a
+/// live persisted one, restart an existing stopped/failed/stale `primary` under
+/// its own id/name (preserving instances/state), or create a fresh one when none
+/// exists.
+pub async fn ensure_primary_testnet(
+    state: &Arc<AppState>,
+    gateways: usize,
+    peers: usize,
+) -> Result<Testnet> {
+    const PRIMARY: &str = "primary";
+    if let Some(existing) = find_testnet_by_name(state, PRIMARY)? {
+        // An automatic restore/restart is already bringing it up: wait for it.
+        if is_resizing(state, &existing.id) {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(state.config.testnet_timeout_secs.max(30) + 120);
+            loop {
+                if let Some(t) = state.db.get_testnet(&existing.id)? {
+                    if !is_resizing(state, &t.id) {
+                        if t.status == TestnetStatus::Running
+                            && state.testnets.lock().await.contains_key(&t.id)
+                        {
+                            return Ok(t);
+                        }
+                        return Err(anyhow!(
+                            "testnet '{PRIMARY}' ({}) failed to start: {}",
+                            t.id,
+                            t.error.unwrap_or_else(|| format!("status {}", t.status))
+                        ));
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "timed out waiting for testnet '{PRIMARY}' ({}) to start",
+                        existing.id
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        if existing.status == TestnetStatus::Running
+            && state.testnets.lock().await.contains_key(&existing.id)
+        {
+            return Ok(existing);
+        }
+        // Persisted/stale primary: bring it back under the same record.
+        return restart_testnet_inner(
+            state,
+            &existing.id,
+            RestartMode {
+                automatic: true,
+                allow_active_run: true,
+                allow_starting: true,
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("restart testnet '{PRIMARY}' ({}): {e}", existing.id));
+    }
+    // No persisted primary: create a fresh one with the requested topology.
+    start_testnet_blocking(
+        state,
+        StartTestnetRequest {
+            name: Some(PRIMARY.into()),
+            gateways: Some(gateways),
+            peers: Some(peers),
+            binary: None,
+        },
+    )
+    .await
 }
 
 /// Change the size of a running testnet after creation.
@@ -491,6 +1089,7 @@ pub async fn resize_testnet(
     record.stopped_at = None;
     record.error = None;
     state.db.save_testnet(&record)?;
+    let epoch = state.bump_testnet_epoch(id);
     state.emit(
         "testnet",
         None,
@@ -515,7 +1114,7 @@ pub async fn resize_testnet(
 
     // Re-provision with the new topology. On failure the record is marked failed by
     // `build_and_register`; the old nodes are already gone, so surface the error to the caller.
-    let running = build_and_register_with_retry(state, record).await?;
+    let running = build_and_register_with_retry(state, record, epoch).await?;
 
     // Re-materialize every imported instance onto the new nodes with the captured state.
     let summary =
@@ -857,6 +1456,7 @@ mod tests {
         assert_eq!(after.imported_nodes, vec![0, 1, 2]);
         assert_eq!(after.state_hash, state_hash);
         assert_eq!(after.state_len, state_len);
+        assert!(after.metadata["resized_at"].is_string(), "resize timestamp recorded");
         assert_eq!(after.metadata["resize_state_source"], json!("live"));
         assert_eq!(
             grown.nodes.iter().filter(|n| n.hosted.contains(&inst.id)).count(),
@@ -917,6 +1517,146 @@ mod tests {
         }
     }
 
+    /// End-to-end restart + persistence check against real testnets (slow; ignored by default).
+    ///
+    /// ```text
+    /// LOOPHOLE_TEST_DATA_DIR=/tmp/loophole-restart-it cargo test --lib \
+    ///   freenet::testnet::tests::restart_and_workbench_restore_roundtrip -- --ignored --nocapture
+    /// ```
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[ignore]
+    async fn restart_and_workbench_restore_roundtrip() {
+        use crate::config::Config;
+        use crate::presets;
+
+        let data_dir = std::env::var("LOOPHOLE_TEST_DATA_DIR").unwrap_or_else(|_| {
+            format!(
+                "{}/target/restart-test-{}",
+                env!("CARGO_MANIFEST_DIR"),
+                std::process::id()
+            )
+        });
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::env::set_var("LOOPHOLE_DATA_DIR", &data_dir);
+        std::env::remove_var("FREENET_TEST_NETWORK_BASE_DIR");
+
+        let state = AppState::new(Config::from_env()).expect("state");
+        presets::seed(&state).expect("seed presets");
+        let tn = start_testnet_blocking(
+            &state,
+            StartTestnetRequest {
+                name: Some("restart-roundtrip".into()),
+                gateways: Some(1),
+                peers: Some(1),
+                binary: None,
+            },
+        )
+        .await
+        .expect("start testnet");
+        let testnet_id = tn.id.clone();
+        let created_at = tn.created_at.clone();
+        let old_root = tn.run_root.clone();
+
+        let inst = crate::freenet::import_instance(
+            &state,
+            &testnet_id,
+            ImportContractRequest {
+                artifact_id: "preset-calliope-thread-rooms".into(),
+                name: Some("restart-roundtrip-thread".into()),
+                params_hex: None,
+                state_hex: None,
+                all_nodes: true,
+            },
+        )
+        .await
+        .expect("import instance");
+        let state_hash = inst.state_hash.clone();
+        let state_len = inst.state_len;
+        let persisted_state = crate::freenet::contracts::load_persisted_instance_state(&state, &inst.id);
+        assert!(persisted_state.is_some(), "import persists a state snapshot");
+
+        // 1. Restart a running testnet: live state snapshot, same identity, fresh nodes.
+        let restarted = restart_testnet(&state, &testnet_id).await.expect("restart running");
+        assert_eq!(restarted.id, testnet_id);
+        assert_eq!(restarted.name, "restart-roundtrip");
+        assert_eq!(restarted.created_at, created_at);
+        assert_eq!((restarted.gateways, restarted.peers), (1, 1));
+        assert_eq!(restarted.status, TestnetStatus::Running);
+        assert_ne!(restarted.run_root, old_root, "restart re-provisions fresh nodes");
+        assert_eq!(restarted.restart_count, 1);
+        assert!(restarted.last_restarted_at.is_some());
+        let after = state.db.get_instance(&inst.id).unwrap().unwrap();
+        assert_eq!(after.state_hash, state_hash);
+        assert_eq!(after.state_len, state_len);
+        assert_eq!(after.imported_nodes, vec![0, 1]);
+        assert!(after.metadata["restarted_at"].is_string(), "restart timestamp recorded");
+        assert_eq!(after.metadata["restart_state_source"], json!("live"));
+        let smoke = smoke_test(&state, &testnet_id).await.expect("smoke after restart");
+        assert_eq!(smoke["ok"], json!(true), "smoke after restart: {smoke}");
+
+        // 2. Stop keeps the record (and snapshots state); restarting a stopped testnet uses the
+        // persisted snapshot (no live nodes to read from).
+        stop_testnet(&state, &testnet_id).await.expect("stop");
+        let stopped = state.db.get_testnet(&testnet_id).unwrap().unwrap();
+        assert_eq!(stopped.status, TestnetStatus::Stopped);
+        assert!(crate::freenet::contracts::load_persisted_instance_state(&state, &inst.id).is_some());
+        let revived = restart_testnet(&state, &testnet_id).await.expect("restart stopped");
+        assert_eq!(revived.id, testnet_id);
+        assert_eq!(revived.status, TestnetStatus::Running);
+        assert_eq!(revived.restart_count, 2);
+        let after = state.db.get_instance(&inst.id).unwrap().unwrap();
+        assert_eq!(after.state_hash, state_hash);
+        assert_eq!(after.imported_nodes, vec![0, 1]);
+        assert_eq!(after.metadata["restart_state_source"], json!("persisted"));
+
+        // 3. Simulate a workbench restart: snapshot live state, drop the live network/state
+        // without marking the record stopped (status stays Running), then open a fresh state on
+        // the same data dir and run the boot restore.
+        assert_eq!(persist_live_testnets(&state).await, 1);
+        {
+            let removed = state.testnets.lock().await.remove(&testnet_id);
+            drop(removed);
+        }
+        drop(state);
+
+        let state2 = AppState::new(Config::from_env()).expect("state2");
+        presets::seed(&state2).expect("seed presets");
+        restore_persisted_testnets(&state2).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let cur = state2.db.get_testnet(&testnet_id).unwrap().unwrap();
+            let live = state2.testnets.lock().await.contains_key(&testnet_id);
+            if cur.status == TestnetStatus::Running && live && !is_resizing(&state2, &testnet_id) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "boot restore did not bring the testnet back: status={:?} live={live} error={:?}",
+                cur.status, cur.error
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let restored = state2.db.get_testnet(&testnet_id).unwrap().unwrap();
+        assert_eq!(restored.id, testnet_id);
+        assert_eq!(restored.name, "restart-roundtrip");
+        assert_eq!(restored.created_at, created_at);
+        assert_eq!(restored.status, TestnetStatus::Running);
+        assert!(restored.restart_count >= 3, "boot restore counts as a restart: {}", restored.restart_count);
+        let after = state2.db.get_instance(&inst.id).unwrap().unwrap();
+        assert_eq!(after.state_hash, state_hash);
+        assert_eq!(after.state_len, state_len);
+        assert_eq!(after.imported_nodes, vec![0, 1]);
+        assert_eq!(after.metadata["restart_state_source"], json!("persisted"));
+        let smoke = smoke_test(&state2, &testnet_id).await.expect("smoke after restore");
+        assert_eq!(smoke["ok"], json!(true), "smoke after boot restore: {smoke}");
+
+        stop_testnet(&state2, &testnet_id).await.expect("stop restored");
+        if std::env::var("LOOPHOLE_TEST_KEEP").is_err() {
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
+    }
+
     #[test]
     fn resolve_resize_size_rejects_empty_noop_and_out_of_range_requests() {
         let t = testnet(1, 2);
@@ -961,5 +1701,242 @@ mod tests {
         assert!(validate_topology(2, 1).is_ok());
         assert!(validate_topology(1, 0).is_ok());
         assert!(validate_topology(2, 0).is_err());
+    }
+
+    fn temp_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "loophole-testnet-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000_000)
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::config::Config::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.assets_dir = dir.join("assets");
+        cfg.skills_dir = dir.join("skills");
+        (AppState::new(cfg).unwrap(), dir)
+    }
+
+    fn named(id: &str, name: &str, status: TestnetStatus) -> Testnet {
+        Testnet {
+            id: id.into(),
+            name: name.into(),
+            status,
+            gateways: 1,
+            peers: 2,
+            binary: "freenet".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn testnet_names_are_unique_and_auto_names_avoid_collisions() {
+        let (state, dir) = temp_state("names");
+        state
+            .db
+            .save_testnet(&named("tn_primary", "primary", TestnetStatus::Stopped))
+            .unwrap();
+
+        // Explicit names are trimmed and unique case-insensitively across all records.
+        for raw in ["primary", "PRIMARY", "  primary  "] {
+            let err = resolve_new_testnet_name(&state, Some(raw)).unwrap_err().to_string();
+            assert!(
+                err.contains("already in use by testnet tn_primary"),
+                "duplicate {raw:?}: {err}"
+            );
+            assert!(err.contains("names must be unique"), "{err}");
+        }
+        // Invalid names.
+        for raw in ["x".repeat(81).as_str(), "bad\nname"] {
+            let err = resolve_new_testnet_name(&state, Some(raw)).unwrap_err().to_string();
+            assert!(err.contains("testnet name"), "{err}");
+        }
+        // Omitted/blank names generate a fresh unique `lab-<6hex>`.
+        for raw in [None, Some(""), Some("   ")] {
+            let name = resolve_new_testnet_name(&state, raw).unwrap();
+            assert!(name.starts_with("lab-") && name.len() == 10, "auto name: {name}");
+        }
+
+        // Auto-derived names get a numeric suffix instead of colliding.
+        assert_eq!(unique_testnet_name(&state, "asset-abc123").unwrap(), "asset-abc123");
+        state
+            .db
+            .save_testnet(&named("tn_auto1", "asset-abc123", TestnetStatus::Stopped))
+            .unwrap();
+        assert_eq!(unique_testnet_name(&state, "asset-abc123").unwrap(), "asset-abc123-2");
+        state
+            .db
+            .save_testnet(&named("tn_auto2", "asset-abc123-2", TestnetStatus::Stopped))
+            .unwrap();
+        assert_eq!(unique_testnet_name(&state, "asset-abc123").unwrap(), "asset-abc123-3");
+
+        // create_testnet_record rejects duplicate explicit names before any process is spawned.
+        let before = state.db.list_testnets().unwrap().len();
+        let err = create_testnet_record(
+            &state,
+            &StartTestnetRequest {
+                name: Some("PRIMARY".into()),
+                gateways: Some(1),
+                peers: Some(2),
+                binary: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already in use by testnet tn_primary"), "{err}");
+        assert_eq!(state.db.list_testnets().unwrap().len(), before, "nothing persisted");
+
+        let fresh = create_testnet_record(
+            &state,
+            &StartTestnetRequest {
+                name: Some("  fresh-lab  ".into()),
+                gateways: Some(1),
+                peers: Some(2),
+                binary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(fresh.name, "fresh-lab");
+        assert_eq!(fresh.restart_count, 0);
+        assert!(fresh.last_restarted_at.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restart_rejects_unknown_and_starting_testnets() {
+        let (state, dir) = temp_state("restart-errors");
+        state
+            .db
+            .save_testnet(&named("tn_starting", "starting-lab", TestnetStatus::Starting))
+            .unwrap();
+
+        let err = restart_testnet(&state, "tn_missing").await.unwrap_err().to_string();
+        assert!(err.contains("unknown testnet tn_missing"), "{err}");
+        let err = restart_testnet(&state, "tn_starting").await.unwrap_err().to_string();
+        assert!(err.contains("still starting"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_node(alive: bool) -> NodeInfo {
+        NodeInfo {
+            index: 0,
+            role: "gateway".into(),
+            id: "gw0".into(),
+            ws_url: "ws://127.0.0.1:1/v1/contract/command".into(),
+            network_port: 1,
+            data_dir: "/tmp/loophole-nonexistent-node".into(),
+            log_path: "/tmp/loophole-nonexistent-node/peer.log".into(),
+            alive,
+            hosted: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_and_delete_respect_reprovision_guard_and_unknown_ids() {
+        let (state, dir) = temp_state("guard");
+        state
+            .db
+            .save_testnet(&named("tn_guard", "guard-lab", TestnetStatus::Running))
+            .unwrap();
+        let guard = ResizeGuard::acquire(&state, "tn_guard").unwrap();
+        let err = stop_testnet(&state, "tn_guard").await.unwrap_err().to_string();
+        assert!(err.contains("being re-provisioned"), "{err}");
+        let err = delete_testnet(&state, "tn_guard").await.unwrap_err();
+        assert!(
+            matches!(err, ResizeError::Conflict(_)),
+            "delete while re-provisioning must conflict: {err}"
+        );
+        assert!(state.db.get_testnet("tn_guard").unwrap().is_some(), "record kept");
+        drop(guard);
+
+        // Clearing the guard lets delete stop (no live nodes to snapshot) and remove the record.
+        delete_testnet(&state, "tn_guard").await.unwrap();
+        assert!(state.db.get_testnet("tn_guard").unwrap().is_none());
+        let err = stop_testnet(&state, "tn_missing").await.unwrap_err().to_string();
+        assert!(err.contains("unknown testnet tn_missing"), "{err}");
+        let err = delete_testnet(&state, "tn_missing").await.unwrap_err();
+        assert!(
+            matches!(err, ResizeError::NotFound(_)),
+            "delete unknown must be not found: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mark_restarting_records_replayable_event_and_clears_on_drop() {
+        let (state, dir) = temp_state("replay");
+        let t = named("tn_replay", "replay-lab", TestnetStatus::Running);
+        state.db.save_testnet(&t).unwrap();
+        let before = state.testnet_epoch(&t.id);
+
+        let (record, notice) = mark_restarting(&state, &t, true, 2).unwrap();
+        assert_eq!(record.status, TestnetStatus::Starting);
+        assert!(state.testnet_epoch(&t.id) > before, "restart starts a new build generation");
+        {
+            let map = state.restarting.lock().unwrap();
+            let ev = map.get(&t.id).expect("restarting event stored for replay");
+            assert_eq!(ev.kind, "testnet");
+            assert_eq!(ev.data["action"], json!("restarting"));
+            assert_eq!(ev.data["automatic"], json!(true));
+            assert_eq!(ev.data["instances"], json!(2));
+            assert_eq!(ev.data["testnet"]["name"], json!("replay-lab"));
+        }
+        drop(notice);
+        assert!(state.restarting.lock().unwrap().is_empty(), "notice cleared on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_stopped_failed_records_and_rejects_invalid_topology() {
+        let (state, dir) = temp_state("restore-stopped");
+        let mut stopped = named("tn_stopped", "stopped-lab", TestnetStatus::Stopped);
+        stopped.nodes = vec![sample_node(true)];
+        state.db.save_testnet(&stopped).unwrap();
+        let mut failed = named("tn_failed", "failed-lab", TestnetStatus::Failed);
+        failed.error = Some("boom".into());
+        failed.nodes = vec![sample_node(true)];
+        state.db.save_testnet(&failed).unwrap();
+        let mut invalid = named("tn_invalid", "invalid-lab", TestnetStatus::Running);
+        invalid.gateways = 2;
+        invalid.peers = 0;
+        state.db.save_testnet(&invalid).unwrap();
+
+        restore_persisted_testnets(&state).await;
+
+        let s = state.db.get_testnet("tn_stopped").unwrap().unwrap();
+        assert_eq!(s.status, TestnetStatus::Stopped);
+        assert!(s.nodes.iter().all(|n| !n.alive), "stale alive flags corrected");
+        let f = state.db.get_testnet("tn_failed").unwrap().unwrap();
+        assert_eq!(f.status, TestnetStatus::Failed);
+        assert_eq!(f.error.as_deref(), Some("boom"));
+        assert!(f.nodes.iter().all(|n| !n.alive));
+        let inv = state.db.get_testnet("tn_invalid").unwrap().unwrap();
+        assert_eq!(inv.status, TestnetStatus::Failed, "invalid persisted topology is not built");
+        assert!(inv.error.as_deref().unwrap_or("").contains("gateways"), "{:?}", inv.error);
+        assert!(!state.testnets.lock().await.contains_key("tn_invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_primary_rejects_invalid_persisted_topology_without_creating_duplicate() {
+        let (state, dir) = temp_state("primary-invalid");
+        let mut primary = named("tn_primary", "primary", TestnetStatus::Running);
+        primary.gateways = 2;
+        primary.peers = 0;
+        state.db.save_testnet(&primary).unwrap();
+
+        let err = ensure_primary_testnet(&state, 1, 2).await.unwrap_err().to_string();
+        assert!(err.contains("testnet 'primary'"), "{err}");
+        let all = state.db.list_testnets().unwrap();
+        assert_eq!(all.len(), 1, "existing primary record is reused, no duplicate created");
+        assert_eq!(all[0].id, "tn_primary");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

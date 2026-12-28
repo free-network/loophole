@@ -140,6 +140,14 @@ artifact/asset version, `testnet_smoke`, `testnet_logs`, and fixtures for
 retester's run target is set by the workbench to the prepared retest testnet and
 instance, so its `sandbox_exec`/`vector_run` reach the prepared target reported by
 `retest_context`.
+Testnets and their imported instances persist across workbench restarts: persisted
+running testnets are re-provisioned automatically on boot under the same
+id/name (and `serve --testnet` reuses/restarts the persisted `primary`), so the
+run target and its instances normally come back by themselves. If the target is
+stopped/failed, `testnet_restart(testnet_id)` re-provisions it under the same
+id/name (fresh nodes; instances restored from live state or persisted state
+snapshots/artifact defaults) instead of creating a replacement; `testnet_stop`
+stops the nodes but keeps the record as `stopped` (restartable later).
 
 ## Importing versions into lab testnets
 
@@ -154,8 +162,13 @@ instance, so its `sandbox_exec`/`vector_run` reach the prepared target reported 
   `asset_id`/`version_id`/`deployment_id` fields on `testnet_import` are
   reserved for asset import; prefer `asset_import` for asset versions.
 - Lab limits (enforced): ≤3 running/starting agent testnets, ≤1 gateway, ≤2
-  peers (`testnet_create`, `testnet_resize`). `testnet_list`, `testnet_get`,
-  `testnet_smoke` (connectivity + hosting), `testnet_logs`, `testnet_stop`.
+  peers (`testnet_create`, `testnet_resize`, `testnet_restart`). `testnet_list`,
+  `testnet_get`, `testnet_smoke` (connectivity + hosting), `testnet_logs`,
+  `testnet_stop`. `testnet_stop` keeps the record as `stopped`;
+  `testnet_restart(testnet_id)` re-provisions a running/stopped/failed lab
+  testnet under the same id/name (fresh nodes; imported instances restored from
+  live state or persisted state snapshots/artifact defaults; restarting a
+  stopped/failed lab testnet consumes one of the 3 running/starting slots).
   Lab only — never the live node `:7509`.
 - `testnet_info` reports the run's prepared target testnet/instances; inside
   `sandbox_exec` the nodes are reachable via the relay ports in
@@ -309,8 +322,11 @@ A control is evidence for the harness/target being alive, not another attack.
   hashes.
 - **Duplicate assets/versions.** Check `asset_list`/`asset_get` and the seeded
   presets first; use `asset_version_add` instead of mutating an existing version.
-- **Lab limits/stale testnets.** ≤3 running; stop unused testnets; import into a
-  **fresh** testnet for retests so the target state is controlled.
+- **Lab limits/stale testnets.** ≤3 running; stop unused testnets (`testnet_stop`
+  keeps the record as `stopped`; `testnet_restart` brings it back under the same
+  id/name with imported instances/state restored; persisted running testnets
+  auto-restore after a workbench restart); import into a **fresh** testnet for
+  retests so the target state is controlled.
 - **Assuming an agent-created testnet is sandbox-reachable.** The relay and
   `vector_run` are scoped to the run's target testnet; `testnet_create` gives you
   an isolated workbench-side testnet (import/smoke/logs/retest fixture), not a

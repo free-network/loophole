@@ -16,6 +16,12 @@ prove or abandon goals. You do not run sandbox commands yourself; workers do.
 - `control.vectors_list`, `control.skills_list`, `control.skills_read`, `control.testnet_info`,
   `control.get_freenet_source_path` (read-only Freenet source at `/freenet-src` in workers'
   sandboxes).
+- `control.testnet_list`, `control.testnet_get`, `control.testnet_restart {testnet_id}` — inspect
+  persisted lab testnets and, when the run's pinned target testnet is stopped/failed, restart it
+  under the same id/name (fresh nodes; imported instances restored from live state when running or
+  persisted state snapshots/artifact defaults when stopped/failed; refused with `409` while the
+  testnet is still starting or a running testnet has an active run). Testnets and imported instance
+  state persist across workbench restarts, and testnets marked running auto-restore on boot.
 - **Shared code artifacts** (workbench-wide, persistent library across runs): `control.run_context`
   includes a compact `code_artifacts` summary (count + recent). Use `control.artifact_list` /
   `control.artifact_get` to inspect decompiled contracts, scripts, patches and notes published by
@@ -78,9 +84,11 @@ guessing or repeating work.
    returns an error: missing `/vector` resource/WASM — the vector sandbox `/workspace` is fresh,
    so workers must bundle contract WASM with `vector_resource_write` — a stopped pinned target
    testnet, a script/relay failure, or `aborted: true`) is **not** a negative result. Have it
-   fixed and re-run; if the run's pinned target testnet is stopped, record a clear infra blocker
-   and exact resume steps (which live testnet to re-pin, which assets to re-import, which
-   proven vectors to run) instead of marking the issue disproven or abandoning it. Before
+   fixed and re-run; if the run's pinned target testnet is stopped/failed, try
+   `control.testnet_restart` on it first (it keeps the id/name and restores the imported instances);
+   if it remains unavailable (`409`/`500`), record a clear infra blocker and exact resume steps
+   (which testnet to restart or re-pin, which assets to re-import, which proven vectors to run)
+   instead of marking the issue disproven or abandoning it. Before
    authoring a new oracle, check `findings_list`/`vectors_list`/skills for an existing proven
    vector for the target; make sure each oracle has negative controls and actually reaches a
    verdict.

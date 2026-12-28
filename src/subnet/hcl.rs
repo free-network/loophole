@@ -65,6 +65,7 @@ pub const CONTROL_TOOLS: &[&str] = &[
     "testnet_create",
     "testnet_stop",
     "testnet_resize",
+    "testnet_restart",
     "testnet_smoke",
     "testnet_logs",
     "testnet_import",
@@ -133,6 +134,7 @@ pub const TOOLS_TOOLS: &[&str] = &[
     "testnet_create",
     "testnet_stop",
     "testnet_resize",
+    "testnet_restart",
     "testnet_smoke",
     "testnet_logs",
     "testnet_import",
@@ -1131,6 +1133,7 @@ mod tests {
         }
         for name in [
             "testnet_create",
+            "testnet_restart",
             "fetch_crate_source",
             "crate_source_list",
             "skill_resource",
@@ -1170,8 +1173,19 @@ mod tests {
                 "tools idempotent must not include browser tool {name}"
             );
         }
-        assert_eq!(hcl_control.len(), 62, "control tool count");
-        assert_eq!(hcl_tools.len(), 71, "tools tool count");
+        assert_eq!(hcl_control.len(), 63, "control tool count");
+        assert_eq!(hcl_tools.len(), 72, "tools tool count");
+        // Restarting replaces nodes and the run root, so it is never idempotent.
+        for name in [
+            "testnet_create",
+            "testnet_stop",
+            "testnet_resize",
+            "testnet_restart",
+            "testnet_import",
+        ] {
+            assert!(!CONTROL_IDEMPOTENT.contains(&name), "mutating {name} must not be idempotent");
+            assert!(!TOOLS_IDEMPOTENT.contains(&name), "mutating {name} must not be idempotent");
+        }
         // Shared code-artifact tools are exposed on both servers (planner/worker/
         // reverse); the policy + dispatch retester allowlist gates the clean-room
         // retester (see subnet::policy::tests).

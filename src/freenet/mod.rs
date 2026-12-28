@@ -18,7 +18,9 @@ pub use contracts::{
     get_instance_state, import_instance, manual_update, register_contract,
 };
 pub use testnet::{
-    list_node_logs, live_ws_urls, resize_testnet, smoke_test, start_testnet,
-    start_testnet_blocking, stop_testnet,
+    ensure_primary_testnet, list_node_logs, live_ws_urls, persist_live_testnets,
+    resolve_new_testnet_name, restore_persisted_testnets, restart_testnet, resize_testnet,
+    smoke_test, start_testnet, start_testnet_blocking, stop_testnet,
+    unique_testnet_name,
 };
 pub use ws::{Reply, WsClient};

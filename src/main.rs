@@ -342,11 +342,22 @@ enum TestnetCmd {
         #[arg(long)]
         peers: Option<usize>,
     },
+    /// Restart a persisted testnet under the same id/name (re-provisions nodes,
+    /// re-materializes imported instances from persisted/live state).
+    Restart {
+        id: String,
+    },
     List,
     Get {
         id: String,
     },
+    /// Stop a testnet's node processes but keep its record (status=stopped;
+    /// restartable later).
     Stop {
+        id: String,
+    },
+    /// Remove a testnet record (stops it first if live).
+    Remove {
         id: String,
     },
     Smoke {
@@ -524,18 +535,10 @@ fn build_state(cfg: Config) -> Result<Arc<AppState>> {
         Ok(n) => tracing::warn!(runs = n, "marked interrupted runs as failed"),
         Err(e) => tracing::warn!("recover_interrupted failed: {e:#}"),
     }
-    // Child `freenet` processes do not survive the server, so any testnet still marked
-    // starting/running in the DB is stale. Reconcile it before a new one is started.
-    if let Ok(testnets) = state.db.list_testnets() {
-        for mut t in testnets {
-            if matches!(t.status, TestnetStatus::Starting | TestnetStatus::Running) {
-                t.status = TestnetStatus::Stopped;
-                t.stopped_at = Some(now_iso());
-                t.error = Some("server restarted; node processes are no longer live".into());
-                let _ = state.db.save_testnet(&t);
-            }
-        }
-    }
+    // Testnet records persist across restarts: previously running/starting testnets
+    // are re-provisioned on server boot by `freenet::testnet::restore_persisted_testnets`
+    // (and `serve --testnet` ensures a running `primary` via `ensure_primary_testnet`).
+    // Non-server commands (init/archive/sandbox/skills) must not mutate testnet state.
     state.sync_asset_graph().ok();
     Ok(state)
 }
@@ -626,15 +629,12 @@ async fn main() -> Result<()> {
         } => {
             let state = build_state(cfg)?;
             if testnet || demo_run {
-                println!("starting embedded testnet (1 gateway + {peers} peers)…");
-                let req = StartTestnetRequest {
-                    name: Some("primary".into()),
-                    gateways: Some(gateways),
-                    peers: Some(peers),
-                    binary: None,
-                };
-                let t = freenet_loophole::freenet::start_testnet_blocking(&state, req).await?;
-                println!("testnet {} ready at {}", t.id, t.run_root.clone().unwrap_or_default());
+                println!("ensuring embedded testnet `primary` ({gateways} gateway(s) + {peers} peer(s))…");
+                let t = freenet_loophole::freenet::testnet::ensure_primary_testnet(
+                    &state, gateways, peers,
+                )
+                .await?;
+                println!("testnet {} ({}) ready at {}", t.id, t.name, t.run_root.clone().unwrap_or_default());
                 if demo_run {
                     let ids = parse_csv(&vectors).unwrap_or_else(implemented_vector_ids);
                     let run = pipeline::create_run(
@@ -704,8 +704,9 @@ async fn main() -> Result<()> {
             no_report,
         } => {
             let state = build_state(cfg)?;
+            let demo_name = freenet_loophole::freenet::testnet::unique_testnet_name(&state, "demo")?;
             let req = StartTestnetRequest {
-                name: Some("demo".into()),
+                name: Some(demo_name),
                 gateways: Some(gateways),
                 peers: Some(peers),
                 binary: None,
@@ -752,6 +753,9 @@ async fn main() -> Result<()> {
             if serve {
                 server::serve(state, &cli.addr).await
             } else {
+                // A one-shot demo must not leave a testnet marked running (the next
+                // workbench boot would otherwise automatically restore it).
+                let _ = freenet_loophole::freenet::stop_testnet(&state, &t.id).await;
                 println!("\nstate persisted at {}", state.config.data_dir.display());
                 Ok(())
             }
@@ -782,7 +786,15 @@ async fn main() -> Result<()> {
                     .await?;
                     print_json(&v);
                 }
-                TestnetCmd::Stop { id } => print_json(&delete_json(&client, &format!("{base}/api/testnets/{id}")).await?),
+                TestnetCmd::Restart { id } => {
+                    print_json(&post_json(&client, &format!("{base}/api/testnets/{id}/restart"), &json!({})).await?);
+                }
+                TestnetCmd::Stop { id } => {
+                    print_json(&post_json(&client, &format!("{base}/api/testnets/{id}/stop"), &json!({})).await?);
+                }
+                TestnetCmd::Remove { id } => {
+                    print_json(&delete_json(&client, &format!("{base}/api/testnets/{id}")).await?);
+                }
                 TestnetCmd::Smoke { id } => print_json(&post_json(&client, &format!("{base}/api/testnets/{id}/smoke"), &json!({})).await?),
                 TestnetCmd::Logs { id, node, lines } => print_json(&get_json(&client, &format!("{base}/api/testnets/{id}/logs?node={node}&lines={lines}")).await?),
             }

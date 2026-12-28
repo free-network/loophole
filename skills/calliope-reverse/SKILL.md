@@ -289,7 +289,9 @@ Evidence/fact rules:
   it hosts conflicting instances, stick to the direct-WASM probes or ask for a
   fresh run/testnet scope. `testnet_create` starts an extra testnet for
   workbench-side import/smoke/logs and retest fixtures; its nodes are not
-  automatically in the run relay.
+  automatically in the run relay. To refresh an existing stopped/failed lab
+  testnet in place, use `testnet_restart` (same id/name, instances restored)
+  instead of creating another; `testnet_stop` keeps the record as `stopped`.
 - Host paths in `fixtures.md` (`target-contract/`, `research/calliope/`,
   `assets/...`) are provenance; inside the sandbox use `/skills/...`,
   `/workspace`, `/freenet-src`, `/crate-src`.
@@ -395,10 +397,16 @@ and `contract-reverse-engineering`). Call `_display` (short transcript label) an
    For non-asset artifacts/presets use `testnet_import(testnet_id, artifact_id?,
    preset/kind alias, params_hex?, state_hex?, name?, all_nodes?)`. Lab limits:
    ≤3 running/starting agent testnets, ≤1 gateway, ≤2 peers (`testnet_create`,
-   `testnet_list`, `testnet_get`, `testnet_stop`, `testnet_resize`,
-   `testnet_smoke`, `testnet_logs`). `testnet_create` creates an additional
-   isolated testnet for `testnet_import`/`asset_import`/`testnet_smoke`/
-   `testnet_logs` and retest fixtures; it does not change the run target/relay.
+   `testnet_list`, `testnet_get`, `testnet_stop`, `testnet_restart`,
+   `testnet_resize`, `testnet_smoke`, `testnet_logs`). `testnet_create` creates
+   an additional isolated testnet for `testnet_import`/`asset_import`/
+   `testnet_smoke`/`testnet_logs` and retest fixtures; it does not change the run
+   target/relay. `testnet_stop` keeps the record as `stopped`;
+   `testnet_restart(testnet_id)` re-provisions a running/stopped/failed lab
+   testnet under the same id/name (fresh nodes; imported instances restored from
+   live state or persisted state snapshots/artifact defaults). Testnets and
+   imported instance state persist across workbench restarts; persisted running
+   testnets auto-restore on boot under the same ids/names.
    Never target `:7509`; `testnet_info` reports the run's prepared lab target.
 7. **Build a retest fixture** (e.g. for a fixed or alternative board/thread):
    - add the version: `asset_version_add(asset_id="<calliope_board asset id>",

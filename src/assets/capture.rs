@@ -1227,6 +1227,8 @@ fn testnet_summary(t: &Testnet, live: bool) -> Value {
         "node_count": t.nodes.len(),
         "created_at": t.created_at,
         "started_at": t.started_at,
+        "restart_count": t.restart_count,
+        "last_restarted_at": t.last_restarted_at,
     })
 }
 
@@ -1301,7 +1303,7 @@ async fn select_or_create_testnet(
                 .chars()
                 .take(24)
                 .collect();
-            format!("asset-{short}")
+            crate::freenet::testnet::unique_testnet_name(state, &format!("asset-{short}"))?
         }
     };
     let t = crate::freenet::start_testnet_blocking(
@@ -1449,4 +1451,3 @@ pub async fn import_to_testnet(
         "state_len": prepared.state_len,
     }))
 }
-

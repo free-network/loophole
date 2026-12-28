@@ -138,8 +138,10 @@ scripts correctly):
   contract in-script). `vector_validate` warns about `/workspace/` paths and unbundled `.wasm`
   references.
 - **Check the run's pinned target testnet is running** (`testnet_get`) before `vector_run`; a
-  stopped testnet makes every oracle fail ("target testnet … is not running"). That is an infra
-  blocker for the operator (re-pin / start a testnet) — not a negative result.
+  stopped testnet makes every oracle fail ("target testnet … is not running"). Persisted running
+  testnets auto-restore after a workbench restart; a stopped/failed target can be restarted under
+  the same id/name (`testnet_restart` / `POST /api/testnets/:id/restart`). That is an infra blocker
+  for the operator (restart / re-pin / start another testnet) — not a negative result.
 - **A verdict that could not run must say so**: set `"aborted": true` (+ `"error"`/summary) when the
   script cannot reach a verdict. The workbench returns a tool **error** for aborted verdicts (and
   detects legacy `"oracle aborted: …"`/traceback summaries) so the run is failed and the oracle is

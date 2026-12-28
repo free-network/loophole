@@ -294,6 +294,13 @@ pub struct Testnet {
     pub error: Option<String>,
     #[serde(default)]
     pub nodes: Vec<NodeInfo>,
+    /// Number of times this testnet record has been re-provisioned by a restart
+    /// (manual restart or automatic restore after a workbench restart).
+    #[serde(default)]
+    pub restart_count: u32,
+    /// When this testnet was last restarted/re-provisioned (keeps `created_at`).
+    #[serde(default)]
+    pub last_restarted_at: Option<String>,
 }
 
 impl Testnet {
