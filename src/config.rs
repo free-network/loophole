@@ -42,6 +42,9 @@ pub struct Config {
     pub agent_hook_token: String,
     /// Agent prompt directory (default prompts/agent).
     pub prompts_dir: PathBuf,
+    /// Default live Freenet node WS URL for read-only asset capture
+    /// (`LOOPHOLE_REAL_NODE_URL`, default `ws://127.0.0.1:7509/v1/contract/command`).
+    pub real_node_url: String,
 }
 
 /// Generate or load a random bearer token persisted with 0600 permissions.
@@ -133,6 +136,10 @@ impl Config {
             manifest_dir().join("prompts/agent").to_string_lossy().to_string(),
         ));
         let crate_cache_dir = crate_cache_dir_from_env(&data_dir);
+        let real_node_url = match std::env::var("LOOPHOLE_REAL_NODE_URL") {
+            Ok(v) if !v.trim().is_empty() => crate::assets::capture::normalize_node_url(Some(&v)),
+            _ => crate::assets::capture::DEFAULT_REAL_NODE_URL.to_string(),
+        };
         Self {
             data_dir,
             bind,
@@ -179,6 +186,7 @@ impl Config {
             agent_mcp_token,
             agent_hook_token,
             prompts_dir,
+            real_node_url,
         }
     }
 
