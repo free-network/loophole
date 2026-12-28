@@ -198,7 +198,7 @@ async fn a_hook_running_when_the_hub_stops_is_settled_by_on_lost_after() {
     let hub = start().await;
     common::net::node_ready(&hub, "s").await;
     llm.push(WORKER, |_| tool_call("c1", "list_types", json!({})));
-    let id = common::id_of(&hub.op(&Addr::root(), subnet_core::proto::Op::Spawn { ty: "worker".into(), prompt: "go".into(), tenant: None }).await.unwrap());
+    let id = common::id_of(&hub.op(&Addr::root(), subnet_core::proto::Op::Spawn { ty: "worker".into(), prompt: "go".into(), tenant: None, unbounded_children: None }).await.unwrap());
     for _ in 0..200 {
         if hub.list_agents().await.iter().any(|a| a.id == id && !a.hooks.is_empty()) {
             break;
@@ -306,7 +306,7 @@ async fn a_url_hook_sends_its_credential_and_the_tenant() {
     n.node("s").await;
     n.llm.push(WORKER, |_| common::llm::tool_calls(&[("c1", "list_types", json!({})), ("c2", "list_agents", json!({}))]));
     n.llm.push(WORKER, |_| text(&["done"]));
-    n.hub.op(&Addr::root(), subnet_core::proto::Op::Spawn { ty: "worker".into(), prompt: "go".into(), tenant: Some("acme".into()) }).await.unwrap();
+    n.hub.op(&Addr::root(), subnet_core::proto::Op::Spawn { ty: "worker".into(), prompt: "go".into(), tenant: Some("acme".into()), unbounded_children: None }).await.unwrap();
     assert_eq!(n.mail().await["content"], "done");
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "the unsigned hook never asked: {seen:?}");

@@ -310,6 +310,12 @@ pub struct SpawnArgs {
     /// agent's descendants inherit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Operators only: disable the worker budget bound for this agent's
+    /// descendants (each child gets its type's full token limit and nothing
+    /// is reserved from its parent; default: bounded). Agents' children
+    /// inherit their parent's setting and may not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unbounded_children: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -750,7 +756,7 @@ pub fn registry(hub: Arc<Hub>) -> Registry<Principal> {
     let h = hub.clone();
     r.add::<Spawn, _, _>(move |c, a| {
         let h = h.clone();
-        async move { Ok(h.spawn_for(&c.addr, &a.ty, a.prompt, a.tenant).await?) }
+        async move { Ok(h.spawn_with(&c.addr, &a.ty, a.prompt, a.tenant, a.unbounded_children).await?) }
     });
     let h = hub.clone();
     r.add::<RunScript, _, _>(move |c, a| {

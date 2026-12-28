@@ -48,3 +48,36 @@ flow (the rest of the snapshot stays as taken):
 The workbench calls this from `POST /api/runs/:id/tokens` (`src/subnet/mod.rs`
 `grant_run_tokens`): an active run's planner is topped up in place; a run that failed on its
 token budget is resumed with a fresh planner carrying the grant via `Run.token_grant_pending`.
+
+## Local changes on top of the snapshot (unbounded worker budgets)
+
+The workbench can spawn a run's planner with the worker token-budget bound disabled, so workers
+may use up to all tokens available to the run instead of being carved out of the planner's budget:
+
+- `Spec.unbounded_children: bool` (`crates/core/src/agent.rs`; default `false`, omitted from JSON
+  when false, inherited by descendants). `Op::Spawn.unbounded_children: Option<bool>`
+  (`crates/core/src/proto.rs`; old JSON without it still parses) and `SpawnArgs.unbounded_children`
+  (`crates/subnet/src/api.rs`, `POST /v1/agents` / `spawn`).
+- `Hub::spawn_with(caller, ty, prompt, tenant, unbounded_children)` (`crates/subnet/src/hub/mod.rs`);
+  `Hub::spawn` and `Hub::spawn_for` keep their signatures and delegate with `None`. Both the API/RPC
+  handler and `Op::Spawn` dispatch use `spawn_with`.
+- Semantics: a root spawned with `Some(true)` gets `Spec.unbounded_children = true`; its children
+  inherit the flag. Under an unbounded parent (or any descendant of one), a child gets its type's
+  full `budget.max_tokens` (`None` = unlimited; a finite type cap still applies exactly), nothing is
+  reserved from the parent (`ChildSpawned.reserved = 0`), and the half-of-what's-left rule and the
+  less-than-a-tenth-of-the-type-cap refusal are skipped. `max_depth`, `max_children` and
+  `cached_percent` rules are unchanged, and a `Some(0)` child type is still refused as "token
+  budget exhausted". `current_spec` preserves the flag across upgrades, like budget and tenant.
+- Operators only: an agent caller (`Addr::Agent`) passing `Some` is rejected `Forbidden` (children
+  inherit their parent's setting, mirroring the tenant rule). The built-in `spawn_agent` tool always
+  constructs `unbounded_children: None`, so agents can't set it through their tool schema.
+- Tests: `unbounded_parent_gives_children_their_full_type_budget`,
+  `unbounded_parent_gives_a_finite_type_its_exact_cap_and_reserves_nothing`,
+  `unbounded_children_is_inherited_by_descendants`,
+  `unbounded_parent_still_refuses_a_zero_token_child_type`,
+  `agents_cannot_set_their_childrens_budget_bound` (`subnet` `tests/hub.rs`, run with
+  `SUBNET_TEST_DB=sqlite`); `subnet-core`'s `proto::tests::op_wire_format` and
+  `tools::tests::spawn_args` cover the wire format and built-in tool construction.
+
+The workbench passes the flag when spawning the planner/root agent (`POST /v1/agents` with
+`"unbounded_children": true` for unbounded workers or `false` for bounded mode).

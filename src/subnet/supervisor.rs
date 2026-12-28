@@ -54,7 +54,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::client::{AgentSummary, HubClient};
+use super::client::{AgentSummary, HubClient, Spawned};
 use super::hcl::{self, GOALS_MIXTURE, PLANNER_MIXTURE};
 use super::policy;
 use super::sidecar;
@@ -626,11 +626,13 @@ pub fn build_context_text(state: &AppState, run: &Run) -> String {
          - max_wall_secs={}\n\
          - max_rounds={} (supervisor `continue` re-prompts)\n\
          - token_budget={} (prompt+completion tokens across all agents)\n\
-         - Workers inherit from the planner tree: a spawned worker/reverse gets up to half of the planner's remaining tree budget (reserved from the tree) unless a per-type cap is set; the planner tree is topped up to at least the run token budget when it is finite. Each spawn keeps its reservation for the run, so favour focused intents.\n\
+         - worker_budget_unbounded={} — {}\n\
          - network_default={} ; allow_nix={}\n",
         budget_label(run.max_wall_secs),
         budget_label(run.max_rounds as u64),
         budget_label(run.token_budget as u64),
+        run.worker_budget_unbounded,
+        crate::subnet::worker_budget_rule(run.worker_budget_unbounded),
         run.network_default.as_deref().unwrap_or("lab+web"),
         run.allow_nix,
     ));
@@ -823,6 +825,25 @@ impl Sup {
 
     fn primary_agent(&self) -> Option<String> {
         self.planner_id.clone().or_else(|| self.goals_id.clone())
+    }
+
+    /// Spawn a top-level agent (goals or planner) for this run, propagating the
+    /// run's worker-budget mode (`unbounded_children = run.worker_budget_unbounded`)
+    /// so the children it spawns follow the same rule. Records the mirrored row.
+    async fn spawn_root(&mut self, mixture: &str, prompt: &str, role: &str) -> Result<Spawned> {
+        let run = self.run_row()?;
+        let sp = self
+            .hub
+            .spawn_with_unbounded_children(
+                mixture,
+                prompt,
+                Some(&self.tenant),
+                run.worker_budget_unbounded,
+            )
+            .await
+            .with_context(|| format!("spawn {role} agent"))?;
+        self.record_spawned(&sp.id, &sp.ty, None, role)?;
+        Ok(sp)
     }
 
     // ---- agent refresh / mirroring ---------------------------------------
@@ -1969,10 +1990,12 @@ impl Sup {
     /// finite token budget and the planner's finite `max_tokens` is below it, top
     /// the planner up once (the run-level cap stays the hard limit).
     ///
-    /// Worker/reverse agents inherit their grant from the planner tree (at most
-    /// half of its remaining budget), so without this alignment a run budget
-    /// larger than the planner type budget (e.g. a 20M/35M run against the 8M
-    /// planner default) would be unreachable by the tree.
+    /// In bounded mode (`worker_budget_unbounded=false`) worker/reverse agents
+    /// inherit their grant from the planner tree (at most half of its remaining
+    /// budget), so without this alignment a run budget larger than the planner
+    /// type budget (e.g. a 20M/35M run against the 8M planner default) would be
+    /// unreachable by the tree. In unbounded mode (default) workers get their
+    /// per-type cap directly, but the planner's own cap still needs headroom.
     async fn ensure_planner_tree_budget(&mut self) {
         if self.planner_budget_synced {
             return;
@@ -2049,12 +2072,7 @@ impl Sup {
                 .collect();
             if goal_mode == "decompose" && existing_goals.is_empty() {
                 let prompt = build_goals_prompt(&self.state, &run)?;
-                let sp = self
-                    .hub
-                    .spawn(GOALS_MIXTURE, &prompt, Some(&self.tenant))
-                    .await
-                    .context("spawn goals agent")?;
-                self.record_spawned(&sp.id, &sp.ty, None, "goals")?;
+                let sp = self.spawn_root(GOALS_MIXTURE, &prompt, "goals").await?;
                 let goals_id = sp.id.clone();
                 self.goals_id = Some(sp.id);
                 // Queued operator grant: let the goals agent benefit too, but keep the grant
@@ -2062,12 +2080,7 @@ impl Sup {
                 self.apply_pending_grant_to(&goals_id, false).await;
             } else {
                 let prompt = build_planner_prompt(&self.state, &run, &agents_goals(&self.state, &self.run_id))?;
-                let sp = self
-                    .hub
-                    .spawn(PLANNER_MIXTURE, &prompt, Some(&self.tenant))
-                    .await
-                    .context("spawn planner agent")?;
-                self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
+                let sp = self.spawn_root(PLANNER_MIXTURE, &prompt, "planner").await?;
                 let planner_id = sp.id.clone();
                 self.planner_id = Some(sp.id);
                 self.planner_budget_synced = false;
@@ -2194,12 +2207,7 @@ impl Sup {
                         }
                         let run = self.run_row()?;
                         let prompt = build_planner_prompt(&self.state, &run, &goals_list)?;
-                        let sp = self
-                            .hub
-                            .spawn(PLANNER_MIXTURE, &prompt, Some(&self.tenant))
-                            .await
-                            .context("spawn planner agent")?;
-                        self.record_spawned(&sp.id, &sp.ty, None, "planner")?;
+                        let sp = self.spawn_root(PLANNER_MIXTURE, &prompt, "planner").await?;
                         let planner_id = sp.id.clone();
                         self.planner_id = Some(sp.id);
                         self.planner_budget_synced = false;
@@ -2220,12 +2228,7 @@ impl Sup {
                         // only happen if the first spawn failed transiently).
                         let run = self.run_row()?;
                         let prompt = build_goals_prompt(&self.state, &run)?;
-                        let sp = self
-                            .hub
-                            .spawn(GOALS_MIXTURE, &prompt, Some(&self.tenant))
-                            .await
-                            .context("spawn goals agent")?;
-                        self.record_spawned(&sp.id, &sp.ty, None, "goals")?;
+                        let sp = self.spawn_root(GOALS_MIXTURE, &prompt, "goals").await?;
                         let goals_id = sp.id.clone();
                         self.goals_id = Some(sp.id);
                         self.apply_pending_grant_to(&goals_id, false).await;
@@ -2270,8 +2273,9 @@ impl Sup {
             let _ = self.sync_run_usage(&agents);
             // A pending operator token grant is applied to the planner once it exists.
             self.apply_pending_grant_to_planner().await;
-            // Keep the planner tree able to spend the run's whole token budget
-            // (workers inherit their budgets from it).
+            // Keep the planner tree aligned to the run's token budget: the planner
+            // itself can then spend up to the run budget, and in bounded mode workers
+            // inherit a share of it.
             self.ensure_planner_tree_budget().await;
 
             if planner.phase == "failed" {
@@ -3169,6 +3173,7 @@ pub async fn fork(state: &Arc<AppState>, run_id: &str) -> Result<Run> {
         max_wall_secs: src.max_wall_secs,
         max_rounds: src.max_rounds,
         max_agents: src.max_agents,
+        worker_budget_unbounded: src.worker_budget_unbounded,
         asset_ids: src.asset_ids.clone(),
         // A fork starts without any queued operator token grant.
         token_grant_pending: 0,
@@ -3649,6 +3654,7 @@ mod tests {
             worker_count: 3,
             max_tool_calls: 5,
             max_agents: 2,
+            worker_budget_unbounded: true,
             ..Default::default()
         };
         state.db.save_run(&run).unwrap();
@@ -3671,10 +3677,34 @@ mod tests {
             "{ctx}"
         );
         assert!(
-            ctx.contains("Workers inherit from the planner tree")
-                && ctx.contains("up to half of the planner's remaining tree budget")
+            ctx.contains("worker_budget_unbounded=true")
+                && ctx.contains("Worker budget bounding is disabled")
+                && ctx.contains("up to all tokens available to the run")
                 && ctx.contains("topped up to at least the run token budget"),
-            "the planner context must explain worker budget inheritance:\n{ctx}"
+            "the planner context must explain the default unbounded worker budget mode:\n{ctx}"
+        );
+        assert!(
+            !ctx.contains("up to half of the planner's remaining tree budget"),
+            "unbounded mode must not describe the bounded share rule:\n{ctx}"
+        );
+        // Bounded mode (legacy): the context switches to the half-of-remaining rule.
+        let bounded = Run {
+            id: "run_ctx_bounded".into(),
+            worker_budget_unbounded: false,
+            ..run.clone()
+        };
+        state.db.save_run(&bounded).unwrap();
+        let ctx_bounded = build_context_text(&state, &bounded);
+        assert!(
+            ctx_bounded.contains("worker_budget_unbounded=false")
+                && ctx_bounded.contains("Workers inherit from the planner tree")
+                && ctx_bounded.contains("up to half of the planner's remaining tree budget")
+                && ctx_bounded.contains("topped up to at least the run token budget"),
+            "the planner context must explain worker budget inheritance in bounded mode:\n{ctx_bounded}"
+        );
+        assert!(
+            !ctx_bounded.contains("Worker budget bounding is disabled"),
+            "bounded mode must not describe the unbounded rule:\n{ctx_bounded}"
         );
         for legacy in ["max_agents=", "max_tool_calls=", "worker_count=", "spawn at most"] {
             assert!(!ctx.contains(legacy), "legacy limit text {legacy:?} must be gone:\n{ctx}");
@@ -3709,5 +3739,115 @@ mod tests {
             "an unlimited run budget has nothing to align to"
         );
         assert_eq!(Sup::planner_budget_top_up(Some(0), 5_000_000), 5_000_000);
+    }
+
+    #[tokio::test]
+    async fn spawn_root_propagates_the_run_worker_budget_mode() {
+        #[derive(Clone)]
+        struct Captured {
+            bodies: Arc<Mutex<Vec<Value>>>,
+            next: Arc<std::sync::atomic::AtomicU64>,
+        }
+        async fn spawn_handler(
+            axum::extract::State(cap): axum::extract::State<Captured>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            cap.bodies.lock().unwrap().push(body);
+            let n = cap.next.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({
+                "id": format!("00000000-0000-0000-0000-{n:012}"),
+                "type": "loophole-planner@h"
+            }))
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lp-sup-spawn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000_000)
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::config::Config::from_env();
+        cfg.data_dir = dir.clone();
+        cfg.assets_dir = dir.join("assets");
+        cfg.skills_dir = dir.join("skills");
+        let state = AppState::new(cfg).unwrap();
+        let run = Run {
+            id: "run_spawn_mode".into(),
+            goal: "check worker budget mode propagation".into(),
+            kind: RunKind::Autonomous,
+            worker_budget_unbounded: false,
+            ..Default::default()
+        };
+        state.db.save_run(&run).unwrap();
+
+        let captured = Captured {
+            bodies: Arc::new(Mutex::new(Vec::new())),
+            next: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        let app = axum::Router::new()
+            .route("/v1/agents", axum::routing::post(spawn_handler))
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut sup = Sup {
+            state: state.clone(),
+            run_id: run.id.clone(),
+            tenant: run.id.clone(),
+            hub: HubClient::new(format!("http://{addr}"), "test-token", reqwest::Client::new()),
+            poll: Duration::from_millis(10),
+            planner_id: None,
+            goals_id: None,
+            started: Instant::now(),
+            rounds: 0,
+            prompted_seq: None,
+            wrapup: None,
+            paused: false,
+            last_usage_total: 0,
+            last_executed_calls: 0,
+            last_agents: 0,
+            cursor: HashMap::new(),
+            reported_seq: HashMap::new(),
+            finalized: false,
+            planner_budget_synced: false,
+        };
+
+        // Bounded run: the planner spawn carries unbounded_children=false.
+        sup.spawn_root(PLANNER_MIXTURE, "plan", "planner").await.unwrap();
+        // Flip to unbounded: the next spawn carries unbounded_children=true.
+        state
+            .update_run(&run.id, |r| {
+                r.worker_budget_unbounded = true;
+            })
+            .unwrap();
+        sup.spawn_root(PLANNER_MIXTURE, "plan again", "planner").await.unwrap();
+
+        let bodies = captured.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "two spawn requests: {bodies:#?}");
+        assert_eq!(bodies[0]["type"], PLANNER_MIXTURE);
+        assert_eq!(bodies[0]["tenant"], run.id.as_str());
+        assert_eq!(
+            bodies[0]["unbounded_children"], false,
+            "bounded run requests bounded workers: {bodies:#?}"
+        );
+        assert_eq!(
+            bodies[1]["unbounded_children"], true,
+            "unbounded run disables worker budget bounding: {bodies:#?}"
+        );
+        let rows = state.db.list_subnet_agents(&run.id).unwrap();
+        assert!(
+            rows.iter().any(|r| r.role == "planner" && r.agent_id == "00000000-0000-0000-0000-000000000001"),
+            "spawned planner mirrored: {rows:#?}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

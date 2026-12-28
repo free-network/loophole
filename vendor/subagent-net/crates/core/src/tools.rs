@@ -201,7 +201,7 @@ pub fn builtin_op(call: &ToolCall) -> Option<Result<Op, String>> {
 
     let a = &call.function.arguments;
     Some(match call.function.name.as_str() {
-        "spawn_agent" => parse::<Spawn>(a).map(|s| Op::Spawn { ty: s.ty, prompt: s.prompt, tenant: None }),
+        "spawn_agent" => parse::<Spawn>(a).map(|s| Op::Spawn { ty: s.ty, prompt: s.prompt, tenant: None, unbounded_children: None }),
         "send_message" => parse::<Send>(a).map(|s| Op::Send { to: s.to, content: s.content }),
         "list_agents" => Ok(Op::ListAgents),
         "list_types" => Ok(Op::ListTypes),
@@ -260,7 +260,13 @@ mod tests {
     fn spawn_args() {
         assert_eq!(
             builtin_op(&call("spawn_agent", r#"{"type":"coder","prompt":"go"}"#)).unwrap().unwrap(),
-            Op::Spawn { ty: "coder".into(), prompt: "go".into(), tenant: None }
+            Op::Spawn { ty: "coder".into(), prompt: "go".into(), tenant: None, unbounded_children: None }
+        );
+        // Agents can't ask for unbounded children through the built-in: it
+        // ignores the field and always constructs `None`.
+        assert_eq!(
+            builtin_op(&call("spawn_agent", r#"{"type":"coder","prompt":"go","unbounded_children":true}"#)).unwrap().unwrap(),
+            Op::Spawn { ty: "coder".into(), prompt: "go".into(), tenant: None, unbounded_children: None }
         );
     }
 

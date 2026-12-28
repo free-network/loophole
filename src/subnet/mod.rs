@@ -47,6 +47,22 @@ use std::sync::Arc;
 
 pub type App = Arc<AppState>;
 
+/// Canonical worker token-budget rule text embedded in the supervisor context,
+/// `run_context.rules` and docs/tests.
+///
+/// `unbounded` is the default (worker budget bounding disabled): each spawned
+/// worker/reverse gets its per-type cap from Settings (unlimited by default)
+/// and reserves nothing from the planner tree, so it may spend up to all tokens
+/// available to the run. `false` is the legacy bounded mode: at most half of
+/// the planner's remaining tree budget, reserved from the tree.
+pub fn worker_budget_rule(unbounded: bool) -> &'static str {
+    if unbounded {
+        "Worker budget bounding is disabled: a spawned worker/reverse gets its per-type cap from Settings (unlimited by default) and reserves nothing from the planner tree, so it may spend up to all tokens available to the run; a finite per-type cap still applies. The run token budget is the hard aggregate cap, and the planner tree is still topped up to at least the run token budget when that is finite."
+    } else {
+        "Workers inherit from the planner tree: a spawned worker/reverse gets up to half of the planner's remaining tree budget (reserved from the tree) unless a per-type cap is set; the planner tree is topped up to at least the run token budget when it is finite. Each spawn keeps its reservation for the run, so favour focused intents."
+    }
+}
+
 /// Ensure the `subnet dev` sidecar is running with the generated cluster HCL,
 /// then reattach supervisors for active autonomous runs (or mark them failed
 /// when the sidecar/hub DB has no agents for them — v1 recovery).

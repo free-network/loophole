@@ -1729,14 +1729,20 @@ async fn autonomous_supervisor_full_loop() {
         assert!(w.report.is_some(), "worker report fetched");
     }
 
-    // Worker-budget inheritance: the planner tree is aligned to the run token
-    // budget and the default worker type has no fixed 2M cap, so spawned workers
-    // inherit a share of the planner's remaining tree budget (default run budget
-    // 9M > planner HCL default 8M here).
+    // Worker-budget mode: new runs default to unbounded workers (worker budget
+    // bounding disabled). The planner tree is still aligned to the run token
+    // budget, but spawned workers reserve nothing from it and get no per-type
+    // cap (Settings default unlimited), so each may spend up to all tokens
+    // available to the run (the run token budget is the hard aggregate cap).
     assert!(
         final_run.token_budget > 8_000_000,
         "test expects the default 9M run budget: {}",
         final_run.token_budget
+    );
+    assert!(
+        final_run.worker_budget_unbounded,
+        "default autonomous run disables worker budget bounding: {:?}",
+        final_run
     );
     let hub = sidecar::client(&state).await.unwrap();
     let live_agents = hub.list_agents().await.unwrap();
@@ -1748,20 +1754,27 @@ async fn autonomous_supervisor_full_loop() {
         live_planner.budget["max_tokens"], final_run.token_budget as u64,
         "planner tree budget is aligned to the run token budget: {live_planner:#?}"
     );
-    let mut inherited: Vec<u64> = Vec::new();
+    assert_eq!(
+        live_planner.reserved, 0,
+        "unbounded workers reserve nothing from the planner tree: {live_planner:#?}"
+    );
+    let mut checked: Vec<&str> = Vec::new();
     for w in &workers {
         let lw = live_agents
             .iter()
             .find(|a| a.id == w.agent_id)
             .unwrap_or_else(|| panic!("worker {} missing from hub", w.agent_id));
-        let max = lw.budget["max_tokens"].as_u64().unwrap_or(0);
         assert!(
-            max > 2_000_000,
-            "worker should inherit more than the old 2M cap: {lw:#?}"
+            lw.budget["max_tokens"].is_null(),
+            "unbounded worker gets no per-type cap (unlimited, not a 2M/3M or half-tree share): {lw:#?}"
         );
-        inherited.push(max);
+        assert_eq!(
+            lw.reserved, 0,
+            "a worker has no children so it reserves nothing: {lw:#?}"
+        );
+        checked.push(lw.id.as_str());
     }
-    assert!(!inherited.is_empty(), "worker budgets checked: {inherited:?}");
+    assert!(!checked.is_empty(), "worker budgets checked: {checked:?}");
 
     // Goals: operator root + 2 proposed, all proven with proof basis.
     assert_eq!(goals.len(), 3, "root + 2 goals: {goals:#?}");
@@ -1849,6 +1862,105 @@ async fn autonomous_supervisor_full_loop() {
     assert!(status["agents"].as_u64().unwrap_or(0) >= 4);
     assert_eq!(status["active_supervisors"], json!([]));
     assert!(status["cluster"]["hash"].as_str().is_some());
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded worker budgets (per-run `worker_budget_unbounded: false`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn autonomous_run_bounded_worker_budgets() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("bounded", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.worker_budget_unbounded = Some(false);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    assert!(
+        !run.worker_budget_unbounded,
+        "bounded worker budget mode is recorded on the run"
+    );
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    // Wait for the planner to spawn both mock workers.
+    let hub = sidecar::client(&state).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let (planner, workers) = loop {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        let mine: Vec<&AgentSummary> = agents
+            .iter()
+            .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+            .collect();
+        let planner = mine.iter().find(|a| a.role() == "planner").copied();
+        let workers: Vec<AgentSummary> = mine
+            .iter()
+            .filter(|a| a.role() == "worker")
+            .map(|a| (*a).clone())
+            .collect();
+        if planner.is_some() && workers.len() >= 2 {
+            break (planner.unwrap().clone(), workers);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bounded-mode workers were not spawned: run={:?} agents={agents:#?}",
+            state.db.get_run(&run.id).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Bounded mode: each child gets at most half of the planner's remaining
+    // tree budget and the grants are reserved from the planner.
+    assert!(
+        planner.reserved > 0,
+        "bounded mode reserves child budgets from the planner tree: {planner:#?}"
+    );
+    let mut granted_to_children = 0u64;
+    for w in &workers {
+        let max = w.budget["max_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("bounded worker has a finite max_tokens: {w:#?}"));
+        assert!(
+            max > 0 && max <= (run.token_budget as u64) / 2,
+            "a bounded worker gets at most half of the planner's remaining budget (<= {}): {w:#?}",
+            run.token_budget / 2
+        );
+        assert_eq!(w.reserved, 0, "a worker reserves nothing for descendants: {w:#?}");
+        granted_to_children += max;
+    }
+    assert_eq!(
+        planner.reserved, granted_to_children,
+        "planner reserved the sum of its children's grants: planner={planner:#?} workers={workers:#?}"
+    );
+
+    supervisor::cancel(&state, &run.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            assert_eq!(cur.status, RunStatus::Cancelled, "error={:?}", cur.error);
+            break;
+        }
+        assert!(Instant::now() < deadline, "bounded run did not cancel: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     llm.handle.abort();
     wb.abort();
@@ -2191,6 +2303,10 @@ async fn fork_copies_goals_constraints_facts_and_workspace() {
     assert!(forked.started_at.is_none() && forked.finished_at.is_none() && forked.tokens_used == 0);
     assert_eq!(forked.worker_count, src.worker_count);
     assert_eq!(forked.max_rounds, src.max_rounds);
+    assert!(
+        forked.worker_budget_unbounded,
+        "worker-budget mode is copied to the fork"
+    );
 
     // Goals copied with remapped ids/parents and preserved status/evidence.
     let goals = state.db.list_goals(&forked.id).unwrap();

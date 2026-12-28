@@ -404,6 +404,12 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         Some(n) => n.clamp(1, 50),
         None => settings.agent_default_max_rounds.unwrap_or(0).min(50),
     };
+    // Worker budget bounding is disabled by default: each spawned worker/reverse
+    // gets its per-type cap from Settings (unlimited by default) and reserves
+    // nothing from the planner tree, so it may use up to all tokens available to
+    // the run. `worker_budget_unbounded: false` restores the bounded share rule.
+    // Vector runs have no subnet worker tree, so they keep the default.
+    let worker_budget_unbounded = !autonomous || req.worker_budget_unbounded.unwrap_or(true);
     let run_id = new_id("run");
 
     let run = Run {
@@ -448,6 +454,7 @@ pub fn create_run(state: &Arc<AppState>, req: CreateRunRequest) -> Result<Run> {
         max_wall_secs: if autonomous { max_wall_secs } else { 0 },
         max_rounds: if autonomous { max_rounds } else { 0 },
         max_agents: 0,
+        worker_budget_unbounded,
         asset_ids,
         ..Default::default()
     };
@@ -1054,6 +1061,7 @@ pub fn build_fork_run(
         parent_run_id: Some(source.id.clone()),
         model,
         asset_ids: source.asset_ids.clone(),
+        worker_budget_unbounded: source.worker_budget_unbounded,
         ..Default::default()
     })
 }
@@ -1497,6 +1505,10 @@ mod tests {
         assert_eq!(run.max_rounds, 4);
         assert_eq!(run.max_agents, 0, "no subagent-spawn limit for autonomous runs");
         assert_eq!(run.worker_count, 0, "no worker concurrency cap for autonomous runs");
+        assert!(
+            run.worker_budget_unbounded,
+            "worker budget bounding is disabled by default (workers may use up to all run tokens)"
+        );
         assert_eq!(run.target_testnet_id.as_deref(), Some("tn_a"));
         assert_eq!(run.status, RunStatus::Queued);
         // Legacy pipeline planner agent is not spawned for autonomous runs.
@@ -1574,6 +1586,21 @@ mod tests {
         assert_eq!(run.max_tool_calls, 0);
         assert_eq!(run.max_agents, 0);
         assert_eq!(run.worker_count, 0);
+        assert!(
+            run.worker_budget_unbounded,
+            "default: worker budget bounding disabled"
+        );
+
+        // Per-run override: `worker_budget_unbounded: false` restores the bounded
+        // half-of-planner-remaining share rule; explicit true stays unbounded.
+        let mut req = base.clone();
+        req.worker_budget_unbounded = Some(false);
+        let bounded = create_run(&state, req).unwrap();
+        assert!(!bounded.worker_budget_unbounded, "bounded override recorded");
+        let mut req = base.clone();
+        req.worker_budget_unbounded = Some(true);
+        let unbounded = create_run(&state, req).unwrap();
+        assert!(unbounded.worker_budget_unbounded, "explicit unbounded override");
 
         // Finite custom settings for the remaining budgets.
         state.db.set_setting("agent_default_token_budget", "500000").unwrap();
@@ -2111,6 +2138,33 @@ mod tests {
         .unwrap();
         assert_eq!(catalog_goal.kind, RunKind::Vector);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_persisted_runs_without_worker_budget_mode_stay_bounded() {
+        // A run row persisted before `worker_budget_unbounded` existed lacks the
+        // field: it must deserialize as bounded (`false`) so its old planner tree
+        // keeps the behavior it was spawned with.
+        let mut run = Run {
+            id: "run_legacy".into(),
+            goal: "legacy run".into(),
+            worker_budget_unbounded: true,
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(&run).unwrap();
+        value.as_object_mut().unwrap().remove("worker_budget_unbounded");
+        let legacy: Run = serde_json::from_value(value).unwrap();
+        assert!(
+            !legacy.worker_budget_unbounded,
+            "legacy persisted run keeps bounded worker budgets"
+        );
+        // New runs round-trip the explicit mode.
+        run.worker_budget_unbounded = false;
+        let bounded: Run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert!(!bounded.worker_budget_unbounded);
+        run.worker_budget_unbounded = true;
+        let unbounded: Run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert!(unbounded.worker_budget_unbounded);
     }
 
 }

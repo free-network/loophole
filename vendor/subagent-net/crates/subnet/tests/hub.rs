@@ -119,7 +119,7 @@ async fn quiet(rx: &mut UnboundedReceiver<ToNode>) {
 }
 
 async fn spawn(hub: &Hub, caller: &Addr, ty: &str) -> Result<AgentId, String> {
-    hub.op(caller, Op::Spawn { ty: ty.into(), prompt: "go".into(), tenant: None }).await.map(|v| id_of(&v))
+    hub.op(caller, Op::Spawn { ty: ty.into(), prompt: "go".into(), tenant: None, unbounded_children: None }).await.map(|v| id_of(&v))
 }
 
 async fn expect_assign(sp: &mut Sp) -> (AgentId, u64, Vec<Event>) {
@@ -430,6 +430,96 @@ async fn token_reservation_limits_children() {
     }
     assert_eq!(transcript(&hub, boss_id).await["reserved"], 437);
     assert!(spawn(&hub, &Addr::Agent(boss_id), "worker").await.unwrap_err().contains("token budget"));
+}
+
+#[tokio::test]
+async fn unbounded_parent_gives_children_their_full_type_budget() {
+    let hub = hub().await;
+    let mut w = worker();
+    w.budget.0 = None;
+    let _sp = spawner(&hub, "s", vec![boss(), w], 8).await;
+    // The option is on spawn_with, and Op::Spawn dispatches to it.
+    let via_op = hub.op(&Addr::root(), Op::Spawn { ty: "boss".into(), prompt: "go".into(), tenant: None, unbounded_children: Some(true) }).await.unwrap();
+    let via_hub = hub.spawn_with(&Addr::root(), "boss", "go".into(), None, Some(true)).await.unwrap();
+    for boss_id in [id_of(&via_op), via_hub.id] {
+        let kid = spawn(&hub, &Addr::Agent(boss_id), "worker").await.unwrap();
+        assert_eq!(transcript(&hub, kid).await["budget"]["max_tokens"], Value::Null, "an unlimited type stays unlimited");
+        assert_eq!(transcript(&hub, boss_id).await["reserved"], 0, "nothing is reserved from an unbounded parent");
+        assert_eq!(transcript(&hub, boss_id).await["budget"]["max_tokens"], 1000, "the parent keeps its own budget");
+    }
+}
+
+#[tokio::test]
+async fn unbounded_parent_gives_a_finite_type_its_exact_cap_and_reserves_nothing() {
+    let hub = hub().await;
+    let mut w = worker();
+    w.budget.0 = Some(800);
+    let _sp = spawner(&hub, "s", vec![boss(), w], 8).await;
+    let boss_id = hub.spawn_with(&Addr::root(), "boss", "go".into(), None, Some(true)).await.unwrap().id;
+    // Bounded, children would get at most half of what is left (500, then
+    // 250, then 125...); unbounded, each gets the type's full cap.
+    for _ in 0..2 {
+        let kid = spawn(&hub, &Addr::Agent(boss_id), "worker").await.unwrap();
+        assert_eq!(transcript(&hub, kid).await["budget"]["max_tokens"], 800, "the finite type cap still applies exactly");
+    }
+    assert_eq!(transcript(&hub, boss_id).await["reserved"], 0, "nothing is reserved from an unbounded parent");
+}
+
+#[tokio::test]
+async fn unbounded_children_is_inherited_by_descendants() {
+    let hub = hub().await;
+    let mut b = boss();
+    b.spawns = vec!["lead"];
+    let lead = Ty { name: "lead", spawns: vec!["worker"], budget: (Some(1000), 5, 2), stale: false, isolated: false };
+    let mut w = worker();
+    w.budget.0 = None;
+    let _sp = spawner(&hub, "s", vec![b, lead, w], 16).await;
+    let root_u = hub.spawn_with(&Addr::root(), "boss", "go".into(), None, Some(true)).await.unwrap().id;
+    let root_b = spawn(&hub, &Addr::root(), "boss").await.unwrap();
+    let lead_u = spawn(&hub, &Addr::Agent(root_u), "lead").await.unwrap();
+    let lead_b = spawn(&hub, &Addr::Agent(root_b), "lead").await.unwrap();
+    // A bounded root halves the lead's budget; an unbounded root gives the
+    // lead its type's cap and reserves nothing.
+    assert_eq!(transcript(&hub, lead_b).await["budget"]["max_tokens"], 500);
+    assert_eq!(transcript(&hub, root_b).await["reserved"], 500);
+    assert_eq!(transcript(&hub, lead_u).await["budget"]["max_tokens"], 1000);
+    assert_eq!(transcript(&hub, root_u).await["reserved"], 0);
+    // The flag is inherited: the unbounded tree's grandchildren are unbounded
+    // too, the bounded tree's are bounded.
+    let worker_u = spawn(&hub, &Addr::Agent(lead_u), "worker").await.unwrap();
+    let worker_b = spawn(&hub, &Addr::Agent(lead_b), "worker").await.unwrap();
+    assert_eq!(transcript(&hub, worker_u).await["budget"]["max_tokens"], Value::Null);
+    assert_eq!(transcript(&hub, lead_u).await["reserved"], 0);
+    assert_eq!(transcript(&hub, worker_b).await["budget"]["max_tokens"], 250);
+    assert_eq!(transcript(&hub, lead_b).await["reserved"], 250);
+}
+
+#[tokio::test]
+async fn unbounded_parent_still_refuses_a_zero_token_child_type() {
+    let hub = hub().await;
+    let mut w = worker();
+    w.budget.0 = Some(0);
+    let _sp = spawner(&hub, "s", vec![boss(), w], 8).await;
+    let boss_id = hub.spawn_with(&Addr::root(), "boss", "go".into(), None, Some(true)).await.unwrap().id;
+    let e = spawn(&hub, &Addr::Agent(boss_id), "worker").await.unwrap_err();
+    assert!(e.contains("token budget exhausted"), "{e}");
+}
+
+#[tokio::test]
+async fn agents_cannot_set_their_childrens_budget_bound() {
+    let hub = hub().await;
+    let _sp = spawner(&hub, "s", vec![boss(), worker()], 8).await;
+    let boss_id = spawn(&hub, &Addr::root(), "boss").await.unwrap();
+    for flag in [Some(true), Some(false)] {
+        let e = hub.op(&Addr::Agent(boss_id), Op::Spawn { ty: "worker".into(), prompt: "go".into(), tenant: None, unbounded_children: flag }).await.unwrap_err();
+        assert!(e.contains("budget bound"), "{e}");
+        let e = hub.spawn_with(&Addr::Agent(boss_id), "worker", "go".into(), None, flag).await.unwrap_err().to_string();
+        assert!(e.contains("budget bound"), "{e}");
+    }
+    // Plain agent spawns still work and stay bounded: the inherited default.
+    let kid = spawn(&hub, &Addr::Agent(boss_id), "worker").await.unwrap();
+    assert_eq!(transcript(&hub, kid).await["budget"]["max_tokens"], 400);
+    assert_eq!(transcript(&hub, boss_id).await["reserved"], 400);
 }
 
 #[tokio::test]

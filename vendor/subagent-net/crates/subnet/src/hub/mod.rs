@@ -865,7 +865,7 @@ impl Hub {
             r.map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string())
         }
         match op {
-            Op::Spawn { ty, prompt, tenant } => j(self.spawn_for(caller, &ty, prompt, tenant).await),
+            Op::Spawn { ty, prompt, tenant, unbounded_children } => j(self.spawn_with(caller, &ty, prompt, tenant, unbounded_children).await),
             Op::Send { to, content } => j(self.send(caller, to, content).await),
             Op::ListAgents => j(Ok(self.list_agents_for(caller).await)),
             Op::ListTypes => j(Ok(self.list_types().await)),
@@ -1398,9 +1398,10 @@ impl Hub {
     /// and MCP servers, with its own parent, budget and tenant.
     fn current_spec(&self, st: &State, old: &Spec, to: Option<&str>) -> Result<Spec, HubError> {
         let name = to.map(String::from).or_else(|| old.mixture.clone()).unwrap_or_else(|| old.ty.split('@').next().unwrap_or_default().to_string());
-        let (mut spec, _) = self.spec_for(st, &name, None, old.tenant.clone())?;
+        let (mut spec, _) = self.spec_for(st, &name, None, old.tenant.clone(), None)?;
         spec.parent = old.parent;
         spec.budget = old.budget.clone();
+        spec.unbounded_children = old.unbounded_children;
         Ok(spec)
     }
 
@@ -1525,22 +1526,34 @@ impl Hub {
     }
 
     pub async fn spawn(&self, caller: &Addr, ty: &str, prompt: String) -> Result<Spawned, HubError> {
-        self.spawn_for(caller, ty, prompt, None).await
+        self.spawn_with(caller, ty, prompt, None, None).await
     }
 
     /// Spawns for a tenant (whose per-tenant MCP servers the agent and its
     /// descendants use). Agents can't pick one: their children inherit theirs.
     pub async fn spawn_for(&self, caller: &Addr, ty: &str, prompt: String, tenant: Option<String>) -> Result<Spawned, HubError> {
+        self.spawn_with(caller, ty, prompt, tenant, None).await
+    }
+
+    /// Spawns an agent, optionally for a tenant and with the worker budget
+    /// bound disabled for its descendants (`unbounded_children`: `true` =
+    /// each child gets its type's full token limit, with nothing reserved
+    /// from its parent; default bounded). Operators only: agents' children
+    /// inherit their parent's settings and may not set either.
+    pub async fn spawn_with(&self, caller: &Addr, ty: &str, prompt: String, tenant: Option<String>, unbounded_children: Option<bool>) -> Result<Spawned, HubError> {
         if tenant.is_some() && matches!(caller, Addr::Agent(_)) {
             return Err(HubError::Forbidden("agents' children inherit their tenant".into()));
         }
+        if unbounded_children.is_some() && matches!(caller, Addr::Agent(_)) {
+            return Err(HubError::Forbidden("agents' children inherit their parent's budget bound".into()));
+        }
         let mut st = self.st.lock().await;
-        self.spawn_in(&mut st, caller, ty, prompt, tenant).await
+        self.spawn_in(&mut st, caller, ty, prompt, tenant, unbounded_children).await
     }
 
     /// Builds the spec for spawning `name` (a mixture or a bare agent type)
     /// under `parent`, fixing its tools from the MCP servers nodes run now.
-    fn spec_for(&self, st: &State, name: &str, parent: Option<AgentId>, tenant: Option<String>) -> Result<(Spec, u64), HubError> {
+    fn spec_for(&self, st: &State, name: &str, parent: Option<AgentId>, tenant: Option<String>, unbounded_children: Option<bool>) -> Result<(Spec, u64), HubError> {
         let c = self.cluster.read().unwrap().spec.clone();
         let (agent, mixture, mcps) = match (c.mixtures.get(name), c.agents.get(name)) {
             (Some(m), _) => (m.agent.clone(), Some(name.to_string()), m.mcp.clone()),
@@ -1583,6 +1596,11 @@ impl Hub {
             idempotent.extend(c.mcps[m].idempotent.iter().map(|t| format!("{m}.{t}")));
             mcp.insert(m.clone(), id);
         }
+        // An unbounded root passes its option down; children inherit the flag.
+        let unbounded = match parent {
+            Some(p) => st.agents[&p].a.spec.unbounded_children,
+            None => unbounded_children.unwrap_or(false),
+        };
         let (budget, reserved) = match parent {
             Some(p) => {
                 let r = &st.agents[&p];
@@ -1598,19 +1616,27 @@ impl Hub {
                 if r.a.children.len() as u32 >= pb.max_children {
                     return bad(format!("child budget exhausted ({} children)", pb.max_children));
                 }
-                // A child under a limited parent gets at most half of what is
-                // left (an unlimited type exactly that), so the parent is never
-                // starved by its children: it still has to read their answers.
-                let max_tokens = match (def.budget.max_tokens, r.a.remaining_tokens()) {
-                    (Some(t), Some(left)) => Some(t.min(left / 2)),
-                    (t, None) => t,
-                    (None, Some(left)) => Some(left / 2),
+                // A child under a bounded, limited parent gets at most half of
+                // what is left (an unlimited type exactly that), so the parent
+                // is never starved by its children: it still has to read their
+                // answers. An unbounded parent imposes no token bound: each
+                // child gets its type's own limit (None = unlimited), and
+                // nothing is carved out of the parent.
+                let max_tokens = if unbounded {
+                    def.budget.max_tokens
+                } else {
+                    match (def.budget.max_tokens, r.a.remaining_tokens()) {
+                        (Some(t), Some(left)) => Some(t.min(left / 2)),
+                        (t, None) => t,
+                        (None, Some(left)) => Some(left / 2),
+                    }
                 };
                 if max_tokens == Some(0) {
                     return bad("token budget exhausted");
                 }
                 // Halving never reaches zero: refuse children too small to be useful.
-                if let (Some(t), Some(got)) = (def.budget.max_tokens, max_tokens)
+                if !unbounded
+                    && let (Some(t), Some(got)) = (def.budget.max_tokens, max_tokens)
                     && got < t / 10
                 {
                     return bad(format!("token budget exhausted: a {name} would get {got} tokens (it needs at least {}); work with what you have", t / 10));
@@ -1621,8 +1647,9 @@ impl Hub {
                     max_depth: def.budget.max_depth.min(pb.max_depth - 1),
                     max_children: def.budget.max_children,
                 };
-                // Only a limited parent reserves; an unlimited one has nothing to carve from.
-                let reserved = r.a.spec.budget.max_tokens.and(max_tokens).unwrap_or(0);
+                // Only a bounded, limited parent reserves; an unlimited or
+                // unbounded one has nothing to carve from.
+                let reserved = if unbounded { 0 } else { r.a.spec.budget.max_tokens.and(max_tokens).unwrap_or(0) };
                 (budget, reserved)
             }
             None => (def.budget.clone(), 0),
@@ -1633,16 +1660,16 @@ impl Hub {
             None => tenant,
         };
         let hooks = def.hooks.iter().filter_map(|h| c.hooks.get(h).map(|d| d.spec(h))).collect();
-        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting, script: def.script.clone() };
+        let spec = Spec { ty, mixture, parent, budget, approve: def.approve.clone(), mcp, tools, idempotent, lazy, compact, tenant, unbounded_children: unbounded, vision: def.vision.clone(), group_events: def.group_events, hooks, grep_results: def.grep_results.as_ref().map(|g| g.over()), grep_except: def.grep_results.as_ref().map(|g| g.except().to_vec()).unwrap_or_default(), call_reasons: def.call_reasons, client_tools, scripting, script: def.script.clone() };
         Ok((spec, reserved))
     }
 
-    async fn spawn_in(&self, st: &mut State, caller: &Addr, name: &str, prompt: String, tenant: Option<String>) -> Result<Spawned, HubError> {
+    async fn spawn_in(&self, st: &mut State, caller: &Addr, name: &str, prompt: String, tenant: Option<String>, unbounded_children: Option<bool>) -> Result<Spawned, HubError> {
         let parent = match caller {
             Addr::Agent(p) => Some(*p),
             _ => None,
         };
-        let (spec, reserved) = self.spec_for(st, name, parent, tenant)?;
+        let (spec, reserved) = self.spec_for(st, name, parent, tenant, unbounded_children)?;
         self.spawn_spec(st, caller, spec, reserved, prompt).await
     }
 

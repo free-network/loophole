@@ -197,8 +197,10 @@ grant limit 1,000,000,000 tokens):
   agents; the response reports `agents_upgraded` and the message notes how many agents moved.
 - **Active autonomous run**: the live planner's `max_tokens` is topped up in place via the hub's
   `POST /v1/agents/:id/budget` (`add_budget`; recorded as a `BudgetAdded` event, so it survives
-  reloads); workers spawned afterwards carve their budgets from the planner's larger remaining
-  budget, and the supervisor keeps the planner tree aligned to the run token budget. If the
+  reloads). In bounded worker-budget mode (`worker_budget_unbounded: false`) workers spawned
+  afterwards carve their budgets from the planner's larger remaining budget; in the default
+  unbounded mode they reserve nothing from the tree and are limited by the run token budget and
+  any per-type caps. The supervisor keeps the planner tree aligned to the run token budget. If the
   planner has already failed, the request waits briefly for the supervisor to mark
   the run failed and then resumes it as below. If the run-level budget overrun had already started
   the supervisor's wrap-up grace window, the top-up cancels wrap-up and the run continues.
@@ -209,8 +211,9 @@ grant limit 1,000,000,000 tokens):
   failed. The response lists them in `resumed_agents` (`agent_id`, `role`, `budget_before`,
   `budget_after`, `error_before`) with `resumed_agent_count`, and the message ends with
   `resumed N token-limited agent(s) (roles)`. Each agent gets the same `tokens` amount as the
-  planner top-up; the run-level `token_budget` remains the hard cap (the planner's existing
-  child reservations are not recomputed). Agents that failed for another reason are left alone;
+  planner top-up; the run-level `token_budget` remains the hard cap (in bounded mode the
+  planner's existing child reservations are not recomputed). Agents that failed for another
+  reason are left alone;
   outdated agents that are unscheduled are skipped with a warning. A failed run (`was_failed`)
   still resumes with a fresh planner tree and does **not** resume agents of the dead tree.
 - **Failed run**: only when its `error`/`summary` mentions a token budget (e.g. `token budget
@@ -343,7 +346,9 @@ Runs execute asynchronously. `CreateRunRequest` accepts `mode` (`vector` default
 `network_default` (`lab+web` default | `lab` | `web` | `none`), `tool_profile`, optional
 `asset_ids` (contract-asset scope; must be registered assets; filters `run_context.assets` and the
 planner context to those assets — an unscoped run sees the whole catalog), and budgets
-(`token_budget`, `max_wall_secs`, `max_rounds`; `worker_count` applies to **vector** runs only).
+(`token_budget`, `max_wall_secs`, `max_rounds`; `worker_count` applies to **vector** runs only),
+and `worker_budget_unbounded` (boolean, default `true` = disable worker budget bounding; `false`
+= bounded inheritance; see **Worker budgets** below).
 `allow_nix: true` is rejected with a clear error when the server disables agent nix
 (`LOOPHOLE_ALLOW_AGENT_NIX=0`; the Docker image default: no Nix daemon/store DB and no `/proc` in
 normal sandboxes). `GET /api/health` reports `agent_nix_enabled`.
@@ -353,8 +358,11 @@ normal sandboxes). `GET /api/health` reports `agent_nix_enabled`.
 `max_tool_calls = max_agents = worker_count = 0`. For autonomous runs **`0` means unlimited** for
 the remaining budgets; omitted budgets come from the persisted Settings (`agent_default_*`).
 The supervisor aligns the finite planner tree budget to the run token budget at planner spawn /
-reattach, and worker/reverse agents inherit from the planner tree by default (see **Agent budgets**
-below).
+reattach. By default workers and reverse agents are **unbounded** (each gets its per-type cap
+from Settings, unlimited by default, reserves nothing from the planner tree, and may use up to
+all tokens available to the run); set `worker_budget_unbounded: false` to restore the bounded
+half-of-remaining-tree rule (see **Worker budgets** below). The field is returned on every run
+(`Run`, `GET /api/runs/:id`); forks copy it from the source run.
 `max_rounds` bounds the supervisor's `continue` re-prompts; `0` = keep re-prompting while
 goals/intents remain open (bounded by wall-clock/token budgets or operator cancel). Every agent
 type has subagent-net's built-in `search_history(pattern, page?)` enabled (full-conversation
@@ -404,26 +412,40 @@ flat object of keys or `{key, value}`. Secrets are masked. Budget settings accep
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `agent_goals_token_budget` | `1000000` | Goals-agent token budget in the cluster HCL (`unlimited` omits `max_tokens`); a token grant during the goals phase also tops up the live goals agent |
-| `agent_planner_token_budget` | `8000000` | Planner tree token budget (a floor: at planner start the supervisor tops it up to at least the run token budget when that is finite; workers inherit from it) |
-| `agent_worker_token_budget` | `unlimited` (inherit) | Worker token budget; a number caps each worker (default = inherit from the planner tree) |
-| `agent_reverse_token_budget` | `unlimited` (inherit) | Reverse-engineering worker (`loophole-reverse`) token budget; a number caps each reverse worker (default = inherit from the planner tree) |
+| `agent_planner_token_budget` | `8000000` | Planner tree token budget (a floor: at planner start the supervisor tops it up to at least the run token budget when that is finite; bounded mode inherits from it) |
+| `agent_worker_token_budget` | `unlimited` (no cap) | Worker token budget: a number caps each worker in both modes; `unlimited` = no per-type cap (unbounded mode: worker limited only by the run token budget; bounded mode: each worker gets at most half of the planner's remaining tree budget) |
+| `agent_reverse_token_budget` | `unlimited` (no cap) | Reverse-engineering worker (`loophole-reverse`) token budget: a number caps each reverse worker in both modes; `unlimited` = no per-type cap (unbounded mode: limited only by the run token budget; bounded mode: at most half of the planner's remaining tree budget) |
 | `agent_retester_token_budget` | `2000000` | Clean-room retester (`loophole-retester`) token budget |
 | `clean_room_retest` | `off` | Auto clean-room retest of confirmed findings: `off`, `high_critical`, or `all` |
 | `agent_default_token_budget` | `9000000` | Default run token budget for new autonomous runs (`0`/`unlimited` = no cap) |
 | `agent_default_max_wall_secs` | `3600` | Default wall-clock cap (pause time included) |
 | `agent_default_max_rounds` | `12` | Default supervisor re-prompt cap (`unlimited` = keep re-prompting) |
 
-**Worker budget inheritance.** Worker and reverse agents have no fixed type cap by default: in
-the generated HCL their `max_tokens` is omitted, so subagent-net grants each spawned child at
-most half of the planner's remaining tree budget (reserved from the tree for the rest of the
-run). The supervisor tops the planner tree up to at least the run's `token_budget` when that
-budget is finite — at planner spawn and on restart reattach — so the whole run budget is
-spendable by the planner tree; the run token budget remains the hard cap across all agents.
-Operator "Add tokens" grants raise the run budget and the planner budget together. Set a finite
-`agent_worker_token_budget` / `agent_reverse_token_budget` to impose a per-type cap instead; the
-goals agent (1M default) and clean-room retester (2M default) are separate roots and do not
-inherit from the planner. `run_context.rules`, the supervisor prompt/context and the agent
-prompts explain the rule; the planner's `list_agents` shows live budgets, usage and reservations.
+**Worker budgets (`worker_budget_unbounded`).** Worker and reverse agents have no fixed type
+cap by default (their HCL `max_tokens` is omitted), and each run picks how a spawned child's
+budget is bounded from the planner's tree. The per-run flag `worker_budget_unbounded` defaults
+to **`true`** (worker budget bounding **disabled**) and is set when starting a run:
+`POST /api/runs`, the UI New Run form's **Disable worker budget bounding** toggle, or the CLI
+flag `--worker-budget-unbounded` (`false` bounds; omitted or `true` = unbounded).
+
+- **Unbounded (default, `true`):** each spawned worker/reverse gets its type's `max_tokens` cap
+  from Settings (`unlimited` by default) and reserves **nothing** from the planner tree, so a
+  worker may use up to all tokens available to the run. A finite `agent_worker_token_budget` /
+  `agent_reverse_token_budget` still caps each child.
+- **Bounded (`false`):** the legacy rule — each spawned child gets at most half of the planner's
+  remaining tree budget, reserved from the tree for the rest of the run, min with any finite
+  per-type cap. A spawn whose child would get less than a tenth of its type cap is refused.
+
+In both modes the supervisor tops the planner tree up to at least the run's `token_budget` when
+that budget is finite — at planner spawn and on restart reattach — and the run token budget
+remains the hard aggregate cap across all agents (enforced by the supervisor; `0` = unlimited).
+Runs persisted before `worker_budget_unbounded` existed read as `false` (bounded), so their
+existing planner tree keeps its original behavior; new runs default to `true`.
+Operator "Add tokens" grants raise the run budget and the planner budget together. The goals
+agent (1M default) and clean-room retester (2M default) are separate roots and do not inherit
+from the planner. `run_context.run.worker_budget_unbounded` and `run_context.rules`, the
+supervisor prompt/context and the agent prompts state the active mode and rule; the planner's
+`list_agents` shows live budgets, usage and reservations.
 
 There are **no subagent-spawn or tool-call limits**: the planner's `max_children` is always
 unlimited, and the former `agent_planner_max_children`, `agent_default_max_tool_calls` and

@@ -1305,7 +1305,8 @@ fn mcp_tools() -> Value {
                     "vector_ids": { "type": "array", "items": { "type": "string" } },
                     "planner": { "type": "string" },
                     "worker_count": { "type": "integer" },
-                    "max_steps": { "type": "integer" }
+                    "max_steps": { "type": "integer" },
+                    "worker_budget_unbounded": { "type": "boolean", "description": "Disable worker budget bounding for this autonomous run (default true): workers may use up to all tokens available to the run; false bounds each worker to at most half of the planner's remaining tree budget." }
                 }
             }
         },
@@ -2480,11 +2481,11 @@ mod tests {
         assert_eq!(view["settings"]["agent_planner_token_budget"], "8000000");
         assert_eq!(
             view["settings"]["agent_worker_token_budget"], "unlimited",
-            "workers inherit from the planner by default"
+            "workers have no per-type cap by default"
         );
         assert_eq!(
             view["settings"]["agent_reverse_token_budget"], "unlimited",
-            "reverse workers inherit from the planner by default"
+            "reverse workers have no per-type cap by default"
         );
         assert_eq!(view["settings"]["agent_retester_token_budget"], "2000000");
         assert_eq!(view["settings"]["clean_room_retest"], "off");

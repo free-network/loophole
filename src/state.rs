@@ -43,12 +43,15 @@ impl RunControl {
 /// during the goals phase also top it up live).
 pub const AGENT_GOALS_TOKENS_DEFAULT: u64 = 1_000_000;
 pub const AGENT_PLANNER_TOKENS_DEFAULT: u64 = 8_000_000;
-/// Worker/reverse default to **inheritance** (`None` = omit `max_tokens` in
-/// HCL): subagent-net gives each spawned child at most half of the planner's
-/// remaining tree budget (reserved from the planner). The run token budget and
-/// the planner tree are the effective caps; set a number to impose a per-worker
-/// cap instead. The supervisor tops the planner tree up to the run token budget
-/// when it is finite.
+/// Worker/reverse default to **no per-type cap** (`None` = omit `max_tokens` in
+/// HCL). With worker budget bounding disabled (the default for new runs,
+/// `run.worker_budget_unbounded=true`) a spawned worker/reverse reserves nothing
+/// from the planner tree and may spend up to all tokens available to the run
+/// (the run token budget is the hard aggregate cap). With bounding enabled
+/// (`worker_budget_unbounded=false`) subagent-net gives each child at most half
+/// of the planner's remaining tree budget (reserved from the planner). Set a
+/// number to impose an explicit per-worker cap in both modes. The supervisor
+/// tops the planner tree up to the run token budget when it is finite.
 pub const AGENT_WORKER_TOKENS_DEFAULT: Option<u64> = None;
 pub const AGENT_REVERSE_TOKENS_DEFAULT: Option<u64> = None;
 pub const AGENT_RETESTER_TOKENS_DEFAULT: u64 = 2_000_000;
@@ -505,11 +508,11 @@ mod tests {
         assert_eq!(s.agent_planner_token_budget, Some(AGENT_PLANNER_TOKENS_DEFAULT));
         assert_eq!(
             s.agent_worker_token_budget, None,
-            "workers inherit from the planner by default (no fixed 2M type cap)"
+            "workers have no per-type cap by default (no fixed 2M cap)"
         );
         assert_eq!(
             s.agent_reverse_token_budget, None,
-            "reverse workers inherit from the planner by default"
+            "reverse workers have no per-type cap by default"
         );
         assert_eq!(s.agent_retester_token_budget, Some(AGENT_RETESTER_TOKENS_DEFAULT));
         assert_eq!(s.clean_room_retest, "off");

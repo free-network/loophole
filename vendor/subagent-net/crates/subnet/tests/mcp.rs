@@ -247,7 +247,7 @@ async fn bare_agent_type_has_no_mcp_tools() {
 async fn spawning_needs_the_mixtures_mcp_to_run_somewhere() {
     let e = Env::with(&["m"], &[]).await;
     e.node("s").await;
-    let err = e.hub.op(&Addr::root(), Op::Spawn { ty: "tooler".into(), prompt: "x".into(), tenant: None }).await.unwrap_err();
+    let err = e.hub.op(&Addr::root(), Op::Spawn { ty: "tooler".into(), prompt: "x".into(), tenant: None, unbounded_children: None }).await.unwrap_err();
     assert!(err.contains("no live node runs mcp"), "{err}");
 }
 
@@ -397,7 +397,7 @@ async fn missing_credentials_are_reported_by_the_node() {
     assert!(nodes[0].agents.is_empty());
     let err = nodes[0].errors.values().next().unwrap();
     assert!(err.contains("SUBNET_TEST_SURELY_MISSING_KEY"), "{err}");
-    let e = n.hub.op(&Addr::root(), Op::Spawn { ty: "keyed".into(), prompt: "x".into(), tenant: None }).await.unwrap_err();
+    let e = n.hub.op(&Addr::root(), Op::Spawn { ty: "keyed".into(), prompt: "x".into(), tenant: None, unbounded_children: None }).await.unwrap_err();
     assert!(e.contains("no live node"), "{e}");
 }
 

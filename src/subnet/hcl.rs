@@ -975,17 +975,18 @@ mod tests {
         assert_eq!(o.planner_max_tokens, Some(PLANNER_MAX_TOKENS));
         assert_eq!(
             o.worker_max_tokens, None,
-            "workers inherit from the planner by default (max_tokens omitted, no 2M cap)"
+            "workers have no per-type cap by default (max_tokens omitted, no 2M cap)"
         );
         assert_eq!(
             o.reverse_max_tokens, None,
-            "reverse workers inherit from the planner by default (no 3M cap)"
+            "reverse workers have no per-type cap by default (no 3M cap)"
         );
         assert_eq!(o.retester_max_tokens, Some(RETESTER_MAX_TOKENS));
         assert_eq!(o.worker_count, u32::MAX, "no subagent-spawn limit by default");
-        // The generated HCL: worker/reverse budgets omit max_tokens (inherit),
-        // while the planner keeps its finite tree budget (the supervisor tops it
-        // up to the run token budget at spawn when that is larger).
+        // The generated HCL: worker/reverse budgets omit max_tokens (no per-type
+        // cap; in bounded mode subagent-net derives their share from the planner
+        // tree), while the planner keeps its finite tree budget (the supervisor
+        // tops it up to the run token budget at spawn when that is larger).
         let mut default_opts = o.clone();
         let (_, prompts) = sample_opts();
         default_opts.prompts_override = Some(prompts);
@@ -999,7 +1000,7 @@ mod tests {
         );
         assert!(
             default_hcl.matches("budget = { max_depth = 0, max_children = 0 }").count() == 2,
-            "worker and reverse inherit/omit max_tokens by default:\n{default_hcl}"
+            "worker and reverse omit max_tokens (no per-type cap) by default:\n{default_hcl}"
         );
 
         // Custom finite token budgets; max_children stays unlimited (no spawn cap).

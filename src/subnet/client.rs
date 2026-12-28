@@ -304,10 +304,26 @@ impl HubClient {
 
     /// Spawn a top-level agent (mixture name, prompt, tenant = run id).
     pub async fn spawn(&self, ty: &str, prompt: &str, tenant: Option<&str>) -> Result<Spawned> {
+        self.spawn_with_unbounded_children(ty, prompt, tenant, false).await
+    }
+
+    /// Spawn a top-level agent with the worker-budget mode: `unbounded_children`
+    /// true disables worker budget bounding for its descendants (each child gets
+    /// its type cap and reserves nothing from the planner tree, so it may spend
+    /// up to all tokens available to the run); false keeps the planner-tree share
+    /// bound. The setting is inherited by the agent's descendants.
+    pub async fn spawn_with_unbounded_children(
+        &self,
+        ty: &str,
+        prompt: &str,
+        tenant: Option<&str>,
+        unbounded_children: bool,
+    ) -> Result<Spawned> {
         let mut body = serde_json::json!({ "type": ty, "prompt": prompt });
         if let Some(t) = tenant.filter(|t| !t.is_empty()) {
             body["tenant"] = Value::String(t.to_string());
         }
+        body["unbounded_children"] = Value::Bool(unbounded_children);
         self.request(reqwest::Method::POST, "/v1/agents", Some(&body)).await
     }
 

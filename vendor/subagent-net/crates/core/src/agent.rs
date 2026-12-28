@@ -155,6 +155,14 @@ pub struct Spec {
     /// children). Per-tenant MCP servers run once per tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Its children's token budgets aren't bounded by its own: each child
+    /// gets its type's full `max_tokens` (`None` = unlimited) and nothing is
+    /// reserved from this agent (`ChildSpawned.reserved = 0`). Set from the
+    /// root spawn's `unbounded_children` option and inherited by descendants;
+    /// `false` keeps the bounded behaviour (children get at most half of
+    /// what's left, carved out of this agent's budget).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbounded_children: bool,
     /// Whether (and how) its model sees images; `None` = text only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<Vision>,
@@ -206,6 +214,7 @@ impl Spec {
             lazy: vec![],
             compact: None,
             tenant: None,
+            unbounded_children: false,
             vision: None,
             group_events: false,
             hooks: vec![],

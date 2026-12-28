@@ -16,6 +16,13 @@ pub enum Op {
         /// Only from outside the cluster; agents' children inherit theirs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant: Option<String>,
+        /// Only from outside the cluster: disable the worker budget bound
+        /// for this agent's descendants (each child gets its type's full
+        /// token limit and nothing is reserved from its parent; default:
+        /// bounded). Agents' children inherit their parent's setting and may
+        /// not pass this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unbounded_children: Option<bool>,
     },
     Send {
         to: Addr,
@@ -108,6 +115,13 @@ mod tests {
         let op: Op = serde_json::from_value(json!({"op":"pause","id":uuid::Uuid::nil(),"mode":"quick"})).unwrap();
         assert_eq!(op, Op::Pause { id: uuid::Uuid::nil(), mode: PauseMode::Quick, tree: false });
         assert_eq!(serde_json::to_value(Op::ListTypes).unwrap(), json!({"op":"list_types"}));
+        // Old JSON without `unbounded_children` still parses (and serializes
+        // without it when unset).
+        let old: Op = serde_json::from_value(json!({"op":"spawn","ty":"coder","prompt":"go"})).unwrap();
+        assert_eq!(old, Op::Spawn { ty: "coder".into(), prompt: "go".into(), tenant: None, unbounded_children: None });
+        assert_eq!(serde_json::to_value(&old).unwrap(), json!({"op":"spawn","ty":"coder","prompt":"go"}));
+        let unbounded: Op = serde_json::from_value(json!({"op":"spawn","ty":"coder","prompt":"go","unbounded_children":true})).unwrap();
+        assert_eq!(unbounded, Op::Spawn { ty: "coder".into(), prompt: "go".into(), tenant: None, unbounded_children: Some(true) });
     }
 
 }

@@ -58,6 +58,8 @@ pinned tool rootfs), and the latest Freenet source reference:
 ./scripts/build-subnet.sh                  # vendored subagent-net `subnet` binary -> target/subnet
 ./target/release/freenet-loophole sandbox check   # doctor: bwrap, toolbox, network policy, Freenet source, relay/egress
 ./target/release/freenet-loophole run start "audit the deployed contracts" --mode autonomous --testnet demo
+# optional: bound each worker to half of the planner's remaining tree budget (default: unbounded)
+./target/release/freenet-loophole run start "audit the deployed contracts" --mode autonomous --testnet demo --worker-budget-unbounded false
 ./target/release/freenet-loophole run get <run_id>  # goals, agents, tool calls, approvals
 ./target/release/freenet-loophole tools             # agent tool catalog per role
 ./target/release/freenet-loophole settings set agent_planner_token_budget unlimited
@@ -456,7 +458,7 @@ runtime instead of the deterministic planner:
   --role control|tools`) that forward to the workbench `/api/agent/tools*` endpoints.
 - **Agents.** `loophole-goals` (mixture `goals`) decomposes the operator goal into a verifiable
   goal tree + explicit constraints; `loophole-planner` (mixture `planner`, spawns `worker` and
-  `reverse`, budget-capped) plans intents, spawns workers, binds them with `intent_assign`, waits
+  `reverse`) plans intents, spawns workers, binds them with `intent_assign`, waits
   for reports, manages assets/retests and calls `goal_prove`/`goal_abandon`; `loophole-worker`
   (mixture `worker`) and `loophole-reverse` (mixture `reverse`) run the tool loop;
   `loophole-retester` (mixture `retester`) is spawned only by the workbench retest runner with
@@ -544,14 +546,18 @@ runtime instead of the deterministic planner:
   budgets** (persisted; also via `PUT /api/settings` or `freenet-loophole settings set <key> <n|unlimited>`):
   - *Agent-type token budgets* in the generated cluster HCL: `agent_goals_token_budget`
     (default 1M), `agent_planner_token_budget` (8M), `agent_worker_token_budget` and
-    `agent_reverse_token_budget` (**unlimited = inherit from the planner** by default),
-    `agent_retester_token_budget` (2M). `unlimited` (or `0`) omits `max_tokens`. Workers/reverse
-    workers inherit from the planner tree: subagent-net grants each spawned child at most half of
-    the planner's remaining budget (reserved from the tree) unless a finite per-type cap is set.
-    At planner start the supervisor tops the planner tree up to at least the run's token budget
-    when that budget is finite (the run budget stays the hard cap), so a 20M/35M run does not
-    leave workers stuck at a fixed 2M/3M cap. Set a finite worker/reverse value to cap them
-    explicitly; the run context and prompts explain the inheritance rule.
+    `agent_reverse_token_budget` (**unlimited = no per-type cap** by default),
+    `agent_retester_token_budget` (2M). `unlimited` (or `0`) omits `max_tokens`. Worker/reverse
+    budget bounding is a **per-run** choice (default **unbounded**): by default each spawned
+    worker/reverse gets its type's `max_tokens` cap (unlimited unless set here) and reserves
+    nothing from the planner tree, so it may use up to all tokens available to the run; a finite
+    worker/reverse value caps each agent in both modes. With `worker_budget_unbounded: false`
+    (bounded mode) subagent-net grants each spawned child at most half of the planner's
+    remaining tree budget (reserved from the tree, min with any finite per-type cap; a child
+    below a tenth of its type cap is refused). In both modes the supervisor tops the planner
+    tree up to at least the run's token budget when that budget is finite (the run budget stays
+    the hard aggregate cap), so a 20M/35M run does not leave workers stuck at a fixed 2M/3M cap.
+    The run context and prompts state the active mode and rule.
   - *Default run budgets* for new autonomous runs: `agent_default_token_budget` (9M),
     `agent_default_max_wall_secs` (3600), `agent_default_max_rounds` (12).
   - **No subagent-spawn limit and no tool-call limit.** The planner's `max_children` is always
@@ -563,9 +569,12 @@ runtime instead of the deterministic planner:
     including compacted-away history).
   - *Per-run overrides* on `POST /api/runs`, the run form in the UI, and `run start`:
     `token_budget`, `max_wall_secs`, `max_rounds` — **`0` means unlimited** (e.g.
-    `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`).
-    Unlimited runs keep going until every goal is closed, a failure occurs, or the operator
-    cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
+    `freenet-loophole run start "..." --mode autonomous --token-budget 0 --max-wall-secs 0`) —
+    and `worker_budget_unbounded` (boolean, default **`true`** = disable worker budget
+    bounding; set `--worker-budget-unbounded false` or untick the New Run form's **Disable
+    worker budget bounding** toggle to bound each child to half of the planner's remaining tree
+    budget). Unlimited runs keep going until every goal is closed, a failure occurs, or the
+    operator cancels. `worker_count` remains the parallel-worker setting for vector runs (1–16).
     The **New agent run** form has a **Max** button beside each numeric limit that sets it to the
     largest value allowed at creation: **20,000,000 tokens**, **28,800 wall seconds (8h)**,
     **50 re-prompts**, **16 worker agents** (vector) and **512 steps**.

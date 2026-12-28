@@ -108,7 +108,7 @@ contract-assets/retest/reverse workstream are:
 | `skills/rust-crate-sources/SKILL.md` | workflow | `fetch_crate_source`/`crate_source_list`, `/crate-src`, pinned versions and curl fallback. |
 | `skills/contract-assets-and-retests/SKILL.md` | workflow | Asset/version/relation/deployment model, read-only capture, lab import, clean-room vs fix retests, verdicts/negative control, `_display`/`_reason`. |
 | `skills/target-provisioning/SKILL.md` | workflow | Target-first provisioning for a new repo/contract/asset: assets + `workspace_path` uploads, lab import, custom oracle vector authoring/validation/run, evidence, retests, agent-authored skills; `resources/vector-template.py` is the oracle skeleton. |
-| `prompts/agent/reverse.md` | system prompt | `loophole-reverse` (mixture `reverse`), HCL embeds it; budget inherited from the planner tree (no fixed default cap; configurable via `agent_reverse_token_budget`). |
+| `prompts/agent/reverse.md` | system prompt | `loophole-reverse` (mixture `reverse`), HCL embeds it; budget follows the run's `worker_budget_unbounded` mode (default unbounded: no fixed per-type cap, `agent_reverse_token_budget` optional; bounded: at most half of the planner's remaining tree budget). |
 | `prompts/agent/retester.md` | system prompt | `loophole-retester` (mixture `retester`), clean-room rules; default budget 2M tokens. |
 
 Source material and the bundle were verified by re-running the adapted direct-WASM probes:

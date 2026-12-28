@@ -423,6 +423,12 @@ enum RunCmd {
         /// Max total agents incl. goals+planner (0 = unlimited).
         #[arg(long)]
         max_agents: Option<u32>,
+        /// Disable worker budget bounding (default: true — bounding disabled): spawned
+        /// workers may use up to all tokens available to the run. Pass `false` to enable
+        /// bounding (each worker gets at most half of the planner's remaining tree
+        /// budget, reserved from the tree), or `true` to disable it explicitly.
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        worker_budget_unbounded: Option<bool>,
     },
     List,
     Get {
@@ -816,6 +822,7 @@ async fn main() -> Result<()> {
                     max_wall_secs,
                     max_rounds,
                     max_agents,
+                    worker_budget_unbounded,
                 } => {
                     let mut body = json!({
                         "goal": goal, "target_testnet_id": testnet, "target_instance_id": instance,
@@ -831,6 +838,7 @@ async fn main() -> Result<()> {
                     if let Some(v) = max_wall_secs { body["max_wall_secs"] = json!(v); }
                     if let Some(v) = max_rounds { body["max_rounds"] = json!(v); }
                     if let Some(v) = max_agents { body["max_agents"] = json!(v); }
+                    if let Some(v) = worker_budget_unbounded { body["worker_budget_unbounded"] = json!(v); }
                     let v = post_json(&client, &format!("{base}/api/runs"), &body).await?;
                     print_json(&v);
                 }

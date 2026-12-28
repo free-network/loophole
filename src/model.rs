@@ -778,6 +778,16 @@ pub struct Run {
     pub max_rounds: u32,
     #[serde(default)]
     pub max_agents: u32,
+    /// Disable worker budget bounding for this run (default `true`): spawned
+    /// workers/reverse workers get their per-type cap from Settings (unlimited
+    /// by default) and reserve nothing from the planner tree, so a worker may
+    /// spend up to all tokens available to the run (the run token budget stays
+    /// the hard aggregate cap). `false` restores bounded mode: each child gets
+    /// at most half of the planner's remaining tree budget, reserved from the
+    /// planner. New runs are created unbounded by default; runs persisted before
+    /// this field existed deserialize as `false` (they keep their bounded behavior).
+    #[serde(default)]
+    pub worker_budget_unbounded: bool,
     /// Asset ids this run is scoped to (empty = unscoped: whole catalog).
     #[serde(default)]
     pub asset_ids: Vec<String>,
@@ -1493,6 +1503,11 @@ pub struct CreateRunRequest {
     pub max_rounds: Option<u32>,
     #[serde(default)]
     pub max_agents: Option<u32>,
+    /// Disable worker budget bounding for this autonomous run (default `true`):
+    /// workers may use up to all tokens available to the run. `false` bounds
+    /// each child to at most half of the planner's remaining tree budget.
+    #[serde(default)]
+    pub worker_budget_unbounded: Option<bool>,
     /// Optional contract-asset scope for the run (asset ids).
     #[serde(default)]
     pub asset_ids: Vec<String>,

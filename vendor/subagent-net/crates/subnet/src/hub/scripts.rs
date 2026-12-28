@@ -18,7 +18,7 @@ impl Hub {
     /// A mixture's spec, as an agent of it would get (it must list `scripting`).
     async fn scripting_spec(&self, mixture: &str, tenant: Option<String>) -> Result<Spec, HubError> {
         let st = self.st.lock().await;
-        let (spec, _) = self.spec_for(&st, mixture, None, tenant)?;
+        let (spec, _) = self.spec_for(&st, mixture, None, tenant, None)?;
         if !spec.tools.iter().any(|t| t.name == subnet_core::scripting::RUN) {
             return bad(format!("{mixture:?} doesn't list scripting in its mcp"));
         }
