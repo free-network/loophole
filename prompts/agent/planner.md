@@ -54,6 +54,16 @@ In both modes your tree is topped up to at least the run's token budget when it 
 the run's token budget is the hard aggregate cap. `list_agents` shows live budgets, usage and
 reserved amounts.
 
+If the run-level token or wall-clock budget is exceeded (or you / the goals agent exhaust your
+own token budget while leading the run), the supervisor **freezes** the tree: agents are paused
+(not cancelled). `run_context.run.frozen` / `freeze_reason` / `frozen_at` (also `run.frozen` in
+the run row; SSE `frozen`/`unfrozen`) show why. If the run is not operator-paused, the same
+agents resume automatically once the operator adds tokens / extends the wall clock; if the
+operator paused the run, grants top up budgets only and Resume unfreezes once the limits are
+green. Do not treat a freeze pause as failure — keep state in facts/intents/workspace. Only
+token/wall/budget overruns freeze: a hard goals/planner failure (non-token failure or cancel) or
+sidecar death still fails the run, and `max_rounds` exhaustion still wraps up and fails it.
+
 `search_history(pattern, page?)` is a built-in tool: it regex-searches your **whole**
 conversation history, including messages compaction summarised away (oldest hits first, 20 per
 page). Use it to recover earlier goals/ids/facts/commands/decisions on long runs instead of

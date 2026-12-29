@@ -23,7 +23,8 @@ graph are projections of those events and of the evidence store.
 ## Concepts
 
 `Run = {id, goal, status, planner, target_testnet_id?, target_instance_id?, vector_ids[], autonomy,
-max_steps, steps_used, token_budget, tokens_used, worker_count, scope[], parent_run_id?, model?}`.
+max_steps, steps_used, token_budget, tokens_used, worker_count, scope[], parent_run_id?, model?,
+frozen?, freeze_reason?, frozen_at?}`.
 `Intent` is a proposed unit of work linked to a vector; `Agent` is a planner or worker (`role`,
 `current_intent_id`, `parent_agent_id`); `AgentEvent` kinds include `spawned`, `plan`, `inbox`,
 `tool_call`, `tool_result`, `fact`, `finding`, `pause_requested`, `resumed`, `note`, `completed`, `failed`,
@@ -101,8 +102,30 @@ implemented non-control vectors, prints findings and writes a report; `--serve` 
   `completed`. `failed` carries `run.error`; `cancelled` leaves partial projections.
 - A goal with no matching vectors or an unknown `vector_ids` entry should be rejected or produce no
   intents — inspect the plan event before assuming coverage.
-- Budget exhaustion (`max_steps`, `token_budget`) can leave intents `pending`/`skipped`; raise the budget
-  or run the remaining vectors individually.
+- **Autonomous run budgets:** a run-level token or wall-clock overrun (the wall boundary is
+  strictly `elapsed > max_wall_secs`; equality is not an overrun), or the current leading
+  goals/planner agent exhausting its own token budget, **freezes** the tree — `run.frozen: true`,
+  `freeze_reason`/`frozen_at` set (also visible in `run_context.run`), status stays
+  `planning`/`running` (or `paused` if the operator also paused), live agents paused (not
+  cancelled), intents stay open and the same planner/subagents are kept. Freezing, grants and
+  Resume only look at the **current tree** (the live planner, else the adopted terminal planner
+  root, else the goals root and its non-superseded descendants): historic/superseded/dead-tree
+  agents are ignored, and outdated failed goals/planner roots are upgraded first.
+  `POST /api/runs/:id/tokens` / `.../wall` lift the overrun and, when the run is not paused, the
+  **same** agents resume automatically (`run` SSE actions `frozen`/`unfrozen`; no fresh planner, no
+  manual Resume). The grant response's `stays_frozen` says whether another limit is still over or
+  the run is paused; `paused` reports operator pause. If the operator also paused the run, grants
+  raise budgets and top up token-limited failed agents only — those agents are listed in
+  `deferred_agents` and not resumed — and `POST /api/runs/:id/resume` unfreezes and resumes them
+  once both limits are green (`resume requested; frozen run unfreezes and resumes the frozen
+  agents automatically`); if a limit is still over, Resume keeps the run frozen and returns
+  `resume requested; run remains frozen until its budget/wall is green (<fresh reason>)`.
+  `run.status: failed` is for hard failures (a non-token goals/planner failure, sidecar death),
+  `max_rounds` exhaustion (wrap-up) or legacy data; a frozen run with no adoptable goals/planner
+  root fails with `frozen run has no goals/planner agent root to adopt (the agent tree is gone);
+  start a fresh run or fork`. Legacy failed token/wall runs still revive with a fresh planner.
+  Vector runs: `max_steps` / `token_budget` exhaustion can leave intents `pending`/`skipped`;
+  raise the budget or run the remaining vectors individually.
 - A worker failure on one vector does not invalidate the others; check each intent's status and error.
 
 ## Evidence checklist
@@ -127,6 +150,13 @@ implemented non-control vectors, prints findings and writes a report; `--serve` 
   or instance for a clean rerun.
 - **Pause is cooperative:** in-flight work can finish; wait for the pause event/status before assuming
   quiescence.
+- **Frozen ≠ failed:** `run.frozen` is an automatic pause on a token/wall overrun, not a failure;
+  **Add tokens** / **Extend wall clock** unfreeze the same agents (both limits must be green if
+  both were overrun), unless the operator also paused the run: then grants raise budgets/top up
+  token-limited agents (`deferred_agents`) without resuming them, `stays_frozen` stays `true`, and
+  **Resume** unfreezes once the limits are green. Check `run.frozen`/`freeze_reason` (and
+  `run_context.run`) plus the SSE `frozen`/`unfrozen` actions; don't re-pin, restart or replace a
+  frozen run just because agents are paused.
 - **LLM planner drift:** for audit reproducibility prefer `deterministic`; record `model` and planner when
   LLM mode is used.
 - **Stale run views:** findings/evidence are projections; refresh `GET /api/runs/:id` after the run

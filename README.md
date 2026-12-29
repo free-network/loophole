@@ -593,39 +593,89 @@ runtime instead of the deterministic planner:
     The **New agent run** form has a **Max** button beside each numeric limit that sets it to the
     largest value allowed at creation: **20,000,000 tokens**, **28,800 wall seconds (8h)**,
     **50 re-prompts**, **16 worker agents** (vector) and **512 steps**.
-    **Add tokens** on an active autonomous run (`POST /api/runs/:id/tokens`) also tops up and
-    resumes any worker/reverse/goals agents in that run that failed only from token-budget
-    exhaustion (same grant amount each; their state/transcript is kept; the run token budget
-    stays the hard cap). The response lists them in `resumed_agents`; a failed run still resumes
-    with a fresh planner tree.
+    **Add tokens** on an active or frozen autonomous run (`POST /api/runs/:id/tokens`) also tops
+    up and resumes any current-tree goals/planner/worker/reverse agents that failed only from
+    token-budget exhaustion (same grant amount each; their state/transcript is kept; the run
+    token budget stays the hard cap). The response lists resumed agents in `resumed_agents`; when
+    the run is operator-paused they are topped up but listed in `deferred_agents` and resume
+    after Resume. A **frozen** run (token/wall overrun — see the freeze bullet below) unfreezes
+    and resumes the same agents automatically once every overrun is clear (unless paused); a
+    legacy failed run still resumes with a fresh planner tree.
   - Target testnets are identified in prompts/context/UI by **cluster name + id** (e.g.
     `primary` / `tn_…`), never just the id.
   - Changing LLM or agent budget settings regenerates the cluster HCL; the sidecar is restarted
     automatically when no autonomous run is active (otherwise the change applies when it finishes,
     or use `freenet-loophole subnet restart [--force]` / `POST /api/subnet/restart`).
     `subnet status` / `GET /api/subnet/status` shows the running cluster hash, agents and active runs.
-- **Add tokens to a run.** The run detail header has an **Add tokens** button with presets
-  **+5M / +10M / +15M** and an **Enter amount** field (in millions, e.g. `7.5` → 7,500,000 tokens;
-  `POST /api/runs/:id/tokens`). The grant is added to the run-level token cap from
-  `max(token_budget, tokens_used)` (a capped `token_budget`; an unlimited cap stays unlimited) and,
-  for autonomous runs, to the
-  agent-tree token budget: a running run's planner is topped up in place (the sidecar hub gets an
-  event-sourced `add_budget`; a budget overrun that started the supervisor's wrap-up grace is
-  cancelled when the top-up lifts it), while a run that **failed on its token budget** is resumed
-  with a fresh planner carrying the grant — existing goals, facts, findings, assets and workspace
-  are kept, while open intents from the cancelled attempt are closed (`skipped`/`failed` with a
-  "re-plan if still needed" reason) because their workers are gone; the old failed/cancelled
-  agents are not reused. Completed/cancelled runs
-  and runs that failed on another limit (max rounds, etc.) are left alone and the API explains
-  why; a run that failed on its **wall clock** is resumed by **Extend wall clock** instead (next
-  bullet). The new budget is shown on the run header (`tokens used / budget`).
+- **Freeze on token/wall overrun (auto-resume).** When an autonomous run exceeds its run-level
+  token budget or wall-clock budget (`elapsed > max_wall_secs`; exactly at the cap is not an
+  overrun), or its current leading goals/planner agent exhausts its own token budget, the
+  supervisor **freezes** the agent tree: live agents are paused with hub pause mode `quick`
+  (in-flight work may finish) — **not cancelled** — and `run.frozen`, `run.freeze_reason` and
+  `run.frozen_at` are set (also exposed in `run_context.run`). The run status stays active
+  (`planning`/`running`, or `paused` if the operator also paused it), `error`/`finished_at` stay
+  null, intents stay open and the same current planner/subagents are kept. Only the run's
+  **current tree** participates: the current planner root (live, else the terminal planner root
+  adopted while frozen) or the goals root when there is no planner, plus its non-superseded
+  descendants; historical cancelled/superseded planners and dead-tree agents from legacy revives
+  are ignored. When **Add tokens** / **Extend wall clock** lift every overrun (and the run is not
+  operator-paused), the supervisor resumes the same paused agents automatically and clears the
+  frozen fields — no fresh planner and no manual Resume. If only one limit is raised while the
+  other is still overrun, the run stays frozen (`stays_frozen: true`) with the updated reason and
+  the grant response warns (`...; add tokens to unfreeze the run` / `...; extend the wall clock
+  to unfreeze the run`); an active run over the other limit gets `...; the run will freeze unless
+  ...` instead. Grants while the run is operator-paused raise budgets and top up token-limited
+  agents but do **not** unfreeze or resume them (`paused: true`, `stays_frozen: true`,
+  `deferred_agents`); Resume unfreezes once both limits are green (`resume requested; frozen run
+  unfreezes and resumes the frozen agents automatically`) or keeps it frozen with a fresh reason
+  (`resume requested; run remains frozen until its budget/wall is green (…)`). Outdated failed
+  current roots (goals or planner) are upgraded before top-up/resume so a frozen run after a
+  prompt/tool/budget change can recover on grant. Frozen state persists across workbench restarts
+  (the supervisor reattaches, adopts a terminal non-superseded planner/goals root when frozen,
+  keeps the tree paused and unfreezes when the overrun clears); a frozen run with no adoptable
+  roots fails cleanly instead of spawning a fresh tree. Token/wall/budget overruns never wrap up
+  or fail the tree — hard goals/planner failures and sidecar death still fail the run, and
+  `max_rounds` exhaustion still sends a wrap-up and fails it (a wrap-up already in its grace
+  window finishes instead of freezing). Legacy failed runs that stopped on token/wall (old data)
+  are still revived by a grant with a fresh planner. SSE/feed/toasts report `Run frozen` / `Run
+  unfrozen` (`run` actions `frozen`/`unfrozen`), and the run header/list show a **Frozen** pill
+  with a banner explaining auto-resume (or grant-then-Resume when operator-paused).
+- **Add tokens to a run.** The run detail header (and the **Run frozen** banner) has an **Add
+  tokens** button with presets **+5M / +10M / +15M** and an **Enter amount** field (in millions,
+  e.g. `7.5` → 7,500,000 tokens; `POST /api/runs/:id/tokens`). The grant is added to the run-level
+  token cap from `max(token_budget, tokens_used)` (a capped `token_budget`; an unlimited cap stays
+  unlimited) and, for autonomous runs, to the agent-tree token budget: a running or frozen run's
+  planner is topped up in place (the sidecar hub gets an event-sourced `add_budget`). A **frozen**
+  run unfreezes and resumes the same paused agents automatically once the token overrun (and any
+  wall-clock overrun) is clear — no fresh planner and no manual Resume when the run is not
+  operator-paused; if the wall clock is also exhausted the run stays frozen with a warning until
+  **Extend wall clock** is used. If the run is operator-paused, the grant raises budgets and tops
+  up token-limited agents but does not resume them: they are listed in `deferred_agents` (not
+  `resumed_agents`), a warning says they will resume when the run is resumed, and the message
+  says `the run is paused — Resume it to unfreeze and resume the frozen agents`. Outdated current
+  trees (including a terminal failed goals/planner root of a frozen run) are upgraded before the
+  top-up. A **legacy
+  failed run** that failed on its token budget is resumed with a fresh planner carrying the grant
+  — existing goals, facts, findings, assets and workspace are kept, while open intents from the
+  cancelled attempt are closed (`skipped`/`failed` with a "re-plan if still needed" reason)
+  because their workers are gone; the old failed/cancelled agents are not reused.
+  Completed/cancelled runs and runs that failed on another limit (max rounds, etc.) are left alone
+  and the API explains why; legacy runs that failed on their **wall clock** are resumed by
+  **Extend wall clock** instead (next bullet). Grants while the run is operator-paused raise the
+  budget only; the response reports `frozen_before`/`frozen`/`stays_frozen`/`paused`,
+  `deferred_agents`/`deferred_agent_count`, and `warnings` (e.g. `the run will freeze unless...`
+  on an active run over the wall clock). The new budget is shown on the run header
+  (`tokens used / budget`).
 - **Outdated agents are upgraded when needed.** Agent types are versioned by prompt + tools, so
   changing prompts/tools/budgets (a workbench upgrade or a hot cluster change) makes existing
   agents `outdated` — subagent-net never resumes or places them until they are moved onto the
-  current cluster version. The workbench upgrades the run's **current** tree (active planner +
-  its workers, and a live goals agent) automatically on restart recovery, on token/wall grants
-  for active runs and when resuming a run that has no live supervisor (e.g. paused across a
-  restart); the hub copies the whole tree's history into
+  current cluster version. The workbench upgrades the run's **current** tree (live planner or,
+  while frozen, the adopted terminal planner root; a live goals agent or, with no planner tree
+  and frozen, the current terminal goals root, plus non-superseded descendants) automatically on
+  restart recovery, on token/wall grants for active/frozen runs (including a terminal failed
+  goals/planner root of a frozen run) and when resuming a run that has no live supervisor (e.g.
+  paused across a restart; a supervised paused run is upgraded via `POST /api/runs/:id/upgrade`);
+  the hub copies the whole tree's history into
   new agents on the current cluster (new ids, budgets/tenant kept, old agents superseded; the
   old agents' mirror rows stay as history with their names and the upgraded copies get fresh
   names), and the workbench remaps the run's rows (planner id, intents, tool calls, facts,
@@ -635,19 +685,31 @@ runtime instead of the deterministic planner:
   outdated, with amber `outdated` pills on those agents) calls `POST /api/runs/:id/upgrade` for
   hot changes. Historical agents from earlier attempts keep an `outdated` pill as history but are
   never upgraded; a tree cancelled by a failed/stopped run cannot be revived by an upgrade, so a
-  resumed failed run still starts with a fresh planner.
-- **Extend wall clock.** When a run stops with `wall-clock budget exhausted (Ns > Ms)`, the run
-  error banner carries an **Extend wall clock** button (and the run header has one for active
-  runs with a finite wall-clock budget). The modal offers presets **+1h / +2h / +4h** or a custom
-  number of hours and calls `POST /api/runs/:id/wall {seconds}` (single extension ≤ 7 days; total
-  capped at 366 days). The new cap is `max(max_wall_secs, elapsed) + added` — elapsed is measured
-  from the original run start, so an extension is always its full amount of **new headroom from
-  now**; the start time is not reset. A wall-stopped autonomous run is resumed with a fresh
-  planner (old agents were cancelled; open intents closed with a "re-plan if still needed" note;
-  existing goals/facts/findings/assets/workspace kept), while an active run keeps running with
-  the larger budget — a wall-clock wrap-up in progress is cancelled once the overrun is gone. A
-  `wall_extended` SSE event updates the feed. Runs that are completed/cancelled, failed for a
-  non-wall reason, non-autonomous, or have an unlimited wall budget return `400` with the reason.
+  legacy failed run that is resumed by a grant still starts with a fresh planner (frozen runs keep
+  their tree: a non-paused frozen run auto-resumes once limits are green, while a paused+frozen
+  run unfreezes and resumes after Resume).
+- **Extend wall clock.** A **frozen** run on its wall clock shows **Extend wall** in the run header
+  and in the **Run frozen** banner; a legacy run that stopped with `wall-clock budget exhausted
+  (Ns > Ms)` shows **Extend wall clock** in the run error banner. The modal offers presets
+  **+1h / +2h / +4h** or a custom number of hours and calls `POST /api/runs/:id/wall {seconds}`
+  (single extension ≤ 7 days; total capped at 366 days). The new cap is
+  `max(max_wall_secs, elapsed) + added` — elapsed is measured from the original run start, so an
+  extension is always its full amount of **new headroom from now**; the start time is not reset.
+  The wall overrun boundary is strictly `elapsed > max_wall_secs` (exactly at the cap is not an
+  overrun and no warning fires at equality).
+  Extending a **frozen** run unfreezes and resumes the same planner/subagents automatically once
+  the wall overrun (and any token overrun) is clear; if the token budget (or the current leading
+  agent's token budget) is also exhausted, add tokens too or the run stays frozen
+  (`stays_frozen: true`) with a warning. If the run is operator-paused, the grant raises the
+  budget only and Resume unfreezes once both limits are green (`the run is paused — Resume it to
+  unfreeze and resume the frozen agents`). Outdated current trees (including a terminal failed
+  goals/planner root of a frozen run) are upgraded first. A **legacy** wall-stopped autonomous run is
+  resumed with a fresh planner (old agents were cancelled; open intents closed with a "re-plan if
+  still needed" note; existing goals/facts/findings/assets/workspace kept), while an active run
+  keeps running with the larger budget. A `wall_extended` SSE event updates the feed, and the
+  supervisor emits `frozen`/`unfrozen` when a freeze starts or clears. Runs that are
+  completed/cancelled, failed for a non-wall reason, non-autonomous, or have an unlimited wall
+  budget return `400` with the reason.
 
 ## Interfaces
 

@@ -15,12 +15,13 @@
 //!                                          │  poll hub agents + events         │
 //!                                          │  mirror → subnet_events/SSE       │
 //!                                          │  approvals: awaiting → pending    │
-//!                                          │  budgets: wrap-up → cancel tree   │
+//!                                          │  budgets: freeze tree (pause) →  │
+//!                                          │   unfreeze on grant / overrun gone│
 //!                                          │  planner idle + open work →       │
 //!                                          │   `continue` (bounded max_rounds) │
 //!                                          ▼                                   │
 //!                         all goals closed + no open intents + settled ──> completed
-//!                         planner failed / sidecar gone / budget over ───> failed
+//!                         planner failed / sidecar gone ───────────────> failed
 //!                         operator cancel ───────────────────────────────> cancelled
 //! ```
 //!
@@ -37,9 +38,12 @@
 //!   running agents' types needs a workbench restart.
 //! * Completion requires every goal (including the operator root goal) to be
 //!   proven/exhausted/abandoned and every intent to be done/failed/skipped;
-//!   budget overruns (token, wall-clock, re-prompts) end the run `failed` after
-//!   a wrap-up message. There is **no** tool-call or subagent-spawn budget:
-//!   legacy `max_tool_calls`/`max_agents`/`worker_count` values are ignored.
+//!   token/wall-clock overruns freeze the tree (agents paused, not cancelled)
+//!   and the supervisor unfreezes/resumes the same agents automatically when
+//!   the overrun is cleared by an operator grant; `max_rounds` still ends the
+//!   run `failed` after a wrap-up message. There is **no** tool-call or
+//!   subagent-spawn budget: legacy `max_tool_calls`/`max_agents`/`worker_count`
+//!   values are ignored.
 //! * Wall budget counts paused time in v1.
 //! * `fork` copies goals/constraints/facts/workspace; it does not copy intents,
 //!   findings, raw transcripts or subnet agents (a fresh planner tree is
@@ -125,6 +129,44 @@ fn wrapup_grace() -> Duration {
         .unwrap_or(2500)
         .clamp(50, 30_000);
     Duration::from_millis(ms)
+}
+
+/// Hub pause mode used for automatic budget/wall freezes: let the in-flight LLM stream or
+/// tool call finish, then stop. Agents keep their state and resume when the overrun clears.
+const FREEZE_PAUSE_MODE: &str = "quick";
+
+/// Combined run-level token/wall overrun plus any leading-agent token-budget failure. Multiple
+/// simultaneous reasons are joined with `; ` so the operator sees everything that must be
+/// cleared before the frozen tree can resume.
+fn budget_pressure(
+    run: &Run,
+    total_tokens: u64,
+    wall_elapsed: u64,
+    root_token_failure: Option<&str>,
+) -> Option<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    if super::wall_overrun(run, wall_elapsed) {
+        reasons.push(format!(
+            "wall-clock budget exhausted ({}s > {}s)",
+            wall_elapsed, run.max_wall_secs
+        ));
+    }
+    if run.token_budget > 0 && total_tokens > run.token_budget as u64 {
+        reasons.push(format!(
+            "token budget exhausted ({} > {})",
+            total_tokens, run.token_budget
+        ));
+    }
+    if let Some(r) = root_token_failure {
+        if !r.is_empty() && !reasons.iter().any(|x| x == r) {
+            reasons.push(r.to_string());
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +989,22 @@ impl Sup {
                 }
             }
         }
+        // A frozen run may have a terminal root that failed on its own token budget (no live
+        // replacement exists): adopt it so the freeze handler recognises the root failure and a
+        // token grant can top up/resume the same agent after a workbench restart.
+        let frozen_row = self.run_row().ok().filter(|r| r.frozen);
+        if let Some(run) = frozen_row {
+            if self.planner_id.is_none() {
+                if let Some(p) = super::current_root_planner(&run, &mine) {
+                    self.planner_id = Some(p.id.clone());
+                }
+            }
+            if self.goals_id.is_none() {
+                if let Some(g) = super::current_root_goals(&mine) {
+                    self.goals_id = Some(g.id.clone());
+                }
+            }
+        }
         // Keep run.subnet_planner_id mirrored once known.
         if let Some(pid) = &self.planner_id {
             let run = self.run_row()?;
@@ -1634,28 +1692,336 @@ impl Sup {
         Ok(())
     }
 
-    fn budget_exceeded(&self, agents: &[AgentSummary], run: &Run) -> Option<String> {
-        if run.max_wall_secs > 0 {
-            let elapsed = self.wall_elapsed_secs(run);
-            if elapsed > run.max_wall_secs {
-                return Some(format!(
-                    "wall-clock budget exhausted ({}s > {}s)",
-                    elapsed, run.max_wall_secs
-                ));
+    /// Known agent ids for this run: mirrored DB rows plus the latest discovered list. Used with
+    /// [`super::scope_agents_to_run`] so legacy/tenantless agents and parent-discovered children
+    /// are included in pause/resume handling.
+    fn known_agent_ids(&self, discovered: &[AgentSummary]) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .state
+            .db
+            .list_subnet_agents(&self.run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.agent_id)
+            .collect();
+        for a in discovered {
+            ids.insert(a.id.clone());
+        }
+        ids
+    }
+
+    /// True when the operator paused the run (status or legacy control flag).
+    fn operator_paused(&self) -> bool {
+        let ctl = self.state.control_for(&self.run_id);
+        ctl.pause.load(Ordering::SeqCst)
+            || self
+                .run_row()
+                .map(|r| r.status == RunStatus::Paused)
+                .unwrap_or(false)
+    }
+
+    /// Pause every live (non-terminal, not-yet-paused) agent of this run with the freeze mode.
+    /// Returns human-readable errors (callers log/retry next poll; the run stays marked frozen).
+    async fn pause_all_live_agents(&self, discovered: &[AgentSummary]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let all = match self.hub.list_agents().await {
+            Ok(a) => a,
+            Err(e) => return vec![format!("list agents: {e:#}")],
+        };
+        let known = self.known_agent_ids(discovered);
+        let mine = super::scope_agents_to_run(&self.tenant, &known, &all);
+        for a in mine.iter().filter(|a| !a.is_terminal() && a.pause.is_none()) {
+            if let Err(e) = self.hub.pause(&a.id, FREEZE_PAUSE_MODE, false).await {
+                errors.push(format!("{} ({}): {e:#}", a.id, a.role()));
             }
         }
-        if run.token_budget > 0 {
-            let total = self.total_usage(agents);
-            if total > run.token_budget as u64 {
-                return Some(format!(
-                    "token budget exhausted ({} > {})",
-                    total, run.token_budget
-                ));
+        errors
+    }
+
+    /// Resume every live paused agent of this run (resume workers/goals before the planner so
+    /// the planner does not observe paused reports). Failed agents are left for the grant path
+    /// or [`Self::resume_topped_up_token_failures`]; terminal agents are skipped.
+    async fn resume_paused_agents(&self, discovered: &[AgentSummary]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let all = match self.hub.list_agents().await {
+            Ok(a) => a,
+            Err(e) => return vec![format!("list agents: {e:#}")],
+        };
+        let known = self.known_agent_ids(discovered);
+        let mine = super::scope_agents_to_run(&self.tenant, &known, &all);
+        let mut paused: Vec<&AgentSummary> = mine
+            .iter()
+            .filter(|a| !a.is_terminal() && a.pause.is_some())
+            .collect();
+        paused.sort_by_key(|a| if a.role() == "planner" { 1 } else { 0 });
+        for a in paused {
+            if let Err(e) = self.hub.resume(&a.id, false).await {
+                errors.push(format!("{} ({}): {e:#}", a.id, a.role()));
             }
         }
-        // No tool-call limit and no subagent-spawn limit: `max_tool_calls`,
-        // `max_agents` and `worker_count` on old runs are legacy and ignored.
-        None
+        errors
+    }
+
+    /// Resume failed current-tree agents that failed only on their token budget and now have
+    /// positive budget headroom: a token grant applied while the run was operator-paused tops up
+    /// the budget but must not resume agents; the supervisor resumes them here once the operator
+    /// has resumed the run and every run-level limit is green again. Returns `(resumed_any,
+    /// still_pending)`: `still_pending` is true when a failed current-tree agent that needs a
+    /// resume could not be resumed (transient hub error, or it is outdated and must be upgraded
+    /// first) or the hub could not be queried; the caller keeps the run frozen and retries.
+    async fn resume_topped_up_token_failures(
+        &mut self,
+        run: &Run,
+        discovered: &[AgentSummary],
+    ) -> (bool, bool) {
+        let all = match self.hub.list_agents().await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(
+                    run = %self.run_id,
+                    error = %format!("{e:#}"),
+                    "could not list agents to resume topped-up failures; keeping the run frozen"
+                );
+                return (false, true);
+            }
+        };
+        let known = self.known_agent_ids(discovered);
+        let mine = super::scope_agents_to_run(&self.tenant, &known, &all);
+        let tree = super::current_tree_ids(run, &mine);
+        let mut candidates: Vec<&AgentSummary> = mine
+            .iter()
+            .filter(|a| {
+                tree.contains(&a.id)
+                    && a.phase == "failed"
+                    && super::is_token_budget_error(a.error.as_deref().unwrap_or(""))
+                    && (super::agent_has_token_headroom(a) || a.outdated)
+            })
+            .collect();
+        // Resume workers/goals before the planner so it does not wake ahead of its children.
+        candidates.sort_by_key(|a| if a.role() == "planner" { 1 } else { 0 });
+        let mut resumed = 0usize;
+        let mut pending = false;
+        for a in candidates {
+            if a.outdated {
+                // The hub does not place/resume outdated agents; keep the run frozen until an
+                // upgrade moves the tree (grant/recovery/upgrade action).
+                pending = true;
+                tracing::warn!(
+                    run = %self.run_id,
+                    agent = %a.id,
+                    "topped-up failed agent is outdated; keeping the run frozen until it is upgraded"
+                );
+                continue;
+            }
+            match self.hub.resume(&a.id, false).await {
+                Ok(()) => {
+                    resumed += 1;
+                    let _ = self.state.agent_event(
+                        &a.id,
+                        &self.run_id,
+                        "note",
+                        &format!(
+                            "operator token grant applied to {} budget; resuming after token-budget failure",
+                            a.role()
+                        ),
+                        json!({"resumed": true, "budget": a.budget, "error_before": a.error}),
+                    );
+                }
+                Err(e) => {
+                    pending = true;
+                    tracing::warn!(
+                        run = %self.run_id,
+                        agent = %a.id,
+                        error = %format!("{e:#}"),
+                        "could not resume topped-up failed agent; will retry"
+                    );
+                }
+            }
+        }
+        (resumed > 0, pending)
+    }
+
+    /// Mark the run frozen and pause the live agent tree. Persisting `frozen` happens before
+    /// pausing so a crash/restart can never leave paused agents with a non-frozen run row; the
+    /// supervisor retries pausing any agent not yet paused on subsequent polls.
+    async fn freeze_for_budget(
+        &mut self,
+        run: &Run,
+        reason: &str,
+        agents: &[AgentSummary],
+    ) -> Result<()> {
+        let same = run.frozen && run.freeze_reason.as_deref() == Some(reason);
+        if !same {
+            let now = now_iso();
+            let frozen_at = run
+                .frozen_at
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(now);
+            let reason_s = reason.to_string();
+            let at = frozen_at.clone();
+            self.state.update_run(&self.run_id, |r| {
+                if !r.frozen {
+                    r.frozen = true;
+                    r.frozen_at = Some(at.clone());
+                }
+                if r.frozen_at.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    r.frozen_at = Some(at.clone());
+                }
+                r.freeze_reason = Some(reason_s.clone());
+            })?;
+            let frozen_at = self.run_row()?.frozen_at.unwrap_or(frozen_at);
+            self.state.emit(
+                "run",
+                Some(&self.run_id),
+                None,
+                json!({
+                    "action": "frozen",
+                    "run_id": self.run_id,
+                    "reason": reason,
+                    "frozen_at": frozen_at,
+                    "testnet_id": run.target_testnet_id,
+                    "token_budget": run.token_budget,
+                    "max_wall_secs": run.max_wall_secs,
+                }),
+            );
+            let msg = format!(
+                "run frozen: {reason}; agents paused (not cancelled) — add tokens or extend the wall clock to resume automatically"
+            );
+            if let Some(pid) = self.primary_agent() {
+                let _ = self.state.agent_event(
+                    &pid,
+                    &self.run_id,
+                    "note",
+                    &msg,
+                    json!({"frozen": true, "reason": reason, "frozen_at": frozen_at}),
+                );
+            }
+            tracing::info!(run = %self.run_id, reason, "run frozen on budget/wall limit; pausing agent tree");
+        }
+        let errors = self.pause_all_live_agents(agents).await;
+        if !errors.is_empty() {
+            tracing::warn!(
+                run = %self.run_id,
+                errors = %errors.join("; "),
+                "could not pause every live agent for the freeze; will retry"
+            );
+        }
+        Ok(())
+    }
+
+    /// Resume the paused tree and clear the frozen state. Returns false (leaving `frozen` set)
+    /// when at least one agent could not be resumed so the caller retries on the next poll.
+    async fn unfreeze_for_budget(&mut self, run: &Run, agents: &[AgentSummary]) -> Result<bool> {
+        // A concurrent operator pause must not be undone by the auto-unfreeze.
+        if self.operator_paused() {
+            return Ok(false);
+        }
+        let errors = self.resume_paused_agents(agents).await;
+        if !errors.is_empty() {
+            tracing::warn!(
+                run = %self.run_id,
+                errors = %errors.join("; "),
+                "could not resume every paused agent; keeping the run frozen and retrying"
+            );
+            return Ok(false);
+        }
+        if self.operator_paused() {
+            // A pause landed while resuming; keep the frozen state. The paused branch re-asserts
+            // the pause on the next poll and operator Resume drives the unfreeze.
+            return Ok(false);
+        }
+        let reason = run.freeze_reason.clone().unwrap_or_default();
+        self.state.update_run(&self.run_id, |r| {
+            r.frozen = false;
+            r.freeze_reason = None;
+            r.frozen_at = None;
+        })?;
+        self.state.emit(
+            "run",
+            Some(&self.run_id),
+            None,
+            json!({"action": "unfrozen", "run_id": self.run_id, "reason": reason}),
+        );
+        let msg = "run unfrozen: budget/wall condition cleared; agents resumed automatically";
+        if let Some(pid) = self.primary_agent() {
+            let _ = self.state.agent_event(
+                &pid,
+                &self.run_id,
+                "note",
+                msg,
+                json!({"frozen": false, "previous_reason": reason}),
+            );
+        }
+        tracing::info!(run = %self.run_id, previous_reason = %reason, "run unfrozen; agent tree resumed");
+        Ok(true)
+    }
+
+    /// Freeze/unfreeze the tree according to the current run-level token/wall pressure and any
+    /// leading-agent token-budget failure. Returns true when the loop should sleep and continue
+    /// (a freeze was applied/kept or an unfreeze just ran); false when normal phase processing
+    /// should proceed.
+    async fn maybe_handle_budget_freeze(&mut self, agents: &[AgentSummary]) -> Result<bool> {
+        let run = self.run_row()?;
+        // An operator pause and a freeze are independent gates: while the run is paused wait for
+        // operator Resume (the paused branch handles the wait; this guard covers a pause that
+        // landed between the loop's pause check and here).
+        if run.frozen && self.operator_paused() {
+            return Ok(true);
+        }
+        // A max_rounds wrap-up already in its grace window finishes (and fails the run) instead
+        // of freezing the tree; max_rounds exhaustion still wraps up.
+        if self.wrapup.is_some() && !run.frozen {
+            return Ok(false);
+        }
+        let elapsed = self.wall_elapsed_secs(&run);
+        let total = self.total_usage(agents);
+        // All run-level limits are green: resume failed token-limited current-tree agents that a
+        // paused token grant topped up (they have headroom now), then re-evaluate next poll.
+        if run.frozen && budget_pressure(&run, total, elapsed, None).is_none() {
+            let (resumed, pending) = self.resume_topped_up_token_failures(&run, agents).await;
+            if resumed || pending {
+                return Ok(true);
+            }
+        }
+        let root_failure = super::root_token_pressure(&run, agents);
+        let pressure = budget_pressure(&run, total, elapsed, root_failure.as_deref());
+        match (run.frozen, pressure) {
+            (true, Some(reason)) => {
+                if run.freeze_reason.as_deref() != Some(reason.as_str()) {
+                    self.freeze_for_budget(&run, &reason, agents).await?;
+                } else {
+                    // Keep retrying the pause for agents missed through transient errors/upgrades.
+                    let errors = self.pause_all_live_agents(agents).await;
+                    if !errors.is_empty() {
+                        tracing::warn!(
+                            run = %self.run_id,
+                            errors = %errors.join("; "),
+                            "could not pause every live agent for the freeze; will retry"
+                        );
+                    }
+                }
+                Ok(true)
+            }
+            (true, None) => {
+                // Never unfreeze while a failed current-tree agent with headroom still needs a
+                // resume (e.g. a transient resume failure): keep the run frozen and retry.
+                let (resumed, pending) = self.resume_topped_up_token_failures(&run, agents).await;
+                if resumed || pending {
+                    return Ok(true);
+                }
+                if self.operator_paused() {
+                    return Ok(true);
+                }
+                let _ = self.unfreeze_for_budget(&run, agents).await?;
+                Ok(true)
+            }
+            (false, Some(reason)) => {
+                self.freeze_for_budget(&run, &reason, agents).await?;
+                Ok(true)
+            }
+            (false, None) => Ok(false),
+        }
     }
 
     // ---- prompts / wrap-up ----------------------------------------------
@@ -1911,6 +2277,14 @@ impl Sup {
             return Ok(());
         }
         self.finalized = true;
+        // Terminal rows never stay marked frozen.
+        if run.frozen || run.freeze_reason.is_some() || run.frozen_at.is_some() {
+            let _ = self.state.update_run(&self.run_id, |r| {
+                r.frozen = false;
+                r.freeze_reason = None;
+                r.frozen_at = None;
+            });
+        }
         match run.status {
             RunStatus::Cancelled => {
                 self.cancel_hub_tree().await;
@@ -2063,6 +2437,19 @@ impl Sup {
         self.refresh_agents().await?;
         let run = self.run_row()?;
         if self.planner_id.is_none() && self.goals_id.is_none() {
+            if run.frozen {
+                // A frozen run must keep the same agent tree; never spawn a fresh goals/planner
+                // for a frozen run whose roots are gone.
+                let reason = "frozen run has no goals/planner agent root to adopt (the agent tree is gone); start a fresh run or fork";
+                return self
+                    .finish(
+                        RunStatus::Failed,
+                        Some(reason.into()),
+                        Some("frozen run lost its agent root".into()),
+                        true,
+                    )
+                    .await;
+            }
             let goal_mode = run.goal_mode.clone().unwrap_or_else(|| "decompose".into());
             // Goals supplied already (fork, operator-added via API, or a
             // previous decomposition) skip the goals agent and go to planning.
@@ -2116,12 +2503,13 @@ impl Sup {
             if pause_flag || run.status == RunStatus::Paused {
                 if !self.paused {
                     self.paused = true;
-                    // If the status was set through the legacy RunControl flag
-                    // (without subnet::pause), pause the hub tree ourselves.
+                    // Pause the hub tree, or re-assert an existing pause: a concurrent
+                    // unfreeze/resume may have resumed agents just after the operator's pause
+                    // request landed. `hub.pause` keeps the strongest mode already set.
+                    if let Some(id) = self.planner_id.as_deref().or(self.goals_id.as_deref()) {
+                        let _ = self.hub.pause(id, "safe", true).await;
+                    }
                     if run.status != RunStatus::Paused {
-                        if let Some(id) = self.planner_id.as_deref().or(self.goals_id.as_deref()) {
-                            let _ = self.hub.pause(id, "safe", true).await;
-                        }
                         let _ = self.state.update_run(&self.run_id, |r| {
                             if !r.status.is_terminal() {
                                 r.status = RunStatus::Paused;
@@ -2132,14 +2520,20 @@ impl Sup {
                 // Keep mirroring while paused (cheap) then wait.
                 if let Ok(a) = self.refresh_agents().await {
                     let _ = self.mirror_events(&a).await;
+                    let _ = self.sync_run_usage(&a);
                 }
                 tokio::time::sleep(self.poll).await;
                 continue;
             }
             if self.paused {
                 self.paused = false;
-                if let Some(id) = self.planner_id.as_deref().or(self.goals_id.as_deref()) {
-                    let _ = self.hub.resume(id, true).await;
+                // A frozen run stays paused until the budget/wall overrun is cleared; the
+                // freeze handler below decides whether to unfreeze/resume it. Only a normal
+                // (non-frozen) operator pause resumes directly here.
+                if !self.run_row().map(|r| r.frozen).unwrap_or(false) {
+                    if let Some(id) = self.planner_id.as_deref().or(self.goals_id.as_deref()) {
+                        let _ = self.hub.resume(id, true).await;
+                    }
                 }
             }
 
@@ -2171,6 +2565,7 @@ impl Sup {
                 tracing::warn!(run = %self.run_id, error = %msg, "event mirror failed; will retry");
             }
             let _ = self.reconcile_approvals(&agents);
+            let _ = self.sync_run_usage(&agents);
 
             // ---- phase: waiting for the goals agent ----------------------
             if self.planner_id.is_none() {
@@ -2179,6 +2574,36 @@ impl Sup {
                     .find(|a| Some(&a.id) == self.goals_id.as_ref())
                     .or_else(|| agents.iter().find(|a| a.role() == "goals"))
                     .cloned();
+                // A goals-agent failure/cancel for a non-token reason stays fatal (even when a
+                // budget freeze is active); a goals-agent token-budget failure is a freeze
+                // condition handled below so the same agent can be topped up and resumed.
+                if let Some(g) = &goals {
+                    let token_failure =
+                        super::is_token_budget_error(g.error.as_deref().unwrap_or(""));
+                    let hard_failure = g.phase == "cancelled"
+                        || (g.phase == "failed" && !token_failure);
+                    if hard_failure {
+                        self.fetch_idle_reports(&agents).await;
+                        let reason = format!(
+                            "goals agent {} {}: {}",
+                            g.id,
+                            g.phase,
+                            g.error.clone().unwrap_or_else(|| "no error detail".into())
+                        );
+                        return self
+                            .finish(
+                                RunStatus::Failed,
+                                Some(reason.clone()),
+                                Some("goal decomposition failed".into()),
+                                true,
+                            )
+                            .await;
+                    }
+                }
+                if self.maybe_handle_budget_freeze(&agents).await? {
+                    tokio::time::sleep(self.poll).await;
+                    continue;
+                }
                 match goals {
                     Some(g) if g.phase == "failed" || g.phase == "cancelled" => {
                         self.fetch_idle_reports(&agents).await;
@@ -2237,12 +2662,6 @@ impl Sup {
                     }
                     _ => {
                         // goals agent still working
-                        let run = self.run_row()?;
-                        if let Some(reason) = self.budget_exceeded(&agents, &run) {
-                            return self
-                                .finish(RunStatus::Failed, Some(reason.clone()), Some(reason), true)
-                                .await;
-                        }
                         tokio::time::sleep(self.poll).await;
                         continue;
                     }
@@ -2270,7 +2689,6 @@ impl Sup {
             };
 
             self.fetch_idle_reports(&agents).await;
-            let _ = self.sync_run_usage(&agents);
             // A pending operator token grant is applied to the planner once it exists.
             self.apply_pending_grant_to_planner().await;
             // Keep the planner tree aligned to the run's token budget: the planner
@@ -2278,7 +2696,9 @@ impl Sup {
             // inherit a share of it.
             self.ensure_planner_tree_budget().await;
 
-            if planner.phase == "failed" {
+            let planner_token_failure =
+                super::is_token_budget_error(planner.error.as_deref().unwrap_or(""));
+            if planner.phase == "failed" && !planner_token_failure {
                 let reason = format!(
                     "planner agent {} failed: {}",
                     planner.id,
@@ -2293,6 +2713,12 @@ impl Sup {
                 return self
                     .finish(RunStatus::Failed, Some(reason.clone()), Some("planner cancelled".into()), true)
                     .await;
+            }
+            // Run-level token/wall overrun, or a planner token-budget failure: freeze/pause the
+            // tree (never fail/cancel it) and wait for the overrun to be cleared by a grant.
+            if self.maybe_handle_budget_freeze(&agents).await? {
+                tokio::time::sleep(self.poll).await;
+                continue;
             }
 
             let goals = self.state.db.list_goals(&self.run_id)?;
@@ -2317,39 +2743,9 @@ impl Sup {
             let any_awaiting = agents.iter().any(|a| a.awaiting_approval.is_some());
 
             // Wrap-up phase: once the grace window passes (or the tree settles)
-            // cancel the tree and fail the run with the budget reason.
+            // cancel the tree and fail the run (only max_rounds uses wrap-up now; token/wall
+            // overruns freeze the tree instead).
             if let Some(w) = self.wrapup.clone() {
-                // An operator token top-up or wall-clock extension can lift the overrun while
-                // wrap-up is in its grace window: if the overrun is gone, cancel wrap-up and
-                // keep working.
-                let wlow = w.reason.to_ascii_lowercase();
-                let token_overrun = wlow.contains("token budget");
-                let wall_overrun = wlow.contains("wall-clock") || wlow.contains("wall clock");
-                if token_overrun || wall_overrun {
-                    let fresh = self.run_row()?;
-                    if self.budget_exceeded(&agents, &fresh).is_none() {
-                        self.wrapup = None;
-                        let (kind, note) = if token_overrun {
-                            ("token top-up", "token top-up detected; wrap-up cancelled")
-                        } else {
-                            ("wall-clock extension", "wall-clock extension detected; wrap-up cancelled")
-                        };
-                        let _ = self.state.agent_event(
-                            &planner.id,
-                            &self.run_id,
-                            "note",
-                            note,
-                            json!({
-                                "reason": w.reason,
-                                "token_budget": fresh.token_budget,
-                                "max_wall_secs": fresh.max_wall_secs,
-                            }),
-                        );
-                        tracing::info!(run = %self.run_id, token_budget = fresh.token_budget, max_wall_secs = fresh.max_wall_secs, "{} cancelled wrap-up", kind);
-                        tokio::time::sleep(self.poll).await;
-                        continue;
-                    }
-                }
                 let settled = all_settled || planner.is_idle();
                 if settled || w.sent_at.elapsed() >= wrapup_grace() {
                     let reason = w.reason.clone();
@@ -2362,13 +2758,6 @@ impl Sup {
                         )
                         .await;
                 }
-                tokio::time::sleep(self.poll).await;
-                continue;
-            }
-
-            // Budget enforcement: start wrap-up on first overrun.
-            if let Some(reason) = self.budget_exceeded(&agents, &run) {
-                self.start_wrapup(&reason, &planner).await;
                 tokio::time::sleep(self.poll).await;
                 continue;
             }
@@ -2514,18 +2903,26 @@ async fn finalize_run(
         return Ok(());
     };
     if cur.status.is_terminal() {
-        // Already terminal: only fill in missing summary/error if the same status.
-        if cur.status == status && (cur.summary.is_none() || cur.error.is_none()) {
+        // Already terminal: only fill in missing summary/error if the same status. A terminal
+        // row must never keep frozen fields, however it got there.
+        let fill = cur.status == status && (cur.summary.is_none() || cur.error.is_none());
+        let clear_frozen = cur.frozen || cur.freeze_reason.is_some() || cur.frozen_at.is_some();
+        if fill || clear_frozen {
             let _ = state.update_run(run_id, |r| {
-                if summary.is_some() && r.summary.is_none() {
-                    r.summary = summary.map(ToString::to_string);
-                }
-                if error.is_some() && r.error.is_none() {
-                    r.error = error.map(ToString::to_string);
+                if fill {
+                    if summary.is_some() && r.summary.is_none() {
+                        r.summary = summary.map(ToString::to_string);
+                    }
+                    if error.is_some() && r.error.is_none() {
+                        r.error = error.map(ToString::to_string);
+                    }
                 }
                 if r.finished_at.is_none() {
                     r.finished_at = Some(now_iso());
                 }
+                r.frozen = false;
+                r.freeze_reason = None;
+                r.frozen_at = None;
             });
         }
         return Ok(());
@@ -2549,6 +2946,9 @@ async fn finalize_run(
         if r.started_at.is_none() {
             r.started_at = Some(now.clone());
         }
+        r.frozen = false;
+        r.freeze_reason = None;
+        r.frozen_at = None;
     })?;
     Ok(())
 }
@@ -2685,8 +3085,9 @@ pub async fn pause(state: &Arc<AppState>, run_id: &str, mode: &str) -> Result<St
     Ok(msg)
 }
 
-/// Resume a paused (or failed) autonomous run: hub `resume` on the planner tree,
-/// status `running`, and ensure a supervisor is attached (reattach if needed).
+/// Resume a paused autonomous run (including a frozen or operator-paused+frozen run): clear the
+/// pause, let the supervisor unfreeze when the limits are green, and ensure a supervisor is
+/// attached (reattach if needed).
 pub async fn resume(state: &Arc<AppState>, run_id: &str) -> Result<String> {
     let run = state
         .db
@@ -2701,7 +3102,7 @@ pub async fn resume(state: &Arc<AppState>, run_id: &str) -> Result<String> {
     state.resume_run(run_id);
     // A paused run whose tree became outdated (e.g. paused across a restart with a changed
     // cluster) must be upgraded before the hub can place its resumed agents on the current
-    // cluster. A supervised paused run is upgraded through the operator action instead (the
+    // cluster. A supervised paused run is upgraded via `POST /api/runs/:id/upgrade` instead (the
     // live supervisor adopts the upgraded planner; see refresh_agents).
     if !is_supervised(run_id) {
         if let Ok(hub) = sidecar::client(state).await {
@@ -2717,16 +3118,62 @@ pub async fn resume(state: &Arc<AppState>, run_id: &str) -> Result<String> {
         }
     }
     let run = state.db.get_run(run_id)?.unwrap_or(run);
+    let frozen = run.frozen;
+    let freeze_reason = run.freeze_reason.clone();
     let target = resolve_run_target(state, &run);
-    let mut msg = "resumed".to_string();
-    if let Some(id) = target.as_deref() {
+    // For a frozen run, report whether an overrun still blocks the resume: clearing the operator
+    // pause lets the supervisor unfreeze automatically only once every limit is green.
+    let frozen_pressure = if frozen {
+        let fallback = freeze_reason
+            .clone()
+            .unwrap_or_else(|| "budget/wall condition not verified".into());
         match sidecar::client(state).await {
-            Ok(hub) => {
-                if let Err(e) = hub.resume(id, true).await {
-                    msg = format!("resume requested; hub resume failed: {e:#}");
+            Ok(hub) => match hub.list_agents().await {
+                Ok(all) => {
+                    let known_ids: HashSet<String> = state
+                        .db
+                        .list_subnet_agents(run_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| r.agent_id)
+                        .collect();
+                    let mine = super::scope_agents_to_run(run_id, &known_ids, &all);
+                    let elapsed = super::run_wall_elapsed_secs(&run);
+                    let total: u64 = mine.iter().map(|a| a.usage.total()).sum();
+                    let root = super::root_token_pressure(&run, &mine);
+                    budget_pressure(&run, total, elapsed, root.as_deref())
                 }
+                Err(_) => Some(fallback),
+            },
+            Err(_) => Some(fallback),
+        }
+    } else {
+        None
+    };
+    let mut msg = if frozen {
+        // A frozen run must stay paused until its token/wall overrun is cleared; the
+        // supervisor unfreezes and resumes the tree automatically once the condition is
+        // green. Clearing the operator pause flag/status lets that happen without resuming
+        // agents while the budget is still exhausted.
+        match frozen_pressure {
+            Some(reason) => format!(
+                "resume requested; run remains frozen until its budget/wall is green ({reason})"
+            ),
+            None => "resume requested; frozen run unfreezes and resumes the frozen agents automatically".to_string(),
+        }
+    } else {
+        "resumed".to_string()
+    };
+    if !frozen {
+        if let Some(id) = target.as_deref() {
+            match sidecar::client(state).await {
+                Ok(hub) => {
+                    if let Err(e) = hub.resume(id, true).await {
+                        msg = format!("resume requested; hub resume failed: {e:#}");
+                    }
+                }
+                Err(e) => msg = format!("resume requested; sidecar unavailable: {e:#}"),
             }
-            Err(e) => msg = format!("resume requested; sidecar unavailable: {e:#}"),
         }
     }
     let _ = state.update_run(run_id, |r| {
@@ -2820,6 +3267,9 @@ pub async fn cancel(state: &Arc<AppState>, run_id: &str) -> Result<String> {
             r.finished_at = Some(now_iso());
             r.summary = Some("cancelled by operator".into());
         }
+        r.frozen = false;
+        r.freeze_reason = None;
+        r.frozen_at = None;
     })?;
     if let Some(primary) = run.subnet_planner_id.clone().or_else(|| resolve_run_target(state, &run)) {
         let _ = state.agent_event(
@@ -3177,6 +3627,9 @@ pub async fn fork(state: &Arc<AppState>, run_id: &str) -> Result<Run> {
         asset_ids: src.asset_ids.clone(),
         // A fork starts without any queued operator token grant.
         token_grant_pending: 0,
+        frozen: false,
+        freeze_reason: None,
+        frozen_at: None,
     };
     state.db.save_run(&new_run)?;
 
@@ -3549,6 +4002,185 @@ mod tests {
         assert_eq!(normalize_pause_mode("quick").unwrap(), "quick");
         assert_eq!(normalize_pause_mode("hard").unwrap(), "hard");
         assert!(normalize_pause_mode("bogus").is_err());
+    }
+
+    #[test]
+    fn budget_pressure_combines_wall_token_and_leading_agent_failures() {
+        let mut run = Run {
+            max_wall_secs: 10,
+            token_budget: 100,
+            ..Default::default()
+        };
+        assert_eq!(budget_pressure(&run, 100, 10, None), None);
+        assert_eq!(
+            budget_pressure(&run, 101, 10, None).as_deref(),
+            Some("token budget exhausted (101 > 100)")
+        );
+        assert_eq!(
+            budget_pressure(&run, 100, 11, None).as_deref(),
+            Some("wall-clock budget exhausted (11s > 10s)")
+        );
+        // Both limits plus a leading-agent token failure are all reported so the operator knows
+        // every condition that must be cleared before the frozen tree can resume.
+        let root = "planner agent p1 failed on token budget: token budget exhausted (120 used)";
+        let both = budget_pressure(&run, 101, 11, Some(root)).unwrap();
+        assert!(both.contains("wall-clock budget exhausted (11s > 10s)"), "{both}");
+        assert!(both.contains("token budget exhausted (101 > 100)"), "{both}");
+        assert!(both.contains(root), "{both}");
+        // Unlimited run budgets only report the root failure.
+        run.max_wall_secs = 0;
+        run.token_budget = 0;
+        let only_root = budget_pressure(&run, 1_000, 1_000, Some(root)).unwrap();
+        assert_eq!(only_root, root);
+        assert_eq!(budget_pressure(&run, 1_000, 1_000, None), None);
+        // Wall boundary: exactly at the cap is not an overrun (matches `budget_pressure`).
+        let boundary = Run {
+            max_wall_secs: 10,
+            ..Default::default()
+        };
+        assert!(!crate::subnet::wall_overrun(&boundary, 10));
+        assert!(crate::subnet::wall_overrun(&boundary, 11));
+        assert!(!crate::subnet::wall_overrun(&Run::default(), 10));
+
+        // Leading-agent pressure comes from the run's current root only; a failed root with
+        // positive budget headroom (topped up while paused) is no longer blocking.
+        let run = Run {
+            id: "run_p".into(),
+            frozen: true,
+            subnet_planner_id: Some("p1".into()),
+            ..Default::default()
+        };
+        let failed: AgentSummary = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "loophole-planner@test",
+            "phase": "failed",
+            "error": "token budget exhausted (120 used or reserved for children)",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            "budget": {"max_tokens": 50}
+        }))
+        .unwrap();
+        let why = crate::subnet::root_token_pressure(&run, &[failed.clone()]).unwrap();
+        assert!(why.contains("planner agent p1") && why.contains("token budget"), "{why}");
+        let mut topped_up = failed.clone();
+        topped_up.budget = json!({"max_tokens": 5_000_050});
+        assert!(crate::subnet::root_token_pressure(&run, &[topped_up.clone()]).is_none());
+        // Not a token failure / not failed => no freeze pressure.
+        let other: AgentSummary = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "loophole-planner@test",
+            "phase": "failed",
+            "error": "model call failed: 500"
+        }))
+        .unwrap();
+        assert!(crate::subnet::root_token_pressure(&run, &[other]).is_none());
+        let idle: AgentSummary = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "loophole-planner@test",
+            "phase": "idle",
+            "error": "token budget exhausted"
+        }))
+        .unwrap();
+        assert!(crate::subnet::root_token_pressure(&run, &[idle]).is_none());
+        // A historic cancelled planner that is not the current root never produces pressure.
+        let old_cancelled: AgentSummary = serde_json::from_value(json!({
+            "id": "old",
+            "type": "loophole-planner@test",
+            "phase": "cancelled"
+        }))
+        .unwrap();
+        let mut with_old = vec![old_cancelled, failed];
+        with_old[1].id = "p1".into();
+        assert!(crate::subnet::root_token_pressure(&run, &with_old).is_some());
+    }
+
+    #[test]
+    fn current_tree_scoping_tracks_terminal_roots_and_headroom() {
+        use crate::subnet::{current_root_agent, current_root_goals, current_tree_ids, root_token_pressure};
+        let failed_goals: AgentSummary = serde_json::from_value(json!({
+            "id": "g1",
+            "type": "loophole-goals@test",
+            "phase": "failed",
+            "error": "token budget exhausted (120 used or reserved for children)",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            "budget": {"max_tokens": 50}
+        }))
+        .unwrap();
+        let old_worker: AgentSummary = serde_json::from_value(json!({
+            "id": "w1",
+            "type": "loophole-worker@test",
+            "phase": "failed",
+            "parent": null,
+            "error": "token budget exhausted",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            "budget": {"max_tokens": 50}
+        }))
+        .unwrap();
+        let agents = vec![failed_goals.clone(), old_worker.clone()];
+        let active = Run {
+            id: "run_a".into(),
+            ..Default::default()
+        };
+        // A just-failed goals root is the current root even before the run is marked frozen: the
+        // supervisor needs it to detect the token-budget failure and freeze the tree.
+        let root = current_root_goals(&agents).expect("terminal goals root is current");
+        assert_eq!(root.id, "g1");
+        assert_eq!(
+            current_root_agent(&active, &agents).map(|a| a.id.as_str()),
+            Some("g1")
+        );
+        let ids = current_tree_ids(&active, &agents);
+        assert!(ids.contains("g1") && ids.contains("w1"), "root + root-level worker: {ids:?}");
+        assert!(root_token_pressure(&active, &agents).is_some(), "no headroom => blocking");
+
+        // A frozen run resolves the same terminal root.
+        let frozen = Run {
+            id: "run_f".into(),
+            frozen: true,
+            ..Default::default()
+        };
+        let root = current_root_goals(&agents).expect("terminal goals root is current");
+        assert_eq!(root.id, "g1");
+        let ids = current_tree_ids(&frozen, &agents);
+        assert!(ids.contains("g1") && ids.contains("w1"), "root + root-level worker: {ids:?}");
+        assert!(root_token_pressure(&frozen, &agents).is_some(), "no headroom => blocking");
+
+        // A topped-up failed root (positive headroom) is no longer blocking: the supervisor
+        // auto-resumes it, and must never unfreeze while it is still failed.
+        let mut topped = failed_goals.clone();
+        topped.budget = json!({"max_tokens": 5_000_050});
+        assert!(root_token_pressure(&frozen, &[topped]).is_none());
+
+        // A superseded old root is never current, even when frozen.
+        let superseded: AgentSummary = serde_json::from_value(json!({
+            "id": "g0",
+            "type": "loophole-goals@test",
+            "phase": "failed",
+            "superseded_by": "g1"
+        }))
+        .unwrap();
+        let with_old = vec![superseded, failed_goals];
+        let root = current_root_goals(&with_old).expect("current goals root");
+        assert_eq!(root.id, "g1");
+        // A superseded old planner root is never the current planner.
+        let old_planner: AgentSummary = serde_json::from_value(json!({
+            "id": "p0",
+            "type": "loophole-planner@test",
+            "phase": "cancelled",
+            "superseded_by": "p1"
+        }))
+        .unwrap();
+        let current_planner: AgentSummary = serde_json::from_value(json!({
+            "id": "p1",
+            "type": "loophole-planner@test",
+            "phase": "failed",
+            "error": "token budget exhausted"
+        }))
+        .unwrap();
+        let planners = vec![old_planner, current_planner];
+        assert_eq!(
+            crate::subnet::current_root_planner(&frozen, &planners).map(|a| a.id.as_str()),
+            Some("p1")
+        );
     }
 
     #[test]

@@ -36,9 +36,9 @@ strings are parsed into `state.route.query`; all ids in links are
 
 | Route | Page | Primary data dependencies | Highlights |
 | --- | --- | --- | --- |
-| `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs, system status, top findings, live event feed, "New run" CTA |
-| `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers; each bounded field has a **Max** button that fills the creation-time maximum — **20,000,000** tokens, **28,800** s (8h), **50** re-prompts, **16** workers, **512** steps; the autonomous Run budgets block also has a **Disable worker budget bounding** checkbox, checked by default; see **Create-run "Max" shortcuts** and **Worker budget mode** below) |
-| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; the worker-budget mode pill shows `worker budgets: unbounded` (default) or `bounded (½ planner share)`; **Add tokens** button on active runs and on a failed run that stopped on its token budget — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, resumes a token-budget-failed run after the grant, and on an active run also tops up + resumes agents that failed only on their token budget (the toast message reports how many were resumed); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active autonomous runs with a finite wall budget and on a wall-clock-failed autonomous run — a wall-clock failure also shows an **Extend wall clock** CTA inside the run error banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with a **Sessions** side panel: left list grouped by role (Planner, Goals, Workers, Reverse, Retesters, Other) with named agents, status dot + phase, current/live/outdated/superseded markers, assigned-intent/last-activity subtitle and message/event count (the sidebar collapses into a grouped `<select>` at ≤900 px); right pane = selected-session head + transcript + foot + steer box. Conversation renders the selected hub session (default = current planner `run.subnet_planner_id`, not the first historical planner; user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`); Events is the raw event log with an **All agents** item + per-agent filter (note/report events Markdown-rendered when they look like Markdown; event rows show agent names with raw ids in `data-agent-id`/`title`); both live-refresh while the run is non-terminal (SSE + polling fallback). Agent names (`subnet_agents[].name`, fallback derived per role from payload order) are used in the Agent tree, facts, intents, approvals, tool calls, steer `Send to` options, transcript head/meta/loading/empty/error text and event rows; see **Transcript sessions side panel & agent names** below, Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the current planner name or a specific named run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
+| `#/` | **Overview** (dashboard) | `GET /api/dashboard`, `GET /api/events` (SSE) | Operational overview: status strip (API, testnets, events, planner, autonomy, uptime), command hints, 6 KPI cards, static coverage radar + readout, severity donut + bars, vector-class coverage grid, recent runs (frozen runs show an amber **Frozen** pill), system status, top findings, live event feed, "New run" CTA |
+| `#/runs` | **Agent runs** | `GET /api/runs?limit=100`, `GET /api/testnets`, `GET /api/vectors` (codes), `POST /api/runs` | Status filter chips with counts, goal/id search, run table (status, planner/model, target testnet **cluster name + id**, vector codes, steps, started; frozen runs show an amber **Frozen** pill next to their status without changing the status filters, and search also matches `frozen`/`freeze_reason`), create-run modal (engine defaults to **Autonomous agents** when an LLM is configured; **Vector pipeline** runs only the built-in Calliope/Radica oracle catalog and is rejected for external repo/URL goals unless vectors are pinned; target testnets are labelled by cluster name; autonomous runs have **no max-tool-calls / max-agents fields and no worker cap** (the backend ignores those legacy limits) while vector runs keep 1–16 workers; each bounded field has a **Max** button that fills the creation-time maximum — **20,000,000** tokens, **28,800** s (8h), **50** re-prompts, **16** workers, **512** steps; the autonomous Run budgets block also has a **Disable worker budget bounding** checkbox, checked by default; see **Create-run "Max" shortcuts** and **Worker budget mode** below) |
+| `#/runs/:id` | **Run detail** | `GET /api/runs/:id`, `GET /api/testnets`, `GET /api/evidence`, `GET /api/graph?run_id=`, `GET /api/runs/:id/events?after=`, `GET /api/runs/:id/agents/:agent_id/transcript`, SSE, `GET /api/runs/:id/workspace[/:path]`, `POST .../steer`, `POST .../tokens`, `POST .../wall`, `POST .../upgrade`, `POST .../approvals/:id`, actions | Header (goal/status/tags/progress/targets — the target testnet chip shows **cluster name + short id** (`primary · tn_…`) with the full cluster name/id in its title; the worker-budget mode pill shows `worker budgets: unbounded` (default) or `bounded (½ planner share)`; a frozen run shows an amber **Frozen** pill + a **Run frozen** banner (reason + inline Add tokens / Extend wall clock actions), hides Pause while frozen and keeps Resume when paused (including paused+frozen); **Add tokens** button on active, frozen and legacy token-budget-failed runs — opens a modal with **+5M / +10M / +15M** presets and an **Enter amount** field in millions, a live "Grant / New budget" preview, a frozen run unfreezes and resumes the same agents automatically once all overruns clear (warning when the wall clock is also exhausted), paused+frozen grants top up budgets/token-limited agents only and Resume unfreezes, a legacy token-budget-failed run resumes with a fresh planner, and an active run also tops up + resumes agents that failed only on their token budget (the toast message reports warnings/resumed agents); `POST /api/runs/:id/tokens`; **Extend wall** button (`data-run-action="extend-wall"`) on active/frozen autonomous runs with a finite wall budget and on a legacy wall-clock-failed autonomous run — legacy failures also show an **Extend wall clock** CTA inside the run error banner, while frozen runs get the CTA in the **Run frozen** banner; the modal offers **+1h / +2h / +4h** presets and a custom hours input, with a live Extension / New max wall preview and `POST /api/runs/:id/wall`; see **Frozen runs (token/wall overrun)** and **Extending the wall clock** below; **Upgrade agents** button (`data-run-action="upgrade-agents"`) in the Overview **Agent tree** header when an active run has outdated agents, amber **outdated** pills + hints on those rows, dim **superseded** notes on old rows, `POST /api/runs/:id/upgrade` `{}` and an **Agents upgraded** toast/SSE row; see **Upgrading outdated agents** below), 6 counters, **tab bar** (Overview, Plan, Findings, Tool calls, Transcript, Graph; Tool calls/Overview autonomy shown for autonomous runs), Overview = scoped assets (`run.asset_ids` → chips linking to `#/assets/:id`) + goal tree/constraints/agent tree/approvals + facts, Plan = intent timeline, Findings = findings + evidence, Tool calls = recorded tool invocations (collapsed cards showing the `display`/`_display` or `_reason` label, status, exit, duration, evidence, sandbox metadata, and a bounded `result_excerpt` when the backend provides one) + read-only workspace browser, Transcript = **Conversation / Events** toggle with a **Sessions** side panel: left list grouped by role (Planner, Goals, Workers, Reverse, Retesters, Other) with named agents, status dot + phase, current/live/outdated/superseded markers, assigned-intent/last-activity subtitle and message/event count (the sidebar collapses into a grouped `<select>` at ≤900 px); right pane = selected-session head + transcript + foot + steer box. Conversation renders the selected hub session (default = current planner `run.subnet_planner_id`, not the first historical planner; user prompt bubbles collapsed when long, Markdown assistant blocks, collapsed tool-call cards with paired results, optional collapsed reasoning, streaming `partial`); Events is the raw event log with an **All agents** item + per-agent filter (note/report events Markdown-rendered when they look like Markdown; event rows show agent names with raw ids in `data-agent-id`/`title`); both live-refresh while the run is non-terminal (SSE + polling fallback). Agent names (`subnet_agents[].name`, fallback derived per role from payload order) are used in the Agent tree, facts, intents, approvals, tool calls, steer `Send to` options, transcript head/meta/loading/empty/error text and event rows; see **Transcript sessions side panel & agent names** below, Graph = mini exploration graph; pause/resume/cancel/steer/fork/report actions; **steer composer** below the transcript (autonomous runs only: “Send to” target select defaulting to the current planner name or a specific named run agent, native textarea, Send button, Enter sends / Shift+Enter newline, inline success/error feedback and a live “sending…” state; disabled with a finished hint on terminal runs; target options update with agent roles/status; the header Steer button opens the Transcript tab and focuses the composer — no browser prompt) |
 | `#/assets` | **Contract assets** | `GET /api/assets`, `GET /api/findings`, `GET /api/testnets`, `POST /api/assets`, `POST /api/assets/capture`, `POST /api/assets/:id/import` | Kind chips (app/utility/blob with counts), search, asset cards (kind pill, description, version/deployment/finding/retest counts, latest version, tags), actions: register asset (name/kind/description/tags), capture real-world contract (read-only WS GET from a node or manual WASM/params/state upload), import a version into a lab testnet; live refresh on `asset`/`finding`/`retest` SSE |
 | `#/assets/:id` | **Asset detail** | `GET /api/assets/:id`, `GET /api/retests?asset_id=`, `GET /api/assets`, `GET /api/code-artifacts?asset_id=`, `POST /api/assets/:id/versions`, `POST/DELETE /api/assets/:id/links`, `POST /api/assets/:id/capture`, `POST /api/assets/:id/import`, `POST/DELETE /api/assets/:id/findings`, `DELETE /api/assets/:id?force=1` | Header (kind, name, id, description, tags, counts, actions: add version, import, capture, delete), versions table (source, artifact, code hash/params, import), deployments (lab testnet/instance or real contract key/node/state), linked findings (role affected/fixed/related + version, link/unlink), **Code artifacts panel** (`#asset-artifacts`: artifacts linked to the asset, lazy-loaded with refresh/SSE, artifact + ZIP links, **New artifact** deep link `#/code-artifacts?new=1&asset_id=…`, View all), retest history cards, typed relations (link/unlink + direction), provenance; delete confirms force-delete semantics (deployments/retests always block) |
 | `#/testnet` | **Test network** | `GET/POST /api/testnets`, `GET/DELETE /api/testnets/:id`, `POST .../stop`, `POST .../restart`, `PATCH /api/testnets/:id` / `POST .../resize`, `POST .../smoke`, `POST .../import`, `GET .../logs`, `GET /api/instances`, `GET /api/contracts`, `GET .../instances/:id/state` | Spawn form (unique name hint: trimmed/case-insensitive, max 80 chars, blank → auto `lab-<6hex>`) and page copy noting testnets/instances persist across workbench restarts and are auto-restored; network cards with status/progress and restart metadata (`restarted X ago · N×`), **Restart** button + confirm modal on running/stopped/failed cards (not while `starting` or re-provisioning; explains node re-provisioning, live/snapshot state restore and kept identity; busy + inline error + success flow), **Stop** on running/starting cards (keeps the record as `stopped`; replaced by a disabled **Restarting…** button while a restart/re-provisioning is in flight), **Remove** on stopped/failed cards (hard-deletes the record), Resize button + modal (running only; gateways/peers, live new-size preview, re-provision warning, disabled until changed and valid), node cards (role/alive/ws/port/hosted/logs), import modal (artifact + name + params/state overrides + all-nodes), smoke-test modal, logs drawer (per-node tabs, tail size, auto-refresh, 2 s), instances table with live state modal + delete, auto-refresh while starting; see **Testnet persistence, restart, stop & unique names** below |
@@ -131,18 +131,127 @@ The Test network page reflects the persistent testnet model (see `docs/API.md`):
   testnet is `starting` cover the `restarting`/`restarted` and stop transitions; the count chip and
   nav badges update via the shell refresh.
 
+### Frozen runs (token/wall overrun)
+
+When a run-level token or wall-clock limit is exceeded (`elapsed > max_wall_secs`; exactly at the
+cap is not an overrun) — or the current leading goals/planner agent fails on its own token budget —
+the supervisor freezes the agent tree: live agents are paused (not cancelled), `run.status` stays
+active (`planning`/`running`; `paused` if the operator also paused), and `run.frozen` /
+`run.freeze_reason` / `run.frozen_at` are set. When the run is not operator-paused, the same
+planner and subagents resume automatically once every overrun is cleared by **Add tokens** /
+**Extend wall** — no fresh planner and no manual Resume. If the operator also paused the run,
+grants top up budgets only (no agents resume) and **Resume** unfreezes the run once the limits are
+green. Hard goals/planner failures and sidecar death still fail the run, and `max_rounds`
+exhaustion still wraps up/fails it (a wrap-up already in its grace window finishes instead of
+freezing). Legacy failed runs (old data that failed on token/wall) keep the
+old grant-with-fresh-planner flow.
+
+- **Run detail header** (`renderRunHead`): a frozen run shows an amber **Frozen** pill
+  (`.run-frozen-pill`, pause icon, title = freeze reason) next to its status pill, and the progress
+  meta status text becomes `frozen — <reason>; add tokens / extend wall to resume automatically`
+  (or `paused — frozen: <reason>; add tokens / extend wall, then Resume to continue` when the
+  operator also paused it). While frozen, **Pause** is hidden; **Cancel**, **Steer**, **Fork**,
+  **Report**, **Add tokens** (active/frozen) and **Extend wall** (autonomous with a finite wall
+  cap) stay available; a `paused` run keeps **Resume** (including paused+frozen). Frozen runs are
+  not terminal, so the normal polling/SSE refresh keeps running.
+- **Run frozen banner** (`[data-run-frozen]`, `.alert.alert-warn.run-note.run-frozen-note`):
+  title **Run frozen**, `data-run-freeze-reason` with `run.freeze_reason` (plus `frozen X ago`
+  from `run.frozen_at`), text that agents are paused (not cancelled) and that the same
+  planner/subagents resume automatically when the budget/wall is green again (for paused+frozen:
+  "also paused by the operator … then Resume"), and inline **Add tokens** /
+  **Extend wall clock** buttons using `data-run-action` (delegated by the existing run-page
+  click handler; no duplicate element ids). The inline Extend button renders only when
+  `max_wall_secs > 0`; Add tokens is always shown for frozen runs.
+- **Runs list** (`pageRuns`): frozen rows get `data-run-frozen="1"` and an amber **Frozen** pill
+  next to `runStatusPill(run.status)` (title = reason); filters still match on `run.status`
+  (`Active`/`Running` include frozen planning/running runs; `Paused` includes operator-paused
+  frozen runs); the search haystack also includes `frozen` and `freeze_reason`. The dashboard's
+  **Recent runs** table shows the same frozen pill.
+- **Add tokens modal** (`openAddTokensModal`): for a frozen run the subtitle explains that adding
+  tokens raises the run/agent-tree budget and that the same planner/subagents unfreeze and resume
+  automatically once every overrun is clear (no fresh planner / manual Resume). For a
+  **paused+frozen** run the copy instead says the run is also paused by the operator: adding
+  tokens raises budgets and tops up token-limited agents (deferred — not resumed), and **Resume**
+  unfreezes and resumes the same planner/subagents automatically once every overrun is clear;
+  `#token-amount-hint` and the footer repeat the Resume requirement ("The run stays paused; press
+  Resume to unfreeze…"), and the no-fresh-planner claim is kept without claiming no manual Resume
+  is needed. It mentions the wall clock when `runFreezeLimits` says the wall is also over (that
+  helper now prefers the actual budgets over the stored reason, so a token grant applied while
+  paused clears a stale token warning; the wall boundary is strict `>`; a grant on a paused+frozen
+  run also refreshes `run.freeze_reason` to the remaining overruns or `overruns cleared — waiting
+  for operator Resume`), shows an inline warning
+  alert ("Wall-clock budget is also exhausted") + footer "stays frozen until the wall clock is
+  extended too" (paused+frozen adds "stays paused and frozen … then press Resume"). The legacy
+  `tokenFailure` (failed run) copy still says a fresh planner resumes it, and the active-run copy
+  is unchanged. Success uses the explicit server fields: `res.resumed` → **Tokens added — run
+  resumed** (success); else `res.stays_frozen === true` → **Tokens added — run stays frozen**
+  (warning); else `res.frozen_before && res.paused` → **Tokens added — Resume the run to unfreeze**
+  (warning); else `res.frozen_before` → **Tokens added — frozen run will resume** (success); else
+  `warnings.length` → **Tokens added — warning** (warning); else **Tokens added** (success).
+  `warnings` alone never implies "stays frozen" (the earlier message/warnings heuristic was
+  removed; if the new fields are absent on an old server only `stays_frozen === true` counts as
+  stays-frozen, with `frozen_before` still giving the frozen auto-resume title). The toast message
+  is the server `message` (it includes auto-resume / stays-frozen / paused / deferred-agent notes);
+  `deferred_agents` needs no extra UI (the server message + warnings explain). Then the modal
+  closes, calls `onDone` (run refresh) and refreshes the shell.
+- **Extend wall modal** (`openExtendWallModal`): mirror of the token modal for the wall clock —
+  frozen subtitle explains auto-unfreeze/resume with the same agents (paused+frozen: also paused
+  by the operator, press Resume to unfreeze/resume; `#wall-hours-hint` and footer say so),
+  mentions the token budget when `runFreezeLimits` sees it as also over (actual budgets; a wall
+  grant while paused clears a stale wall warning), adds an inline warning ("Token budget is also
+  exhausted") + footer "stays frozen until tokens are added too" (paused+frozen adds "stays paused
+  and frozen … then press Resume"); legacy wall-failed copy keeps "resumes it with a fresh
+  planner"; active copy is unchanged. Success toasts use the same explicit fields:
+  `res.resumed` → **Wall clock extended — run resumed**; `res.stays_frozen === true` → **Wall
+  clock extended — run stays frozen** (warning); `res.frozen_before && res.paused` → **Wall clock
+  extended — Resume the run to unfreeze** (warning); `res.frozen_before` → **Wall clock extended —
+  frozen run will resume** (success); else `warnings.length` → **Wall clock extended — warning**;
+  else **Wall clock extended** — with the server message.
+- **Operator pause/resume:** `Pause` is not offered while frozen; if the run was paused before/while
+  frozen, `Resume` calls `POST /api/runs/:id/resume`. If a limit is still overrun, the backend
+  returns a message containing "remains frozen" (fresh reason computed from current usage/wall)
+  and the toast is a warning titled **Resume requested — run stays frozen** with that message; if
+  the limits are green (e.g. grants were applied while paused), the message is `resume requested;
+  frozen run unfreezes and resumes the frozen agents automatically` and the toast is the normal
+  success **Run resumed** with that message, and the pill/banner clear after the refresh.
+  Non-frozen resume keeps its success toast. Grants while paused raise budgets/top up agents but
+  do not unfreeze or resume them (their `deferred_agents` resume after Resume + unfreeze).
+- **SSE / feed / toasts:** `run` action `frozen` renders **Run frozen** — `run <shortId> — <reason>;
+  agents paused (not cancelled) · frozen <timeAgo>`; `unfrozen` renders **Run unfrozen** — `run
+  <shortId> — agents resumed automatically · overrun cleared: <reason>`. When not already on that
+  run's page, `frozen` toasts info **Run frozen** (`<reason> — agents paused (not cancelled); add
+  tokens or extend the wall clock to resume automatically`) deduped by `(run id, frozen_at)`, and
+  `unfrozen` toasts success **Run unfrozen** (`Overrun cleared: <reason> — agents resumed
+  automatically`) deduped by the event's `seq`. The full-Run update event emitted alongside them
+  does not toast (only terminal statuses do), so a freeze is not announced twice.
+- **Grant round-trip:** after a grant response the modal closes and `onDone` refreshes the run; the
+  supervisor's `frozen`/`unfrozen` SSE events and the 1.7 s run-detail polling update the pill,
+  banner and status text when the tree unfreezes. The `frozen_before`/`frozen`/`stays_frozen`/
+  `paused` fields in the response describe the state at grant time / after the budget update /
+  whether it will stay frozen (other limit still over, operator-paused — including a pause still
+  in progress via the control flag — or the leading agent still out of tokens after the grant,
+  e.g. a grant below its overshoot) / whether the run is operator-paused; `deferred_agents` lists
+  token-limited agents topped up while paused; the banner only clears when the run payload itself
+  has `frozen: false`. A grant on a paused+frozen run refreshes `run.freeze_reason` through the
+  normal full-Run update (no extra `frozen` action event), so the banner/modals do not keep a
+  stale reason.
+
 ### Extending the wall clock (run detail)
 
-When an autonomous run fails on its wall clock (`run.status === 'failed'` and `run.error` or
-`run.summary` matches `/wall[-\s]?clock/i`, e.g. `wall-clock budget exhausted (38175s > 28800s)`),
-the error banner (`run-note`) shows an **Extend wall clock** CTA
-(`data-run-action="extend-wall"`); the header run actions also show an **Extend wall** button for
-wall-clock-failed autonomous runs and for active (`queued`/`planning`/`running`/`paused`)
-autonomous runs with a finite cap (`Number(run.max_wall_secs) > 0`). Completed/cancelled runs,
-other failures, vector runs and unlimited caps (`max_wall_secs == 0`) get no button. Extending a
-wall-failed run resumes it with a fresh planner (existing goals, facts, intents, findings and
-assets are kept; stale open intents are closed with a re-plan note); an active run keeps running
-with the larger budget (no restart).
+When an autonomous run is **frozen** on its wall clock (`run.frozen`), the **Run frozen** banner
+carries the inline **Extend wall clock** CTA and the header run actions show **Extend wall**; the
+header shows these for any active (`queued`/`planning`/`running`/`paused`) or frozen autonomous run
+with a finite cap (`Number(run.max_wall_secs) > 0`), and for a legacy wall-clock-failed run
+(`run.status === 'failed'` and `run.error`/`run.summary` matching `/wall[-\s]?clock/i`, e.g.
+`wall-clock budget exhausted (38175s > 28800s)`), whose error banner (`run-note`) shows the
+**Extend wall clock** CTA (`data-run-action="extend-wall"`). Completed/cancelled runs, other
+failures, vector runs and unlimited caps (`max_wall_secs == 0`) get no button. Extending a
+**frozen** run unfreezes and resumes the same planner/subagents automatically once the wall
+overrun (and any token overrun) is clear — unless the run is operator-paused, where the grant
+raises the budget only and Resume unfreezes/resumes once both limits are green; extending a
+**legacy** wall-failed run resumes it with a fresh planner (existing goals, facts, intents,
+findings and assets are kept; stale open intents are closed with a re-plan note); an active run
+keeps running with the larger budget (no restart).
 
 The modal (`openExtendWallModal`, `#wall-form`, kicker `EXTEND WALL CLOCK`, title
 **Extend wall clock**, `md`) shows **Elapsed** (`#wall-elapsed`: `run.started_at` → now, the
@@ -157,12 +266,21 @@ arithmetic when the run already overran its old cap. Base arithmetic mirrors the
 **headroom from now**, even when the run already overran the old cap.
 
 Submit (`#wall-submit`, busy state; modal non-closable in flight) sends
-`POST /api/runs/:id/wall` with `{seconds}`. Success toasts `Wall clock extended — run resumed`
-when `res.resumed` (else `Wall clock extended`) with the server `message`, closes the modal and
-refreshes the run + shell; a non-2xx `{error}` is shown inline in `#wall-error` and focus returns
-to the hours input. The server emits a `run` SSE event with `action: "wall_extended"`
-(`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`), rendered in
-the feed as **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`. The run
+`POST /api/runs/:id/wall` with `{seconds}`. Success toasts follow the response:
+`Wall clock extended — run resumed` when `res.resumed`; else `res.stays_frozen === true` →
+`Wall clock extended — run stays frozen` (warning); else `res.frozen_before && res.paused` →
+`Wall clock extended — Resume the run to unfreeze` (warning); else `res.frozen_before` →
+`Wall clock extended — frozen run will resume` (success); else `warnings.length` →
+`Wall clock extended — warning`; else `Wall clock extended` (success) — the message is the server
+`message`. `warnings` alone never implies "stays frozen"; if the new fields are absent, only
+`stays_frozen === true` counts. It closes the modal and refreshes the run + shell; a non-2xx
+`{error}` is shown inline in `#wall-error` and focus returns to the hours input. Frozen-modal
+copy/warnings are described in **Frozen runs (token/wall overrun)**; the overrun boundary and
+`runFreezeLimits` warnings use strict `elapsed > max_wall_secs` (exactly at the cap is not an
+overrun). The server emits a `run` SSE event with `action: "wall_extended"` (`added_secs`,
+`previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`, `frozen_before`, `frozen`,
+`stays_frozen`, `paused`), rendered in the feed as **Wall clock extended** — `run <shortId> — +1h
+(max wall 12h 40m) · resumed`; the supervisor emits `unfrozen` when a frozen tree resumes. The run
 progress meta row also gains a wall entry when `max_wall_secs > 0`:
 `wall <elapsed> / <max> · <remaining> left` (or `· wall budget exhausted`, `.is-over`, once over),
 recomputed on each render/refresh; the tokens entry is unchanged. For active runs elapsed counts
@@ -754,7 +872,7 @@ route change).
 | --- | --- | --- |
 | `agent_event` | `AgentEvent` in `data` | Title from event kind (finding/tool/plan/fact/completed/failed/pause/resume/…) + message; links to the run |
 | `finding` | `Finding` in `data` | "Finding · <severity>", title; links to `#/findings/:id` |
-| `run` | `Run` in `data`; also action payloads `tokens_added`, `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`) and `agents_upgraded` (`upgraded`, `mapping`, `cluster_version`) | goal + status; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; **Agents upgraded** — `run <shortId> — 2 agents upgraded to cluster v5`; links to `#/runs/:id` |
+| `run` | `Run` in `data`; also action payloads `frozen` (`run_id`, `reason`, `frozen_at`, `testnet_id`, `token_budget`, `max_wall_secs`), `unfrozen` (`run_id`, `reason`), `tokens_added`, `wall_extended` (`added_secs`, `previous_max_wall_secs`, `max_wall_secs`, `elapsed_secs`, `resumed`, `frozen_before`, `frozen`) and `agents_upgraded` (`upgraded`, `mapping`, `cluster_version`) | goal + status; **Run frozen** — `run <shortId> — <reason>; agents paused (not cancelled) · frozen <timeAgo>`; **Run unfrozen** — `run <shortId> — agents resumed automatically · overrun cleared: <reason>`; **Tokens added**; **Wall clock extended** — `run <shortId> — +1h (max wall 12h 40m) · resumed`; **Agents upgraded** — `run <shortId> — 2 agents upgraded to cluster v5`; links to `#/runs/:id` |
 | `testnet` | `{action, testnet, ws_urls?, alive_nodes?, automatic?, instances?, all_instances_hosted?}` (also tolerates a flat `Testnet`); `action` ∈ `running`, `failed`, `starting`, `stopped`, `restarting`, `restarted`, `resizing`, `resized`, `instance_imported`, … | e.g. "ui-real-verify — running · 3 node(s) alive", "… — restarting · re-provisioning nodes · 2 instance(s)", "… — restarted · 3 node(s) ready · 2 instance(s) re-materialized", "… — instance imported: name", "… — failed: error" |
 | `instance` | `{action, instance}` | name + action; links to Test network |
 | `contract` | `{action, artifact}` | artifact name + action; links to Contracts |
@@ -770,8 +888,13 @@ Unknown kinds fall back to a generic terminal row.
 
 - **Finding** events: severity + code + title; skipped when the operator is
   already viewing that finding; deduped by `(id, status, updated_at)`; 7 s.
-- **Run** events: only terminal (`completed`, `failed`, `cancelled`); skipped on
-  that run's own page; deduped by `(run id, status)`; links to the run; 8 s.
+- **Run** events: terminal statuses (`completed`, `failed`, `cancelled`) as before (8 s); plus
+  `frozen` → info **Run frozen** with the reason and "agents paused (not cancelled); add tokens or
+  extend the wall clock to resume automatically" (8.5 s) and `unfrozen` → success **Run unfrozen**
+  with "Overrun cleared: … — agents resumed automatically" (6.5 s). Both are skipped when already
+  on that run's page; `frozen` is deduped by `(run id, frozen_at)` and `unfrozen` by the event
+  `seq`; the full-`Run` update emitted alongside them does not toast (non-terminal), so a freeze
+  is not announced twice; links to the run.
 - **Testnet** events: `running` (except `instance_imported`) → green "Testnet
   online" with node count, suppressed while that testnet is mid-restart
   (`state.sse.restarting`, replayed on connect for restores already in flight and rebuilt on
@@ -1087,6 +1210,38 @@ Exercised in headless Chromium (Playwright) against the real release server:
   and the Settings page shows the base URL/model with the key masked (`********`) and absent from the
   DOM in both themes; zero console/page errors. Alias loading (`DEEPSEEK_API_KEY`/`DEEPSEEK_MODEL`)
   and the missing-`LOOPHOLE_ENV_FILE` warning were also checked.
+- **Frozen runs on token/wall exhaustion (2026-12-28, mock E2E; re-run after the review fixes)** —
+  verified in headless Chromium (Playwright) against a local **mock** API serving the real `web/`
+  SPA (the backend freeze work was landing concurrently; no live data was touched): **110/110
+  checks passed**, zero unexpected console/page errors. The follow-up run added paused+frozen
+  grant coverage: paused modal copy (subtitle/hint/footer say paused by the operator, press
+  Resume to unfreeze/resume, no "No fresh planner or manual Resume is needed"), both-limits
+  warnings with paused wording, paused+frozen token grant → `Tokens added — run stays frozen`
+  warning with paused + deferred-agent message and run staying paused+frozen, wall modal after
+  that token grant no longer warns token budget (actual budgets override the stale stored
+  reason), paused+frozen wall grant → `Wall clock extended — run stays frozen` warning, Resume
+  with green limits → success `Run resumed` with `resume requested; frozen run unfreezes and
+  resumes the frozen agents automatically` and cleared pill/banner, warnings-only response keeps
+  `Tokens added — frozen run will resume` (success; warnings alone do not claim stays-frozen,
+  old-server fallback), and explicit `stays_frozen`/`paused` fields drive the toast titles. The
+  original coverage still passes: runs list Frozen pill + `data-run-frozen` + title reason, search
+  matches `frozen`/`freeze_reason`, filters still keyed on `run.status`; run detail Frozen pill,
+  `frozen — <reason>; add tokens / extend wall to resume automatically` status text, Run frozen
+  banner (reason, frozen X ago, paused-not-cancelled/auto-resume copy, inline Add tokens + Extend
+  wall clock actions), Pause hidden with Steer/Cancel/Fork/Report/Add tokens/Extend wall kept;
+  frozen Add tokens modal copy (same planner/subagents auto-unfreeze, no fresh-planner copy), no
+  wall warning on token-only freeze, success toast "Tokens added — frozen run will resume" with
+  the server message and banner/pill clearing after unfreeze + Pause returning; both-limits token
+  modal warning + footer, warning toast "Tokens added — run stays frozen" and run staying frozen;
+  both-limits wall modal warning + footer, warning toast "Wall clock extended — run stays
+  frozen"; wall-only frozen Extend wall auto-unfreeze toast and cleared banner; paused+frozen
+  header (Paused+Frozen pills, Resume/no Pause, grant-then-Resume banner copy, warning toast
+  "Resume requested — run stays frozen" and run staying frozen); legacy token-failed Add tokens
+  modal (fresh-planner copy) + success "Tokens added — run resumed"; legacy wall-failed error
+  banner CTA + fresh-planner modal copy; dashboard Recent runs Frozen pill; SSE
+  `frozen`/`unfrozen` feed rows + info/success toasts, `(run id, frozen_at)` / `seq` dedupe, no
+  duplicate toast from the full-Run update, and no toast on the run's own page. Real-backend E2E
+  is re-run by the lead after the rebuild.
 - **Wall-clock extension (2026-12-27, mock E2E)** — verified in headless Chromium (Playwright)
   against a local **mock** API serving the real `web/` SPA (the real
   `POST /api/runs/:id/wall` endpoint was landing concurrently; no live data was touched):

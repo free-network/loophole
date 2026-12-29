@@ -43,6 +43,7 @@ use crate::model::{IntentStatus, Run, RunKind, RunStatus};
 use crate::state::AppState;
 use anyhow::{anyhow, bail, Context};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub type App = Arc<AppState>;
@@ -167,8 +168,9 @@ pub async fn restart_sidecar(state: &Arc<AppState>, force: bool) -> serde_json::
 /// Maximum tokens accepted in a single grant request.
 pub const MAX_TOKEN_GRANT: u64 = 1_000_000_000;
 
-/// True when a failed run stopped on a token budget (run-level or an agent budget).
-/// Only such a run can be resumed by a token grant.
+/// True when a legacy failed run stopped on a token budget (run-level or an agent budget).
+/// Only such a failed run can be revived by a token grant; current runs freeze on token
+/// overruns instead of failing (see `grant_run_tokens`).
 pub fn is_token_budget_failure(run: &Run) -> bool {
     if run.status != RunStatus::Failed {
         return false;
@@ -182,14 +184,21 @@ pub fn is_token_budget_failure(run: &Run) -> bool {
     text.contains("token budget")
 }
 
+/// True when an agent's error text reports token-budget exhaustion (its own budget or a
+/// run-level budget observed before the supervisor froze the tree).
+pub fn is_token_budget_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("token budget") || t.contains("budget exhausted")
+}
+
 /// Run-level token budget after granting `add` tokens. A capped budget grows by `add`
 /// (saturating at `u32::MAX`); an unlimited budget (`0` = no run-level cap) stays unlimited
 /// and the grant goes to the agent tree instead.
 ///
-/// A run that failed on its run-level cap may already have used *more* than that cap (the
-/// supervisor notices the overrun a poll after the model call that crossed it, and wrap-up
-/// lets the planner finish a turn). Starting from `max(cap, used)` means "+N tokens" always
-/// adds N tokens of *headroom* rather than spending the grant on the overshoot.
+/// A run that overran its cap may already have used *more* than that cap (the supervisor
+/// notices the overrun a poll after the model call that crossed it, and a freeze lets in-flight
+/// work settle). Starting from `max(cap, used)` means "+N tokens" always adds N tokens of
+/// *headroom* rather than spending the grant on the overshoot.
 pub fn run_budget_after_grant(run: &Run, add: u64) -> u32 {
     if run.token_budget == 0 {
         0
@@ -208,8 +217,9 @@ pub const MAX_WALL_GRANT_SECS: u64 = 7 * 24 * 3600;
 /// Upper bound on a run's wall-clock budget after extensions (366 days).
 pub const MAX_WALL_SECS_TOTAL: u64 = 366 * 24 * 3600;
 
-/// True when a failed run stopped on its wall-clock budget (run-level limit). Only such a
-/// run can be resumed by extending the wall clock.
+/// True when a legacy failed run stopped on its wall-clock budget (run-level limit). Only such
+/// a failed run can be revived by extending the wall clock; current runs freeze on a wall
+/// overrun instead of failing.
 pub fn is_wall_clock_failure(run: &Run) -> bool {
     if run.status != RunStatus::Failed {
         return false;
@@ -281,6 +291,316 @@ fn subagent_budget_max(a: &AgentSummary) -> Option<u64> {
     a.budget.get("max_tokens").and_then(Value::as_u64)
 }
 
+/// True when the run's wall-clock budget is exceeded. Strict `>` matches the supervisor's
+/// `budget_pressure`: exactly at the cap is not an overrun.
+pub(crate) fn wall_overrun(run: &Run, elapsed: u64) -> bool {
+    run.max_wall_secs > 0 && elapsed > run.max_wall_secs
+}
+
+/// Agents that belong to the run: its tenant, mirrored rows and descendants of either. Mirrors
+/// the supervisor's discovery so legacy/tenantless agents are included in freeze/grant handling.
+pub(crate) fn scope_agents_to_run(
+    run_id: &str,
+    known_ids: &HashSet<String>,
+    all: &[AgentSummary],
+) -> Vec<AgentSummary> {
+    let mut ids: HashSet<String> = all
+        .iter()
+        .filter(|a| a.tenant.as_deref() == Some(run_id) || known_ids.contains(&a.id))
+        .map(|a| a.id.clone())
+        .collect();
+    loop {
+        let before = ids.len();
+        for a in all {
+            if let Some(p) = a.parent.as_deref() {
+                if ids.contains(p) {
+                    ids.insert(a.id.clone());
+                }
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    all.iter().filter(|a| ids.contains(&a.id)).cloned().collect()
+}
+
+fn is_root_planner(a: &AgentSummary) -> bool {
+    a.role() == "planner" && a.parent.is_none() && a.superseded_by.is_none()
+}
+
+fn is_root_goals(a: &AgentSummary) -> bool {
+    a.role() == "goals" && a.parent.is_none() && a.superseded_by.is_none()
+}
+
+/// The run's current planner root: a live root planner (preferring `run.subnet_planner_id`),
+/// else the terminal root planner the run adopted (named by `run.subnet_planner_id`, or the
+/// latest non-superseded root planner when the run is frozen). Historic/superseded planners
+/// (upgrades, earlier attempts, legacy-revive dead trees) are not current roots.
+pub(crate) fn current_root_planner<'a>(run: &Run, agents: &'a [AgentSummary]) -> Option<&'a AgentSummary> {
+    let named = run
+        .subnet_planner_id
+        .as_deref()
+        .and_then(|id| agents.iter().find(|a| a.id == id && is_root_planner(a)));
+    if let Some(p) = named.filter(|a| !a.is_terminal()) {
+        return Some(p);
+    }
+    if let Some(p) = agents
+        .iter()
+        .filter(|a| is_root_planner(a) && !a.is_terminal())
+        .max_by_key(|a| a.seq)
+    {
+        return Some(p);
+    }
+    if let Some(p) = named.filter(|a| a.is_terminal()) {
+        return Some(p);
+    }
+    if run.frozen {
+        // Frozen runs adopt a terminal root planner. Prefer a current-cluster copy (an old
+        // failed root can linger as history), then a failed root (the one that froze the run)
+        // over a cancelled one.
+        let terminal: Vec<&AgentSummary> = agents
+            .iter()
+            .filter(|a| is_root_planner(a) && a.is_terminal())
+            .collect();
+        let current: Vec<&AgentSummary> = terminal.iter().copied().filter(|a| !a.outdated).collect();
+        let pool = if current.is_empty() { terminal } else { current };
+        if let Some(p) = pool
+            .iter()
+            .copied()
+            .filter(|a| a.phase == "failed")
+            .max_by_key(|a| a.seq)
+        {
+            return Some(p);
+        }
+        return pool.into_iter().max_by_key(|a| a.seq);
+    }
+    None
+}
+
+/// The agent leading the run: the current planner root when one exists, else the latest
+/// non-superseded goals root.
+pub(crate) fn current_root_agent<'a>(run: &Run, agents: &'a [AgentSummary]) -> Option<&'a AgentSummary> {
+    if let Some(p) = current_root_planner(run, agents) {
+        return Some(p);
+    }
+    current_root_goals(agents)
+}
+
+/// The current goals root: a live non-superseded root goals agent when one exists, else the
+/// latest non-superseded terminal root (current-cluster copy preferred, failed over cancelled).
+/// The terminal fallback is needed even before a run is frozen: a goals agent that just failed on
+/// its own token budget is still the current root and is what makes the supervisor freeze it
+/// (and lets a token grant resume it in place).
+pub(crate) fn current_root_goals<'a>(agents: &'a [AgentSummary]) -> Option<&'a AgentSummary> {
+    let goals: Vec<&AgentSummary> = agents.iter().filter(|a| is_root_goals(a)).collect();
+    if let Some(g) = goals
+        .iter()
+        .copied()
+        .filter(|a| !a.is_terminal())
+        .max_by_key(|a| a.seq)
+    {
+        return Some(g);
+    }
+    // Terminal goals root (frozen goals-phase run): prefer current-cluster copies, then a
+    // failed root over a cancelled one.
+    let current: Vec<&AgentSummary> = goals.iter().copied().filter(|a| !a.outdated).collect();
+    let pool = if current.is_empty() { goals } else { current };
+    if let Some(g) = pool
+        .iter()
+        .copied()
+        .filter(|a| a.phase == "failed")
+        .max_by_key(|a| a.seq)
+    {
+        return Some(g);
+    }
+    pool.into_iter().max_by_key(|a| a.seq)
+}
+
+/// Ids of the current agent tree: the current root (planner when one exists, else goals) and
+/// its non-superseded descendants. Historic trees are excluded so grants never resurrect
+/// obsolete planners/goals/workers.
+pub(crate) fn current_tree_ids(run: &Run, agents: &[AgentSummary]) -> HashSet<String> {
+    let mut ids: HashSet<String> = HashSet::new();
+    let Some(root) = current_root_agent(run, agents) else {
+        return ids;
+    };
+    ids.insert(root.id.clone());
+    // No planner tree yet (goals phase): direct root-level workers/reverse agents spawned for
+    // this run are part of its active work too, not a historic dead tree.
+    if current_root_planner(run, agents).is_none() && root.role() == "goals" {
+        for a in agents {
+            if a.parent.is_none()
+                && a.superseded_by.is_none()
+                && matches!(a.role().as_str(), "worker" | "reverse" | "retester")
+            {
+                ids.insert(a.id.clone());
+            }
+        }
+    }
+    loop {
+        let before = ids.len();
+        for a in agents {
+            if a.superseded_by.is_none() {
+                if let Some(p) = a.parent.as_deref() {
+                    if ids.contains(p) {
+                        ids.insert(a.id.clone());
+                    }
+                }
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    ids
+}
+
+fn agent_weighted_used(a: &AgentSummary) -> u64 {
+    let cached_percent = a.budget.get("cached_percent").and_then(Value::as_u64).unwrap_or(100);
+    let cached = a.usage.cached_prompt_tokens.min(a.usage.prompt_tokens);
+    a.usage.prompt_tokens - cached
+        + (cached * cached_percent).div_ceil(100)
+        + a.usage.completion_tokens
+}
+
+/// True when an agent's token budget currently has positive headroom (e.g. a token grant
+/// topped it up while the run was operator-paused, so the grant could not resume it yet).
+pub(crate) fn agent_has_token_headroom(a: &AgentSummary) -> bool {
+    subagent_budget_max(a).is_some_and(|max| max > agent_weighted_used(a).saturating_add(a.reserved))
+}
+
+/// True when a failed token-limited agent would have positive budget headroom after adding `add`
+/// tokens (unlimited budgets can always retry). A grant smaller than the agent's overshoot leaves
+/// it out of tokens: resuming it would fail again immediately, so the grant defers it instead.
+fn agent_headroom_after_add(a: &AgentSummary, add: u64) -> bool {
+    match subagent_budget_max(a) {
+        Some(max) => max.saturating_add(add) > agent_weighted_used(a).saturating_add(a.reserved),
+        None => true,
+    }
+}
+
+/// The leading-agent token-budget failure that still blocks the run. A failed root whose budget
+/// already has headroom is resumed by the supervisor (and by the grant path unless paused), so it
+/// is not a blocking condition.
+pub(crate) fn root_token_pressure(run: &Run, agents: &[AgentSummary]) -> Option<String> {
+    let root = current_root_agent(run, agents)?;
+    if root.phase == "failed"
+        && is_token_budget_error(root.error.as_deref().unwrap_or(""))
+        && !agent_has_token_headroom(root)
+    {
+        Some(format!(
+            "{} agent {} failed on token budget: {}",
+            root.role(),
+            root.id,
+            root.error.clone().unwrap_or_default()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Recompute the operator-facing freeze reason from live usage/budgets: run-level wall and token
+/// overruns plus the current root's token-budget failure. Returns `None` when every overrun is
+/// clear. Used after a grant on an operator-paused frozen run (the supervisor does not evaluate
+/// pressure while paused, so the stored reason would otherwise stay stale).
+async fn live_freeze_reason(state: &Arc<AppState>, run: &Run) -> Option<String> {
+    let mut reasons: Vec<String> = Vec::new();
+    let elapsed = run_wall_elapsed_secs(run);
+    if wall_overrun(run, elapsed) {
+        reasons.push(format!(
+            "wall-clock budget exhausted ({}s > {}s)",
+            elapsed, run.max_wall_secs
+        ));
+    }
+    let mut total = run.tokens_used as u64;
+    let mut root_failure: Option<String> = None;
+    let mut verified = false;
+    if let Ok(hub) = sidecar::client(state).await {
+        if let Ok(all) = hub.list_agents().await {
+            let known_ids: HashSet<String> = state
+                .db
+                .list_subnet_agents(&run.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.agent_id)
+                .collect();
+            let mine = scope_agents_to_run(&run.id, &known_ids, &all);
+            total = total.max(mine.iter().map(|a| a.usage.total()).sum());
+            root_failure = root_token_pressure(run, &mine);
+            verified = true;
+        }
+    }
+    if run.token_budget > 0 && total > run.token_budget as u64 {
+        reasons.push(format!(
+            "token budget exhausted ({} > {})",
+            total, run.token_budget
+        ));
+    }
+    if let Some(r) = root_failure {
+        if !reasons.iter().any(|x| x == &r) {
+            reasons.push(r);
+        }
+    }
+    if reasons.is_empty() {
+        if verified {
+            None
+        } else {
+            // Could not inspect the agent tree: keep the stored reason rather than claiming the
+            // overruns cleared.
+            Some(
+                run.freeze_reason
+                    .clone()
+                    .unwrap_or_else(|| "budget/wall condition not verified".into()),
+            )
+        }
+    } else {
+        Some(reasons.join("; "))
+    }
+}
+
+/// After a grant on an operator-paused frozen run, persist the freeze reason the supervisor would
+/// report (it does not evaluate pressure while paused). `frozen` stays set until operator Resume.
+async fn refresh_paused_freeze_reason(
+    state: &Arc<AppState>,
+    run_id: &str,
+    run: &Run,
+) -> anyhow::Result<()> {
+    let reason = live_freeze_reason(state, run)
+        .await
+        .unwrap_or_else(|| "overruns cleared — waiting for operator Resume".into());
+    if run.freeze_reason.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    state.update_run(run_id, |r| {
+        r.freeze_reason = Some(reason.clone());
+    })?;
+    Ok(())
+}
+
+/// The current leading agent's failed token-budget state after a token grant: `Some` when the
+/// root is still failed and out of tokens (e.g. the grant was smaller than its overshoot, or the
+/// root was outdated and could not be upgraded), `None` when it is no longer blocking (resumed, or
+/// topped up with headroom, which the supervisor auto-resumes). Fails closed (`Some`) when the
+/// agent tree cannot be inspected.
+async fn grant_token_pressure(state: &Arc<AppState>, run: &Run) -> Option<String> {
+    let Ok(hub) = sidecar::client(state).await else {
+        return Some("budget condition could not be verified".into());
+    };
+    let Ok(all) = hub.list_agents().await else {
+        return Some("budget condition could not be verified".into());
+    };
+    let known_ids: HashSet<String> = state
+        .db
+        .list_subnet_agents(&run.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.agent_id)
+        .collect();
+    let mine = scope_agents_to_run(&run.id, &known_ids, &all);
+    root_token_pressure(run, &mine)
+}
+
 fn fmt_token_amount(n: u64) -> String {
     if n >= 1_000_000 && n % 1_000_000 == 0 {
         format!("{}M", n / 1_000_000)
@@ -312,14 +632,18 @@ async fn ensure_supervisor_started(state: &Arc<AppState>, run_id: &str) -> anyho
 }
 
 /// "Add tokens to this run": top up a run's token budget — and for autonomous runs the agent
-/// tree budget — and resume a run that failed on its token budget.
+/// tree budget — and unfreeze/revive a run that stopped on its token budget.
 ///
 /// * A capped `run.token_budget` grows by `add`; an unlimited budget (`0`) stays unlimited
 ///   (the grant is then carried by the agent tree).
-/// * Active autonomous run: the live planner's budget is topped up in place (or the grant is
-///   queued for the next planner when planning hasn't produced one yet). If the planner has
-///   already failed, the run is about to fail; we wait for that and resume it.
-/// * Failed run: only when its error/summary mentions a token budget. It is resumed with a
+/// * Active autonomous run (including a frozen one): the live planner's budget is topped up in
+///   place (or the grant is queued for the next planner when planning hasn't produced one yet).
+///   A leading goals/planner agent that failed on its own token budget is topped up and resumed
+///   in place, as are failed worker/reverse agents. The supervisor unfreezes and resumes the
+///   paused tree automatically once every overrun (token and wall) is cleared; a grant does not
+///   clear an operator pause, and if the wall clock is also exhausted it warns that the run stays
+///   frozen until the wall is extended.
+/// * Legacy failed run: only when its error/summary mentions a token budget. It is resumed with a
 ///   fresh planner (old failed/cancelled agents keep their spent budgets and child slots); the
 ///   grant is applied to that planner by the supervisor (`token_grant_pending`).
 /// * Other terminal runs (completed/cancelled, or failed for another limit) cannot be extended.
@@ -340,6 +664,7 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         _ => {}
     }
     let was_failed = run.status == RunStatus::Failed;
+    let frozen_before = run.frozen;
     let token_failure = is_token_budget_failure(&run);
     if was_failed && !token_failure {
         bail!(
@@ -357,10 +682,12 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     let mut new_budget = run_budget_after_grant(&run, add);
     let mut agent_grant: Option<Value> = None;
     let mut resumed_agents: Vec<Value> = Vec::new();
+    let mut deferred_agents: Vec<Value> = Vec::new();
     let mut pending_grant = 0u64;
     let mut revive = was_failed;
     let mut warnings: Vec<String> = Vec::new();
     let mut agents_upgraded: Vec<Value> = Vec::new();
+    let mut run_paused = false;
 
     if run.kind == RunKind::Autonomous {
         // The sidecar is needed for agent budgets (and to resume a failed run).
@@ -390,11 +717,17 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             .db
             .get_run(run_id)?
             .unwrap_or_else(|| run.clone());
+        run_paused = state.control_for(run_id).pause.load(std::sync::atomic::Ordering::SeqCst)
+            || run.status == RunStatus::Paused;
         let all = hub.list_agents().await?;
-        let mine: Vec<AgentSummary> = all
+        let known_ids: HashSet<String> = state
+            .db
+            .list_subnet_agents(run_id)
+            .unwrap_or_default()
             .into_iter()
-            .filter(|a| a.tenant.as_deref() == Some(run_id))
+            .map(|r| r.agent_id)
             .collect();
+        let mine: Vec<AgentSummary> = scope_agents_to_run(run_id, &known_ids, &all);
         // The run row's token counter can lag behind the hub (e.g. a goals-phase failure is
         // finalized before the next usage sync). Include the hub's usage in the base so a
         // grant always adds its full amount of headroom beyond what was actually spent.
@@ -411,15 +744,12 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             // pending grant (applied by the supervisor when it spawns).
             pending_grant = add;
         } else {
-            let live_planners: Vec<&AgentSummary> = mine
-                .iter()
-                .filter(|a| a.role() == "planner" && !a.is_terminal())
-                .collect();
-            let planner = run
-                .subnet_planner_id
-                .as_ref()
-                .and_then(|pid| live_planners.iter().find(|a| &a.id == pid).copied())
-                .or_else(|| live_planners.iter().copied().max_by_key(|a| a.seq));
+            // Only the run's *current* root/tree takes part in top-ups and resumes: historic
+            // planners/goals (a cancelled planner from an upgrade, a legacy-revive dead tree)
+            // must never be mistaken for the current root or resurrected.
+            let current_planner = current_root_planner(&run, &mine);
+            let current_ids = current_tree_ids(&run, &mine);
+            let planner = current_planner.filter(|p| !p.is_terminal());
             if let Some(p) = planner {
                 if run.token_grant_pending > 0 {
                     // A previous grant is already queued for this planner (e.g. set while it
@@ -455,6 +785,13 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                         );
                     }
                 }
+            } else if current_planner.is_some_and(|p| {
+                p.phase == "failed" && is_token_budget_error(p.error.as_deref().unwrap_or(""))
+            }) {
+                // A leading planner that exhausted its own token budget is frozen by the
+                // supervisor (the same agent tree is kept, paused). The failed-agent loop below
+                // tops it up and resumes it in place; do not queue a pending grant for a "next"
+                // planner and do not wait for the run to fail.
             } else {
                 // No live planner yet: during the goals phase a token grant also tops up the
                 // live goals agent immediately (the same grant is still queued so the planner
@@ -463,7 +800,7 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                 // operator added tokens.
                 if let Some(g) = mine
                     .iter()
-                    .find(|a| a.role() == "goals" && !a.is_terminal() && a.phase != "idle")
+                    .find(|a| current_ids.contains(&a.id) && a.role() == "goals" && !a.is_terminal())
                 {
                     let before = subagent_budget_max(g);
                     hub.add_budget(&g.id, add)
@@ -495,10 +832,10 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                     }
                 }
                 // Queue the grant for the next planner. If a planner already exists but is
-                // terminal, the supervisor is about to fail this run; wait briefly for that so
-                // we can resume it with a fresh planner right away.
+                // terminal for a non-token reason, the supervisor is about to fail this run;
+                // wait briefly for that so we can resume it with a fresh planner right away.
                 pending_grant = add;
-                if mine.iter().any(|a| a.role() == "planner") {
+                if current_planner.is_some() {
                     let mut observed = run.status;
                     for _ in 0..40 {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -524,12 +861,19 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             }
         }
         // Active run: a grant is also the operator saying "continue" to agents in this run
-        // that stopped only because their own token budget ran out (workers, reverse, goals).
-        // Top each up by the grant and resume it in place from where it failed. The planner
-        // and goals top-up above is unchanged; a failed run (was_failed/revive) still resumes
-        // with a fresh planner tree, so agents of the dead tree are left alone.
-        let planner_dying = !mine.iter().any(|a| a.role() == "planner" && !a.is_terminal())
-            && mine.iter().any(|a| a.role() == "planner");
+        // that stopped only because their own token budget ran out (workers, reverse, goals/planner
+        // when a root budget failure froze the tree). Top each up by the grant and resume it in
+        // place from where it failed. The planner and goals top-up above is unchanged; a failed
+        // run (was_failed/revive) still resumes with a fresh planner tree, so agents of the dead
+        // tree are left alone. A terminal planner that failed for a non-token reason means the
+        // run is dying (the supervisor will fail/cancel it), so do not resurrect other agents.
+        // The run is dying when its *current* root planner reached a terminal state other than
+        // a token-budget failure (a historic cancelled planner from an upgrade is not the
+        // current root and must not suppress resumes).
+        let current_planner = current_root_planner(&run, &mine);
+        let planner_dying = current_planner.is_some_and(|a| {
+            a.is_terminal() && !is_token_budget_error(a.error.as_deref().unwrap_or(""))
+        });
         if !was_failed && !revive && !planner_dying {
             let still_active = state
                 .db
@@ -538,16 +882,28 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                 .flatten()
                 .is_some_and(|r| !r.status.is_terminal());
             if still_active {
+                run_paused = run_paused
+                    || state.control_for(run_id).pause.load(std::sync::atomic::Ordering::SeqCst)
+                    || state
+                        .db
+                        .get_run(run_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.status == RunStatus::Paused);
                 match hub.list_agents().await {
                     Ok(all) => {
+                        let current_ids = state
+                            .db
+                            .get_run(run_id)
+                            .ok()
+                            .flatten()
+                            .map(|cur| current_tree_ids(&cur, &mine))
+                            .unwrap_or_default();
                         let failed: Vec<AgentSummary> = all
                             .into_iter()
-                            .filter(|a| a.tenant.as_deref() == Some(run_id))
-                            .filter(|a| a.role() != "planner" && a.phase == "failed")
-                            .filter(|a| {
-                                let e = a.error.as_deref().unwrap_or("").to_ascii_lowercase();
-                                e.contains("token budget") || e.contains("budget exhausted")
-                            })
+                            .filter(|a| current_ids.contains(&a.id))
+                            .filter(|a| a.phase == "failed")
+                            .filter(|a| is_token_budget_error(a.error.as_deref().unwrap_or("")))
                             .collect();
                         for a in failed {
                             if a.outdated {
@@ -573,6 +929,48 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                                     "could not top up failed {} agent {}: {e:#}; it was not resumed",
                                     a.role(),
                                     a.id
+                                ));
+                                continue;
+                            }
+                            if run_paused {
+                                // The operator paused the run: budget changes are allowed, but no
+                                // agent may resume until the operator calls Resume. The supervisor
+                                // resumes a topped-up failed agent automatically when it unfreezes.
+                                let after = before.map(|b| b.saturating_add(add));
+                                let _ = state.agent_event(
+                                    &a.id,
+                                    run_id,
+                                    "note",
+                                    &format!(
+                                        "operator token grant +{} applied to {} budget; resume deferred because the run is paused",
+                                        fmt_token_amount(add),
+                                        a.role()
+                                    ),
+                                    json!({
+                                        "grant": add,
+                                        "budget_before": before,
+                                        "budget_after": after,
+                                        "resumed": false,
+                                        "deferred": true,
+                                    }),
+                                );
+                                deferred_agents.push(json!({
+                                    "agent_id": a.id,
+                                    "role": a.role(),
+                                    "budget_before": before,
+                                    "budget_after": after,
+                                    "error_before": a.error,
+                                }));
+                                continue;
+                            }
+                            if !agent_headroom_after_add(&a, add) {
+                                // Still out of tokens after this grant (the grant is smaller than
+                                // the agent's overshoot): resuming would re-fail immediately, so
+                                // leave it failed and tell the operator to add more.
+                                warnings.push(format!(
+                                    "the grant is smaller than the {} agent's token overshoot; it was topped up by {} but is still out of tokens — add more tokens to resume it",
+                                    a.role(),
+                                    fmt_token_amount(add)
                                 ));
                                 continue;
                             }
@@ -614,6 +1012,19 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                     Err(e) => warnings.push(format!(
                         "could not list agents to resume token-limited failures: {e:#}"
                     )),
+                }
+                if !deferred_agents.is_empty() {
+                    let roles: Vec<String> = deferred_agents
+                        .iter()
+                        .filter_map(|a| a["role"].as_str().map(ToString::to_string))
+                        .collect();
+                    warnings.push(format!(
+                        "the run is paused; {} token-limited agent{} ({}) {} topped up and will resume when the run is resumed",
+                        deferred_agents.len(),
+                        if deferred_agents.len() == 1 { "" } else { "s" },
+                        roles.join(", "),
+                        if deferred_agents.len() == 1 { "was" } else { "were" },
+                    ));
                 }
             }
         }
@@ -663,7 +1074,7 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
                         .signed_duration_since(dt.with_timezone(&chrono::Utc))
                         .num_seconds()
                         .max(0) as u64;
-                    if elapsed >= run.max_wall_secs {
+                    if wall_overrun(&run, elapsed) {
                         warnings.push(format!(
                             "the wall-clock budget is also exhausted ({}s / {}s); the resumed run will stop again unless that budget is raised",
                             elapsed, run.max_wall_secs
@@ -695,6 +1106,8 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             r.status = RunStatus::Running;
             r.error = None;
             r.finished_at = None;
+            // A fresh planner is spawned for a legacy revive; the old failed planner is history.
+            r.subnet_planner_id = None;
             r.summary = Some(note.clone());
             if r.started_at.is_none() {
                 r.started_at = Some(now.clone());
@@ -715,6 +1128,46 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
     }
 
     let after = state.db.get_run(run_id)?.unwrap_or(run);
+    // Include the in-memory pause flag: `subnet::pause` sets it before it finishes pausing the
+    // hub tree and updating status, and a grant racing that pause must report `paused` and
+    // defer resumes exactly like a paused run (no "will resume automatically" promise).
+    let paused_now = run_paused
+        || after.status == RunStatus::Paused
+        || state.control_for(run_id).pause.load(std::sync::atomic::Ordering::SeqCst);
+    let wall_elapsed = run_wall_elapsed_secs(&after);
+    let wall_over = after.kind == RunKind::Autonomous && wall_overrun(&after, wall_elapsed);
+    // If the run is frozen on both limits, raising tokens alone keeps it frozen until the
+    // wall clock is extended too (the supervisor re-evaluates every poll and updates the
+    // freeze reason). Tell the operator instead of leaving them to guess.
+    let wall_still_over = after.frozen && wall_over;
+    if wall_still_over {
+        warnings.push(format!(
+            "the wall-clock budget is also exhausted ({}s / {}s); extend the wall clock to unfreeze the run",
+            wall_elapsed, after.max_wall_secs
+        ));
+    } else if wall_over && !revive {
+        warnings.push(format!(
+            "the wall-clock budget is also exhausted ({}s / {}s); the run will freeze unless the wall clock is extended",
+            wall_elapsed, after.max_wall_secs
+        ));
+    }
+    // A failed leading agent that is still out of tokens after this grant (the grant was smaller
+    // than its overshoot, or it was outdated and could not be upgraded) keeps the run frozen.
+    let root_blocked = if (frozen_before || after.frozen) && after.kind == RunKind::Autonomous {
+        grant_token_pressure(state, &after).await
+    } else {
+        None
+    };
+    if let Some(reason) = &root_blocked {
+        warnings.push(format!(
+            "the leading agent's token budget is still exhausted after this grant ({reason}); add more tokens to resume it"
+        ));
+    }
+    let stays_frozen =
+        (frozen_before || after.frozen) && (wall_still_over || paused_now || root_blocked.is_some());
+    if after.frozen && paused_now {
+        refresh_paused_freeze_reason(state, run_id, &after).await?;
+    }
     state.emit(
         "run",
         Some(run_id),
@@ -729,8 +1182,14 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             "agent_grant": agent_grant,
             "resumed_agents": resumed_agents,
             "resumed_agent_count": resumed_agents.len(),
+            "deferred_agents": deferred_agents,
+            "deferred_agent_count": deferred_agents.len(),
             "pending_grant": pending_grant,
             "resumed": revive,
+            "frozen_before": frozen_before,
+            "frozen": after.frozen,
+            "stays_frozen": stays_frozen,
+            "paused": paused_now,
             "warnings": warnings,
         }),
     );
@@ -779,6 +1238,18 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             roles.join(", ")
         ));
     }
+    if !deferred_agents.is_empty() {
+        let roles: Vec<String> = deferred_agents
+            .iter()
+            .filter_map(|a| a["role"].as_str().map(ToString::to_string))
+            .collect();
+        message.push_str(&format!(
+            "; topped up {} token-limited agent{} ({}) — resume deferred while paused",
+            deferred_agents.len(),
+            if deferred_agents.len() == 1 { "" } else { "s" },
+            roles.join(", ")
+        ));
+    }
     if revive {
         message.push_str("; run resumed");
     }
@@ -788,6 +1259,21 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
             "; upgraded {} outdated agent(s) to the current cluster version",
             moved
         ));
+    }
+    if frozen_before || after.frozen {
+        if wall_still_over {
+            message.push_str("; frozen run stays frozen until the wall clock is extended");
+        }
+        if root_blocked.is_some() {
+            message.push_str("; frozen run stays frozen because the leading agent's token budget is still exhausted — add more tokens");
+        }
+        if paused_now {
+            message.push_str("; the run is paused — Resume it to unfreeze and resume the frozen agents");
+        } else if !wall_still_over && root_blocked.is_none() {
+            message.push_str("; frozen agents will resume automatically");
+        }
+    } else if paused_now && !deferred_agents.is_empty() {
+        message.push_str("; the run is paused — Resume it to continue the topped-up agents");
     }
     for w in &warnings {
         message.push_str(&format!(" (note: {w})"));
@@ -807,9 +1293,15 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
         "agent_grant": agent_grant,
         "resumed_agents": resumed_agents,
         "resumed_agent_count": resumed_agents.len(),
+        "deferred_agents": deferred_agents,
+        "deferred_agent_count": deferred_agents.len(),
         "pending_grant": pending_grant,
         "resumed": revive,
         "revive_note": revive_note,
+        "frozen_before": frozen_before,
+        "frozen": after.frozen,
+        "stays_frozen": stays_frozen,
+        "paused": paused_now,
         "agents_upgraded": agents_upgraded,
         "status": after.status.as_str(),
         "warnings": warnings,
@@ -822,8 +1314,9 @@ pub async fn grant_run_tokens(state: &Arc<AppState>, run_id: &str, add: u64) -> 
 /// * A capped `run.max_wall_secs` grows by `add_secs` from `max(max_wall_secs, elapsed)` so an
 ///   extension always adds its full amount of headroom from now (a run that already overran its
 ///   old cap gets the full grant on top of the elapsed time).
-/// * Active autonomous run: the budget is raised in place; the supervisor re-reads the run row
-///   every poll and cancels an in-progress wall-clock wrap-up when the overrun is gone.
+/// * Active autonomous run: the budget is raised in place; if the supervisor froze the agent
+///   tree on the wall clock, it unfreezes and resumes the same agents automatically once the
+///   overrun is gone (and any token overrun is also cleared).
 /// * Failed run: only when its error/summary mentions the wall clock. It is resumed with a fresh
 ///   planner (old agents were cancelled; stale open intents are closed with a re-plan note;
 ///   existing goals, facts, findings, assets and workspace are kept).
@@ -858,6 +1351,7 @@ pub async fn grant_run_wall(
         _ => {}
     }
     let was_failed = run.status == RunStatus::Failed;
+    let frozen_before = run.frozen;
     if was_failed {
         if !is_wall_clock_failure(&run) {
             bail!(
@@ -886,7 +1380,7 @@ pub async fn grant_run_wall(
 
     if !revive {
         // Active run: raise the budget in place. The supervisor re-reads the run row every poll,
-        // and cancels a wall-clock wrap-up in progress once the overrun is gone.
+        // and unfreezes/resumes the paused agents once the overrun is gone.
         state.update_run(run_id, |r| {
             r.max_wall_secs = new_max;
         })?;
@@ -997,6 +1491,8 @@ pub async fn grant_run_wall(
             r.status = RunStatus::Running;
             r.error = None;
             r.finished_at = None;
+            // A fresh planner is spawned for a legacy revive; the old failed planner is history.
+            r.subnet_planner_id = None;
             r.summary = Some(note.clone());
             if r.started_at.is_none() {
                 r.started_at = Some(now.clone());
@@ -1031,6 +1527,66 @@ pub async fn grant_run_wall(
 
     let after = state.db.get_run(run_id)?.unwrap_or(run);
     let elapsed_after = run_wall_elapsed_secs(&after);
+    let paused_now = after.status == RunStatus::Paused
+        || state.control_for(run_id).pause.load(std::sync::atomic::Ordering::SeqCst);
+    // A frozen run only unfreezes when *all* overruns are cleared: if the token budget (or the
+    // current leading agent's token budget) is still exhausted, say so instead of silently
+    // staying frozen after the wall extension. An active run still over its token budget would be
+    // frozen by the supervisor on the next poll, so warn about that too.
+    let mut token_pressure: Option<String> = None;
+    let mut token_also_over = false;
+    if !revive && after.kind == RunKind::Autonomous {
+        let mut used: Option<u64> = None;
+        let mut root_token_failure: Option<String> = None;
+        if let Ok(hub) = sidecar::client(state).await {
+            if let Ok(all) = hub.list_agents().await {
+                let known_ids: HashSet<String> = state
+                    .db
+                    .list_subnet_agents(run_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.agent_id)
+                    .collect();
+                let mine = scope_agents_to_run(run_id, &known_ids, &all);
+                if after.token_budget > 0 {
+                    used = Some(mine.iter().map(|a| a.usage.total()).sum());
+                }
+                root_token_failure = root_token_pressure(&after, &mine);
+            }
+        }
+        if after.token_budget > 0 {
+            let used = used.unwrap_or(after.tokens_used as u64);
+            if used > after.token_budget as u64 {
+                token_pressure = Some(format!(
+                    "the token budget is also exhausted ({used} > {})",
+                    after.token_budget
+                ));
+                token_also_over = true;
+            }
+        }
+        if token_pressure.is_none() {
+            if let Some(failure) = root_token_failure {
+                token_pressure = Some(format!(
+                    "the leading agent's token budget is still exhausted: {failure}"
+                ));
+                token_also_over = true;
+            }
+        }
+    }
+    if let Some(w) = &token_pressure {
+        if after.frozen {
+            warnings.push(format!("{w}; add tokens to unfreeze the run"));
+        } else {
+            warnings.push(format!("{w}; the run will freeze unless tokens are added"));
+        }
+    }
+    if paused_now && (after.frozen || frozen_before) {
+        warnings.push("the run is paused; Resume it to unfreeze and resume the frozen agents".into());
+    }
+    let stays_frozen = (frozen_before || after.frozen) && (token_also_over || paused_now);
+    if after.frozen && paused_now {
+        refresh_paused_freeze_reason(state, run_id, &after).await?;
+    }
     let remaining = if after.max_wall_secs == 0 {
         Value::Null
     } else {
@@ -1049,6 +1605,10 @@ pub async fn grant_run_wall(
             "elapsed_secs": elapsed_after,
             "wall_remaining_secs": remaining,
             "resumed": revive,
+            "frozen_before": frozen_before,
+            "frozen": after.frozen,
+            "stays_frozen": stays_frozen,
+            "paused": paused_now,
             "closed_intents": closed_intents,
             "agents_upgraded": agents_upgraded,
             "warnings": warnings,
@@ -1069,6 +1629,18 @@ pub async fn grant_run_wall(
     if revive {
         message.push_str("; run resumed with a fresh planner");
     }
+    if frozen_before || after.frozen {
+        if token_also_over {
+            message.push_str("; frozen run stays frozen until the token budget is addressed");
+        }
+        if paused_now {
+            message.push_str("; the run is paused — Resume it to unfreeze and resume the frozen agents");
+        } else if !token_also_over {
+            message.push_str("; frozen agents will resume automatically");
+        }
+    } else if paused_now {
+        message.push_str("; the run is paused — Resume it to continue");
+    }
     if !agents_upgraded.is_empty() {
         let moved: u64 = agents_upgraded.iter().map(|u| u["count"].as_u64().unwrap_or(0)).sum();
         message.push_str(&format!(
@@ -1088,6 +1660,10 @@ pub async fn grant_run_wall(
         "wall_remaining_secs": remaining,
         "resumed": revive,
         "revive_note": revive_note,
+        "frozen_before": frozen_before,
+        "frozen": after.frozen,
+        "stays_frozen": stays_frozen,
+        "paused": paused_now,
         "closed_intents": closed_intents,
         "agents_upgraded": agents_upgraded,
         "status": after.status.as_str(),

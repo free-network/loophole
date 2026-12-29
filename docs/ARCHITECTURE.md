@@ -785,10 +785,10 @@ One run log, no child agents this session. Roles are prompt/effect kinds, not se
 
 ### 5.7 Pause, resume, fork, recovery, replay
 
-- **Pause**: `safe` sets a flag consumed at the next plan-round boundary; `quick` stops before the next intent; `hard` cancels in-flight node requests via `CancellationToken` and emits `intent_aborted`. All three log `pause_requested` → `paused`; resume emits `resumed`. UI/CLI: `POST /api/runs/{id}/pause {mode}`, `.../resume`.
+- **Pause**: `safe` sets a flag consumed at the next plan-round boundary; `quick` stops before the next intent; `hard` cancels in-flight node requests via `CancellationToken` and emits `intent_aborted`. All three log `pause_requested` → `paused`; resume emits `resumed`. UI/CLI: `POST /api/runs/{id}/pause {mode}`, `.../resume`. (Autonomous runs additionally have an automatic budget/wall **freeze** that pauses the hub tree in `quick` mode without setting `run.status` to `paused`; see Appendix C.)
 - **Steer**: `POST /api/runs/{id}/steer {text}` → `steering_queued`; deterministic planner records it as a note/fact; LLM planner injects it into the next prompt; a steer can also request a new intent (`add_intent`) via `POST /api/runs/{id}/intents`.
 - **Fork** (borrow subagent-net's `fork(at)`): `POST /api/runs/{id}/fork {at_seq, spec_overrides}` copies events `1..=at_seq` into a new run; projections are replayed under the new run; evidence blobs are shared; a fork starts `running` (or `paused` if requested) with a new spec (e.g., different vector set/LLM/autonomy), so "what if we had tried X" is auditable. `parent_run_id`, `fork_at_seq` stored.
-- **Recovery**: on startup, runs in `running`/`queued`/`waiting_approval` are loaded (or rebuilt) from snapshot+log; if the last event was mid-effect, append `recovered`, reset in-flight intents to `proposed` (restartable: seed/snapshot/GET-based; state-mutating vectors re-run with a fresh intent key or are marked `failed` and recorded as a fact if not safe to repeat), then resume dispatch. A run whose process died while paused stays paused.
+- **Recovery**: on startup, runs in `running`/`queued`/`waiting_approval` are loaded (or rebuilt) from snapshot+log; if the last event was mid-effect, append `recovered`, reset in-flight intents to `proposed` (restartable: seed/snapshot/GET-based; state-mutating vectors re-run with a fresh intent key or are marked `failed` and recorded as a fact if not safe to repeat), then resume dispatch. A run whose process died while paused stays paused. (For autonomous runs, `frozen`/`freeze_reason`/`frozen_at` also persist: the supervisor reattaches to the paused tree and keeps it frozen until a grant clears the overrun; see Appendix C.)
 - **Replay/diff (flight recorder, borrow subagent-net's `replay.rs` concept)**: `GET /api/runs/{id}/events?after=&limit=`; `GET /api/runs/{id}/timeline` returns compact steps `{seq, at, kind, label, preview}`; `GET /api/runs/{id}/transcript` folds the log to messages/steps for UI; stretch: `GET /api/runs/diff?a=&b=` aligns steps by `(kind, intent_key, vector)` and reports first divergence + similarity. `state.rs::fold(run_id, spec, events)` is deterministic and tested against recorded event sequences.
 
 ### 5.8 LLM integration (M4; no LLM needed for M0–M3)
@@ -1449,8 +1449,64 @@ surfaces. Full design: `docs/plans/autonomous-agent-runs.md`.
 - **Process model:** workbench (`freenet-loophole serve`, loopback) + managed `subnet dev`
   sidecar (`data/subnet/hub.db`, generated `data/subnet/cluster.hcl`, admin token, loopback).
   The sidecar runs node agents on the local node; the workbench supervisor (`src/subnet/`) spawns
-  top-level agents with `tenant = run_id`, polls/mirrors hub state, enforces run budgets, handles
-  re-prompts, approvals and controls, and mirrors events into `agent_events`/SSE.
+  top-level agents with `tenant = run_id`, polls/mirrors hub state, enforces run budgets (freezing
+  and pausing the tree on token/wall overrun instead of cancelling it), handles re-prompts,
+  approvals and controls, and mirrors events into `agent_events`/SSE.
+- **Budget/wall freeze (auto-resume).** `Run.frozen` / `freeze_reason` / `frozen_at` are part of
+  the persisted run row and are included in `run_context.run`. On every poll the supervisor
+  computes `budget_pressure(run, total_tokens, wall_elapsed, root_token_pressure(run, agents))`:
+  run-level `wall_elapsed > max_wall_secs` (strict `>`; exactly at the cap is not an overrun),
+  `total_tokens > token_budget`, and/or the current leading root's own token-budget failure,
+  joined with `; `. **Current-tree scoping:** `current_root_planner(run, agents)` picks the
+  non-superseded root planner named by `run.subnet_planner_id` if live, else the latest live root
+  planner, else the named terminal root planner, else (when `run.frozen`) the latest
+  non-superseded root planner; `current_root_agent` falls back to the latest non-superseded goals
+  root; `current_tree_ids` is that root plus its non-superseded descendants.
+  `root_token_pressure` only reports a failed token-budget root that has no budget headroom
+  (`agent_has_token_headroom`; a root topped up while paused is not blocking). Token/wall grants,
+  wall-grant warnings, root pressure, and the supervisor's freeze pause/resume operate on this
+  current tree; historical cancelled/superseded planners and dead-tree agents from legacy revives
+  are ignored. When pressure exists the supervisor **freezes** instead of failing: persist
+  `frozen=true` + `frozen_at` (kept across reason updates) + `freeze_reason` first, emit the `run`
+  SSE `{action:"frozen", run_id, reason, frozen_at, testnet_id, token_budget, max_wall_secs}` and
+  a primary-agent `note` (`run frozen: <reason>; agents paused (not cancelled) — add tokens or
+  extend the wall clock to resume automatically`), then pause every live non-terminal agent with
+  hub pause mode `quick` (retried on later polls until all are paused; the run keeps its active
+  status, `error`/`finished_at` stay null, intents stay open, the same planner/agents are kept).
+  A worker's own token-budget failure does not freeze the run; a token grant tops it up and
+  resumes it in place. When pressure is gone (a grant lifted every overrun) and the operator has
+  not paused the run, the supervisor first resumes any current-tree failed token-budget agents
+  that now have headroom (`resume_topped_up_token_failures` — e.g. topped up while paused), then
+  resumes paused agents (workers/goals before the planner), clears
+  `frozen`/`freeze_reason`/`frozen_at`, emits `run` `{action:"unfrozen", run_id, reason}` + the
+  note `run unfrozen: budget/wall condition cleared; agents resumed automatically`; if any resume
+  fails it keeps the run frozen and retries next poll. Wrap-up is separate: only **`max_rounds`
+  exhaustion** calls `start_wrapup` and fails the run after `wrapup_grace`; a wrap-up already in
+  its grace window when a budget overrun starts **finishes** (the freeze handler returns early
+  while a non-frozen wrap-up is pending), and token/wall overruns never wrap up, cancel or fail
+  the tree. Hard root failures (goals/planner failing for a non-token reason or cancelled) and
+  sidecar death still fail the run.
+- **Frozen × pause × recovery.** Operator pause sets `run.status = paused` and hub pause; while
+  paused the supervisor keeps mirroring but skips freeze handling, so a grant while paused updates
+  budgets without unfreezing or resuming agents. A token grant on a paused run tops up failed
+  token-limited current-tree agents but defers their resume: they are returned as
+  `deferred_agents`/`deferred_agent_count` (excluded from `resumed_agents`) with a warning, and
+  `resume_topped_up_token_failures` resumes them once the operator resumes the run and the freeze
+  unfreezes. `resume` clears the pause flag/status; for a frozen run it computes pressure from
+  current usage/wall and returns either `resume requested; run remains frozen until its
+  budget/wall is green (<fresh reason>)` or, when the limits are green, `resume requested; frozen
+  run unfreezes and resumes the frozen agents automatically` (the supervisor's freeze handler
+  does the actual unfreeze/resume; it never resumes the hub tree directly while frozen). Outdated
+  failed current roots of frozen runs (goals or planner) are upgraded before top-up/resume
+  (grants, restart recovery, `POST /api/runs/:id/upgrade`, and `resume` of a run with no live
+  supervisor), so a frozen run after a prompt/tool/budget change can recover on grant. Frozen
+  state persists across workbench restarts: `resume_active_runs` reattaches a
+  supervisor to a live paused tree, `refresh_agents` adopts any terminal non-superseded
+  planner/goals root while frozen, and the supervisor keeps the tree paused until the overrun
+  clears. A frozen run with **no** adoptable goals/planner root fails with a clear error (`frozen
+  run has no goals/planner agent root to adopt (the agent tree is gone); start a fresh run or
+  fork`) instead of spawning a fresh tree. `finalize_run` and `cancel` always clear the frozen
+  fields. Legacy failed runs that stopped on token/wall keep the grant-with-fresh-planner path.
 - **Agents:** `loophole-goals` (goals), `loophole-planner` (spawns `worker`/`reverse`; worker
   and reverse budgets default to **unbounded** — each child gets its Settings per-type cap and
   reserves nothing from the planner tree, so it may use up to all tokens available to the run —

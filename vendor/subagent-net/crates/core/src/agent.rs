@@ -1788,6 +1788,10 @@ impl Agent {
             }
             Event::Superseded { by } => {
                 if self.terminal() {
+                    // Record the move even on a terminal agent (an upgrade of an already
+                    // failed/cancelled tree): its phase and report stay as they were, but
+                    // callers can tell the old root from the copy that now carries the work.
+                    self.superseded_by = Some(*by);
                     return fx;
                 }
                 self.superseded_by = Some(*by);
@@ -2471,4 +2475,3 @@ pub fn cut_result(call_id: &str, content: String, over: usize) -> Message {
     );
     Message { full: Some(content), ..Message::tool(call_id, shown) }
 }
-

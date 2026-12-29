@@ -247,9 +247,18 @@ cap, `agent_retester_token_budget` 2M). Run-level caps (`token_budget`, `max_wal
 or tool-call cap. `tools.run_context` reports the run-level budgets; when a budget is finite,
 keep commands focused, record partial progress as facts, and make sure the current intent is
 completed (or reported as blocked with what remains) before the budget runs out.
-If your budget runs out, the operator can **Add tokens** to the run: on an active run the grant
-tops up the planner and also resumes goals/worker/reverse agents that failed only on their token
-budget, so keep your partial state in `/workspace` and your transcript coherent.
+If a run-level token or wall-clock limit is exceeded (or the leading goals/planner agent exhausts
+its own token budget), the supervisor **freezes** the tree: live agents are paused (hub `quick`
+pause — not cancelled) and the same agents resume automatically once the operator **Add tokens** /
+**Extend wall clock** clears every overrun (`run.frozen`/`freeze_reason`/`frozen_at` on the run
+and in `run_context.run`; SSE actions `frozen`/`unfrozen`). If the operator paused the run,
+grants top up budgets only (token-limited failed agents are deferred) and Resume unfreezes and
+resumes them once both limits are green. A token grant also tops up and resumes current-tree
+goals/planner/worker/reverse agents that failed only on their own token budget; a worker's own
+token-budget failure does not freeze the run. Keep partial state in `/workspace`, facts and your
+transcript coherent so a freeze/resume is cheap. Only token/wall/budget overruns freeze: hard
+goals/planner failures and sidecar death still fail the run, and `max_rounds` exhaustion still
+wraps up and fails it.
 
 ## Safety and rules
 

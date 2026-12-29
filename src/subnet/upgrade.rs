@@ -76,9 +76,28 @@ fn subtree_of(root: &AgentSummary, agents: &[AgentSummary]) -> Vec<AgentSummary>
     out
 }
 
+/// Pick the run's current root among candidates of one role: prefer a current-cluster copy over
+/// an outdated one, then a failed root over a cancelled one, then the longest log.
+fn pick_current_root<'a>(candidates: Vec<&'a AgentSummary>) -> Option<&'a AgentSummary> {
+    let current: Vec<&AgentSummary> = candidates.iter().copied().filter(|a| !a.outdated).collect();
+    let pool = if current.is_empty() { candidates } else { current };
+    if let Some(a) = pool
+        .iter()
+        .copied()
+        .filter(|a| a.phase == "failed")
+        .max_by_key(|a| a.seq)
+    {
+        return Some(a);
+    }
+    pool.into_iter().max_by_key(|a| a.seq)
+}
+
 /// The run's current roots that may need upgrading:
-/// * its active planner (run.subnet_planner_id, or the latest live planner root), and
-/// * a live goals root (decomposition phase / still attached).
+/// * its planner (run.subnet_planner_id, the latest live planner root, or — while frozen — the
+///   terminal planner root the supervisor adopted), and
+/// * a live goals root (decomposition phase / still attached), or — when there is no planner
+///   tree — the current terminal goals root (a frozen goals-phase run whose goals agent failed
+///   on its own token budget).
 /// Historic roots from earlier attempts are excluded.
 fn current_roots(run: &Run, agents: &[AgentSummary]) -> Vec<AgentSummary> {
     let mut roots: Vec<AgentSummary> = Vec::new();
@@ -106,10 +125,27 @@ fn current_roots(run: &Run, agents: &[AgentSummary]) -> Vec<AgentSummary> {
                 })
                 .max_by_key(|a| a.seq)
         });
+    let has_planner = planner.is_some();
+    let planner = planner.or_else(|| {
+        if run.frozen {
+            pick_current_root(
+                agents
+                .iter()
+                .filter(|a| {
+                    a.parent.is_none()
+                        && a.role() == "planner"
+                        && a.superseded_by.is_none()
+                })
+                .collect(),
+            )
+        } else {
+            None
+        }
+    });
     if let Some(p) = planner {
         push(p);
     }
-    if let Some(g) = agents
+    let live_goals = agents
         .iter()
         .filter(|a| {
             a.parent.is_none()
@@ -117,9 +153,25 @@ fn current_roots(run: &Run, agents: &[AgentSummary]) -> Vec<AgentSummary> {
                 && a.superseded_by.is_none()
                 && !a.is_terminal()
         })
-        .max_by_key(|a| a.seq)
-    {
+        .max_by_key(|a| a.seq);
+    if let Some(g) = live_goals {
         push(g);
+    } else if !has_planner && run.frozen {
+        // Frozen goals-phase run: the goals root failed on its own token budget and is terminal;
+        // it is still the current root and must be upgraded so the grant can resume it. A
+        // non-frozen run never adopts a terminal goals root (a legacy dead tree stays history).
+        if let Some(g) = pick_current_root(
+            agents
+                .iter()
+                .filter(|a| {
+                    a.parent.is_none()
+                        && a.role() == "goals"
+                        && a.superseded_by.is_none()
+                })
+                .collect(),
+        ) {
+            push(g);
+        }
     }
     roots
 }

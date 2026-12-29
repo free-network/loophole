@@ -1377,6 +1377,7 @@ a.cov-card:hover { border-color: var(--cyan-border); background: var(--surface-f
 .feed-icon.k-run { background: var(--violet-bg); color: var(--violet-2); }
 .feed-icon.k-tool { background: var(--cyan-bg); color: var(--cyan-2); }
 .feed-icon.k-fact { background: var(--amber-bg); color: var(--amber); }
+.feed-icon.k-pause { background: var(--amber-bg); color: var(--amber-2); }
 .feed-icon.k-done { background: var(--green-bg); color: var(--green-2); }
 .feed-icon.k-fail { background: var(--red-bg); color: var(--red-2); }
 .feed-icon.k-testnet { background: var(--green-bg); color: var(--green-2); }
@@ -1667,6 +1668,8 @@ a.cov-card:hover { border-color: var(--cyan-border); background: var(--surface-f
 .run-target .target-chip .ic { width: 11px; height: 11px; color: var(--cyan-2); }
 .run-target a.target-chip:hover { border-color: var(--cyan-border); color: var(--cyan-2); }
 .run-note { margin-top: 12px; }
+.run-frozen-reason { font-weight: 600; }
+.run-frozen-text { margin-top: 2px; }
 .run-summary { margin-top: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: color-mix(in srgb, var(--surface-base) 55%, transparent); font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
 .run-summary b { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 3px; }
 

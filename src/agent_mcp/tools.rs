@@ -3006,6 +3006,7 @@ async fn handle_run_context(
         "run": {
             "id": run.id, "goal": run.goal, "status": run.status, "kind": run.kind,
             "goal_mode": run.goal_mode, "planner": run.planner,
+            "frozen": run.frozen, "freeze_reason": run.freeze_reason, "frozen_at": run.frozen_at,
             "target_testnet_id": run.target_testnet_id, "target_instance_id": run.target_instance_id,
             "allow_nix": run.allow_nix,
             "worker_budget_unbounded": run.worker_budget_unbounded,
@@ -7503,6 +7504,30 @@ mod tests {
         assert_eq!(sc["code_artifacts"]["truncated"], false);
         assert_eq!(sc["code_artifacts"]["artifacts"].as_array().unwrap().len(), 0);
         assert_eq!(sc["code_artifacts"]["tools"].as_array().unwrap().len(), 6);
+        // Run freeze state is visible to agents through run_context.run.
+        assert_eq!(sc["run"]["frozen"], false);
+        assert!(sc["run"]["freeze_reason"].is_null());
+        assert!(sc["run"]["frozen_at"].is_null());
+        state
+            .update_run("run_i", |r| {
+                r.frozen = true;
+                r.freeze_reason = Some("token budget exhausted (120 > 50)".into());
+                r.frozen_at = Some("2026-01-02T03:04:05Z".into());
+            })
+            .unwrap();
+        let res = call(&state, "tools", "run_context", json!({}), worker_meta("run_i")).await;
+        assert!(!is_err(&res), "{res}");
+        let sc = structured(&res);
+        assert_eq!(sc["run"]["frozen"], true);
+        assert_eq!(sc["run"]["freeze_reason"], "token budget exhausted (120 > 50)");
+        assert_eq!(sc["run"]["frozen_at"], "2026-01-02T03:04:05Z");
+        state
+            .update_run("run_i", |r| {
+                r.frozen = false;
+                r.freeze_reason = None;
+                r.frozen_at = None;
+            })
+            .unwrap();
         let stored = state.db.get_intent(&intent_a).unwrap().unwrap();
         assert_eq!(stored.status, IntentStatus::Running);
         assert!(stored.started_at.is_some());

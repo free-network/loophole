@@ -943,6 +943,16 @@ function statusPill(text, meta) {
   return pill(m.label || text, m.tone || 'gray', { pulse: !!m.pulse });
 }
 function runStatusPill(status) { return statusPill(status, RUN_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
+// A run frozen on a token/wall limit keeps its active status (`planning`/`running`, or
+// `paused` if the operator also paused it) and carries `frozen`/`freeze_reason`/`frozen_at`.
+function runIsFrozen(run) { return !!(run && run.frozen === true); }
+function runFreezeReason(run) { return String((run && run.freeze_reason) || '').trim(); }
+function runFrozenPill(run, { withTitle = true } = {}) {
+  if (!runIsFrozen(run)) return '';
+  const reason = runFreezeReason(run);
+  const badge = pill('Frozen', 'amber', { iconName: 'pause', cls: 'run-frozen-pill' });
+  return withTitle && reason ? `<span title="Frozen: ${esc(reason)}">${badge}</span>` : badge;
+}
 function testnetStatusPill(status) { return statusPill(status, TESTNET_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
 function agentStatusPill(status) { return statusPill(status, AGENT_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
 function intentStatusPill(status) { return statusPill(status, INTENT_STATUS_META[status] || { label: status || 'unknown', tone: 'gray' }); }
@@ -3349,6 +3359,15 @@ function eventPresentation(ev) {
   }
   if (kind === 'run') {
     const rid = d.id || d.run_id || ev.run_id;
+    if (d.action === 'frozen') {
+      const reason = String(d.reason || 'budget/wall budget exhausted');
+      const since = d.frozen_at ? ` · frozen ${timeAgo(d.frozen_at)}` : '';
+      return { icon: 'pause', tone: 'k-pause', title: 'Run frozen', text: `run ${shortId(String(rid || ''), 12)} — ${reason}; agents paused (not cancelled)${since}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+    }
+    if (d.action === 'unfrozen') {
+      const reason = String(d.reason || '').trim();
+      return { icon: 'play', tone: 'k-done', title: 'Run unfrozen', text: `run ${shortId(String(rid || ''), 12)} — agents resumed automatically${reason ? ` · overrun cleared: ${reason}` : ''}`, href: rid ? `#/runs/${enc(rid)}` : '#/runs' };
+    }
     if (d.action === 'tokens_added') {
       const added = Number(d.added) || 0;
       const budget = Number(d.token_budget) || 0;
@@ -3549,7 +3568,43 @@ function maybeToastForEvent(ev) {
   }
   if (ev.kind === 'run') {
     const r = asObject(ev.data);
-    const rid = r.id || ev.run_id;
+    const rid = r.id || r.run_id || ev.run_id;
+    // Freeze/unfreeze state changes are action events emitted in addition to the full-Run
+    // update; toast them once, keyed by (run id, frozen_at) / the unfrozen event, and skip
+    // when the operator is already on that run's page.
+    if (r.action === 'frozen') {
+      if (!rid) return;
+      const key = `run:${rid}:frozen:${r.frozen_at || r.reason || ''}`;
+      if (state.sse.notified.has(key)) return;
+      state.sse.notified.add(key);
+      if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+      if (state.route.name === 'run' && state.route.id === rid) return;
+      toast({
+        type: 'info',
+        title: 'Run frozen',
+        message: `${truncate(r.reason || 'budget/wall budget exhausted', 120)} — agents paused (not cancelled); add tokens or extend the wall clock to resume automatically`,
+        href: `#/runs/${rid}`,
+        timeout: 8500,
+      });
+      return;
+    }
+    if (r.action === 'unfrozen') {
+      if (!rid) return;
+      const key = `run:${rid}:unfrozen:${ev.seq != null ? ev.seq : (ev.created_at || r.reason || '')}`;
+      if (state.sse.notified.has(key)) return;
+      state.sse.notified.add(key);
+      if (state.sse.notified.size > 240) state.sse.notified = new Set(Array.from(state.sse.notified).slice(-160));
+      if (state.route.name === 'run' && state.route.id === rid) return;
+      const reason = String(r.reason || '').trim();
+      toast({
+        type: 'success',
+        title: 'Run unfrozen',
+        message: `${reason ? `Overrun cleared: ${truncate(reason, 100)} — ` : ''}agents resumed automatically`,
+        href: `#/runs/${rid}`,
+        timeout: 6500,
+      });
+      return;
+    }
     if (!rid || !['completed', 'failed', 'cancelled'].includes(r.status)) return;
     const key = `run:${rid}:${r.status}`;
     if (state.sse.notified.has(key)) return;
@@ -3984,9 +4039,9 @@ function recentRunsPanelHTML(data) {
           const steps = Number(r.steps_used) || 0;
           const maxSteps = Number(r.max_steps) || 0;
           const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
-          return `<tr>
+          return `<tr${runIsFrozen(r) ? ' data-run-frozen="1"' : ''}>
             <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${esc(r.id)}</span></div></td>
-            <td class="run-status-cell">${runStatusPill(r.status)}</td>
+            <td class="run-status-cell">${runStatusPill(r.status)}${runIsFrozen(r) ? ` ${runFrozenPill(r)}` : ''}</td>
             <td><span class="mono" style="font-size:10px;color:var(--muted)">${esc(plannerLabel(r.planner))}</span></td>
             <td><div class="run-vectors">${vids.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(v.split('.').pop() || v)}</span>`).join('')}${vids.length > 2 ? `<span class="tag">+${vids.length - 2}</span>` : ''}${!vids.length ? '<span class="dim">goal-driven</span>' : ''}</div></td>
             <td><div class="run-steps-cell"><span class="mono">${steps}${maxSteps ? ` / ${maxSteps}` : ''}</span>${maxSteps ? `<div class="meter"><span style="width:${pct}%"></span></div>` : ''}</div></td>
@@ -5362,7 +5417,7 @@ async function pageRuns(view, token) {
     const items = allRuns.filter((r) => runMatchesFilter(r, filters.status)).filter((r) => {
       if (!needle) return true;
       const tnName = r.target_testnet_id ? testnetClusterRef(testnets, r.target_testnet_id).name : '';
-      return [r.id, r.goal, r.status, r.planner, r.model, r.target_testnet_id, tnName, ...(r.vector_ids || [])].join(' ').toLowerCase().includes(needle);
+      return [r.id, r.goal, r.status, r.planner, r.model, r.target_testnet_id, tnName, r.frozen ? 'frozen' : '', r.freeze_reason || '', ...(r.vector_ids || [])].join(' ').toLowerCase().includes(needle);
     });
     if (!allRuns.length) {
       panel.innerHTML = emptyState({ iconName: 'activity', title: 'No agent runs yet', text: 'Create a run to turn a goal into intents, execute exploit vectors with parallel workers, and project findings and evidence from the event log.', actions: [{ label: 'New agent run', icon: 'plus', attrs: 'data-runs-new' }, { label: 'Open Attack Lab', href: '#/vectors', variant: 'btn-secondary', icon: 'crosshair' }] });
@@ -5380,9 +5435,9 @@ async function pageRuns(view, token) {
         const maxSteps = Number(r.max_steps) || 0;
         const pct = maxSteps > 0 ? Math.min(100, Math.round((steps / maxSteps) * 100)) : 0;
         const tnRef = r.target_testnet_id ? testnetClusterRef(testnets, r.target_testnet_id) : null;
-        return `<tr>
+        return `<tr${runIsFrozen(r) ? ' data-run-frozen="1"' : ''}>
           <td><div class="run-goal-cell"><a class="run-goal-link" href="#/runs/${enc(r.id)}">${esc(r.goal || r.id)}</a><span class="run-id">${r.kind === 'autonomous' ? pill('autonomous', 'cyan', { iconName: 'cpu' }) + ' ' : ''}${esc(r.id)}${r.parent_run_id ? ` · fork of ${esc(shortId(r.parent_run_id, 10))}` : ''}</span></div></td>
-          <td class="run-status-cell">${runStatusPill(r.status)}</td>
+          <td class="run-status-cell">${runStatusPill(r.status)}${runIsFrozen(r) ? ` ${runFrozenPill(r)}` : ''}</td>
           <td><div class="cell-main" style="font-size:12px">${esc(plannerLabel(r.planner))}</div><div class="cell-sub mono">${esc(r.model || (r.planner === 'llm' ? 'llm' : r.planner === 'auto' ? 'deterministic fallback' : 'rule-based'))}</div></td>
           <td><span class="mono" style="font-size:10px;color:var(--muted)" title="${tnRef ? `Target testnet cluster: ${esc(tnRef.title)}` : 'Auto — first running testnet cluster'}">${tnRef ? esc(tnRef.chip) : 'auto'}</span>${r.target_instance_id ? `<div class="cell-sub mono" title="Target instance ${esc(r.target_instance_id)}">${esc(shortId(r.target_instance_id, 12))}</div>` : ''}</td>
           <td><div class="run-vectors">${vids.slice(0, 2).map((v) => `<span class="tag" title="${esc(v)}">${esc(vectorCodes.get(v) || v.split('.').pop() || v)}</span>`).join('')}${vids.length > 2 ? `<span class="tag">+${vids.length - 2}</span>` : ''}${!vids.length ? '<span class="dim">goal-driven</span>' : ''}</div></td>
@@ -5804,10 +5859,41 @@ function runStoppedOnTokenBudget(run) {
   return /token budget/i.test(`${run.error || ''}\n${run.summary || ''}`);
 }
 
+// What a frozen run's budgets say is still overrun. The grant modals use this to warn when
+// raising only one limit cannot unfreeze the run (token + wall must both be green). Prefer the
+// actual budgets over the stored reason: a grant applied while the run is paused updates the
+// budgets before the supervisor re-evaluates the (still stored) freeze_reason. A leading-agent
+// token failure can only be inferred from the reason (the agent budget is not on the Run row).
+// The wall boundary is strictly `elapsed > max_wall_secs`, matching the supervisor.
+function runFreezeLimits(run) {
+  const frozen = runIsFrozen(run);
+  const reason = runFreezeReason(run);
+  const low = reason.toLowerCase();
+  const used = Number(run && run.tokens_used) || 0;
+  const budget = Number(run && run.token_budget) || 0;
+  const maxWall = Math.max(0, Math.floor(Number(run && run.max_wall_secs) || 0));
+  const wallElapsed = wallUsedSecs(run);
+  const runTokenOver = budget > 0 && used > budget;
+  const rootTokenFailure = /failed on token budget|leading .*token budget/i.test(reason);
+  const tokenOver = frozen && (runTokenOver || rootTokenFailure || (budget === 0 && low.includes('token')));
+  const wallOver = frozen && maxWall > 0 && wallElapsed > maxWall;
+  return {
+    frozen, reason, used, budget, maxWall, wallElapsed,
+    tokenOver,
+    wallOver,
+  };
+}
+
 function openAddTokensModal(run, onDone) {
   const used = Number(run.tokens_used) || 0;
   const budget = Number(run.token_budget) || 0;
   const tokenFailure = runStoppedOnTokenBudget(run);
+  const freeze = runFreezeLimits(run);
+  const frozen = freeze.frozen;
+  const freezeReason = freeze.reason;
+  const wallAlsoOver = freeze.wallOver;
+  const paused = run.status === 'paused';
+  const frozenPaused = frozen && paused;
   const isAutonomous = run.kind === 'autonomous';
   const M = 1000000;
   const MAX_TOKENS = 1000000000; // one grant; matches the server's MAX_TOKEN_GRANT
@@ -5818,7 +5904,11 @@ function openAddTokensModal(run, onDone) {
     title: 'Add tokens to this run',
     subtitle: tokenFailure
       ? `Run ${shortId(run.id, 18)} stopped on its token budget. Adding tokens resumes it with a fresh planner — existing goals, facts, intents, findings and assets are kept.`
-      : `Top up the token budget of run ${shortId(run.id, 18)}. ${isAutonomous ? 'The grant applies immediately to the running planner and to the run-level budget; agents in the run that failed only on their token budget are topped up and resumed.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}`,
+      : frozen
+        ? (frozenPaused
+          ? `Run ${shortId(run.id, 18)} is frozen${freezeReason ? ` (${freezeReason})` : ''} and paused by the operator. Adding tokens raises the run/agent-tree budget and tops up token-limited agents, but does not resume agents while the run is paused; press Resume to unfreeze and resume the same planner and subagents automatically once every overrun is clear${wallAlsoOver ? ' — the wall clock is also exhausted, so Extend wall clock is needed too' : ''}. No fresh planner is needed.`
+          : `Run ${shortId(run.id, 18)} is frozen${freezeReason ? ` (${freezeReason})` : ''}. Adding tokens raises the run/agent-tree budget; the same planner and subagents unfreeze and resume automatically once every overrun is clear${wallAlsoOver ? ' — the wall clock is also exhausted, so Extend wall clock is needed too' : ''}. No fresh planner or manual Resume is needed.`)
+      : `Top up the token budget of run ${shortId(run.id, 18)}. ${isAutonomous ? (paused ? 'The grant applies immediately to the planner and to the run-level budget; agents in the run that failed only on their token budget are topped up, but their resume is deferred until you press Resume.' : 'The grant applies immediately to the running planner and to the run-level budget; agents in the run that failed only on their token budget are topped up and resumed.') : 'Vector runs have no agent tree, so only the run-level budget changes.'}`,
     size: 'md',
     body: `<form id="tokens-form" class="stack-sm" novalidate>
       <div class="token-grant-summary">
@@ -5836,11 +5926,12 @@ function openAddTokensModal(run, onDone) {
       <div class="field">
         <label class="field-label" for="token-amount">Enter amount <span class="field-optional">millions of tokens</span></label>
         <div class="token-amount-wrap"><input class="input" id="token-amount" type="number" min="0.01" step="0.5" value="${selected}" inputmode="decimal" autocomplete="off" aria-describedby="token-amount-hint"><span class="token-amount-suffix" aria-hidden="true">M</span></div>
-        <p class="hint" id="token-amount-hint">Pick a preset or type an amount in millions (e.g. 7.5 = 7,500,000 tokens; minimum 0.01M = 10,000). ${isAutonomous ? 'Autonomous runs: the grant extends the agent-tree token budget (the planner and the workers it spawns) and resumes agents that failed only on their token budget.' : 'Vector runs have no agent tree, so only the run-level budget changes.'}</p>
+        <p class="hint" id="token-amount-hint">Pick a preset or type an amount in millions (e.g. 7.5 = 7,500,000 tokens; minimum 0.01M = 10,000). ${isAutonomous ? `Autonomous runs: the grant extends the agent-tree token budget (the planner and the workers it spawns); agents that failed only on their token budget are topped up${paused ? ' (resume is deferred while the run is paused)' : ' and resumed in place'}.${frozen ? (frozenPaused ? ' The run is also paused by the operator — this grant tops up budgets and token-limited agents, but Resume is required to unfreeze and resume the same planner/subagents automatically once every overrun (token and, if exhausted, wall clock) is cleared.' : ' A frozen run unfreezes and resumes the same planner/subagents automatically once every overrun (token and, if exhausted, wall clock) is cleared.') : (paused ? ' Press Resume to continue the topped-up agents.' : '')}` : 'Vector runs have no agent tree, so only the run-level budget changes.'}</p>
       </div>
+      ${frozen && wallAlsoOver ? `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">Wall-clock budget is also exhausted</span>Adding tokens alone will not unfreeze this run — extend the wall clock too (Extend wall). ${frozenPaused ? 'The run stays paused and frozen until every overrun is cleared, then press Resume to unfreeze and resume the same agents.' : 'The run stays frozen until every overrun is cleared.'}</div></div>` : ''}
       <div id="tokens-error" hidden></div>
     </form>`,
-    footer: `<span class="foot-note">${icon('info')} ${tokenFailure ? 'The run will be resumed automatically.' : 'The run keeps running; no restart needed.'}</span><button class="btn btn-secondary" type="button" data-tokens-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="tokens-form" id="tokens-submit">${icon('plus')} Add tokens</button>`,
+    footer: `<span class="foot-note">${icon('info')} ${tokenFailure ? 'The run will be resumed automatically.' : frozen ? (frozenPaused ? (wallAlsoOver ? 'The run stays paused; extend the wall clock too, then press Resume to unfreeze and resume the same agents.' : 'The run stays paused; press Resume to unfreeze and resume the same agents automatically.') : (wallAlsoOver ? 'The run stays frozen until the wall clock is extended too.' : 'The frozen run unfreezes and resumes the same agents automatically.')) : (paused ? 'The run is paused; press Resume to continue the topped-up agents.' : 'The run keeps running; no restart needed.')}</span><button class="btn btn-secondary" type="button" data-tokens-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="tokens-form" id="tokens-submit">${icon('plus')} Add tokens</button>`,
     initialFocus: '#token-amount',
     onMount: (m) => {
       const input = m.el.querySelector('#token-amount');
@@ -5898,11 +5989,26 @@ function openAddTokensModal(run, onDone) {
         await withBusy(submit, 'Adding tokens…', async () => {
           try {
             const res = await api.post(`/api/runs/${enc(run.id)}/tokens`, { tokens: p.tokens });
+            const warnings = safeArray(res && res.warnings);
+            const msg = String((res && res.message) || '');
+            const resumed = !!(res && res.resumed);
+            const frozenBefore = !!(res && res.frozen_before);
+            const pausedNow = !!(res && res.paused);
+            // Explicit server fields only: `warnings` can be non-empty for unrelated reasons (e.g.
+            // a paused grant's deferred agents) and must not claim the run stays frozen.
+            const staysFrozen = !!(res && res.stays_frozen === true);
+            let title = 'Tokens added';
+            let type = 'success';
+            if (resumed) title = 'Tokens added — run resumed';
+            else if (staysFrozen) { title = 'Tokens added — run stays frozen'; type = 'warning'; }
+            else if (frozenBefore && pausedNow) { title = 'Tokens added — Resume the run to unfreeze'; type = 'warning'; }
+            else if (frozenBefore) title = 'Tokens added — frozen run will resume';
+            else if (warnings.length) { title = 'Tokens added — warning'; type = 'warning'; }
             toast({
-              type: 'success',
-              title: res && res.resumed ? 'Tokens added — run resumed' : 'Tokens added',
-              message: (res && res.message) || '',
-              timeout: 6500,
+              type,
+              title,
+              message: msg,
+              timeout: type === 'warning' ? 9000 : 6500,
             });
             m.close();
             if (typeof onDone === 'function') onDone(res);
@@ -5931,6 +6037,12 @@ function openExtendWallModal(run, onDone) {
   const maxWall = Math.max(0, Math.floor(Number(run.max_wall_secs) || 0));
   const elapsed = wallElapsedSecs(run);
   const wallFailure = runStoppedOnWallClock(run);
+  const freeze = runFreezeLimits(run);
+  const frozen = freeze.frozen;
+  const freezeReason = freeze.reason;
+  const tokenAlsoOver = freeze.tokenOver;
+  const paused = run.status === 'paused';
+  const frozenPaused = frozen && paused;
   const presets = [1, 2, 4];
   let selected = 1; // hours
   // Same arithmetic as the server: a run that already overran its old cap gets the
@@ -5944,7 +6056,11 @@ function openExtendWallModal(run, onDone) {
     title: 'Extend wall clock',
     subtitle: wallFailure
       ? `Run ${shortId(run.id, 18)} stopped on its wall-clock budget. Extending resumes it with a fresh planner — existing goals, facts, intents, findings and assets are kept.`
-      : `Extend the wall-clock budget of run ${shortId(run.id, 18)}. The run keeps running; no restart needed.`,
+      : frozen
+        ? (frozenPaused
+          ? `Run ${shortId(run.id, 18)} is frozen${freezeReason ? ` (${freezeReason})` : ''} and paused by the operator. Extending the wall clock raises the budget, but does not resume agents while the run is paused; press Resume to unfreeze and resume the same planner and subagents automatically once every overrun is clear${tokenAlsoOver ? ' — the token budget is also exhausted, so Add tokens is needed too' : ''}. No fresh planner is needed.`
+          : `Run ${shortId(run.id, 18)} is frozen${freezeReason ? ` (${freezeReason})` : ''}. Extending the wall clock raises the budget; the same planner and subagents unfreeze and resume automatically once every overrun is clear${tokenAlsoOver ? ' — the token budget is also exhausted, so Add tokens is needed too' : ''}. No fresh planner or manual Resume is needed.`)
+      : `Extend the wall-clock budget of run ${shortId(run.id, 18)}. ${paused ? 'The run is paused; the larger budget applies when you press Resume.' : 'The run keeps running; no restart needed.'}`,
     size: 'md',
     body: `<form id="wall-form" class="stack-sm" novalidate>
       <div class="token-grant-summary wall-grant-summary">
@@ -5963,11 +6079,12 @@ function openExtendWallModal(run, onDone) {
       <div class="field">
         <label class="field-label" for="wall-hours">Enter extension <span class="field-optional">hours</span></label>
         <div class="token-amount-wrap"><input class="input" id="wall-hours" type="number" min="0.01" max="168" step="0.25" value="${selected}" inputmode="decimal" autocomplete="off" aria-describedby="wall-hours-hint wall-arith-hint"><span class="token-amount-suffix" aria-hidden="true">h</span></div>
-        <p class="hint" id="wall-hours-hint">Pick a preset or type an extension in hours (e.g. 1.5 = 1h 30m; up to 168 hours = 7 days, rounded to whole seconds). ${wallFailure ? 'The run resumes automatically with a fresh planner; existing goals, facts, intents, findings and assets are kept.' : 'The run keeps running; no restart needed.'}</p>
+        <p class="hint" id="wall-hours-hint">Pick a preset or type an extension in hours (e.g. 1.5 = 1h 30m; up to 168 hours = 7 days, rounded to whole seconds). ${wallFailure ? 'The run resumes automatically with a fresh planner; existing goals, facts, intents, findings and assets are kept.' : frozen ? `${frozenPaused ? 'The run is also paused by the operator — after this grant, press Resume to unfreeze and resume the same planner/subagents automatically once every overrun (wall clock and, if exhausted, token budget) is cleared' : 'The frozen run unfreezes and resumes the same planner/subagents automatically once every overrun (wall clock and, if exhausted, token budget) is cleared'}; existing goals, facts, intents, findings and assets are kept.${tokenAlsoOver ? ' The token budget is also exhausted — add tokens too.' : ''}` : (paused ? 'The run is paused; press Resume to continue with the larger wall budget.' : 'The run keeps running; no restart needed.')}</p>
       </div>
+      ${frozen && tokenAlsoOver ? `<div class="alert alert-warn">${icon('alert')}<div class="alert-body"><span class="alert-title">Token budget is also exhausted</span>Extending the wall alone will not unfreeze this run — add tokens too (Add tokens). ${frozenPaused ? 'The run stays paused and frozen until every overrun is cleared, then press Resume to unfreeze and resume the same agents.' : 'The run stays frozen until every overrun is cleared.'}</div></div>` : ''}
       <div id="wall-error" hidden></div>
     </form>`,
-    footer: `<span class="foot-note">${icon('info')} ${wallFailure ? 'The run will be resumed automatically.' : 'The run keeps running; no restart needed.'}</span><button class="btn btn-secondary" type="button" data-wall-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="wall-form" id="wall-submit">${icon('clock')} Extend wall clock</button>`,
+    footer: `<span class="foot-note">${icon('info')} ${wallFailure ? 'The run will be resumed automatically.' : frozen ? (frozenPaused ? (tokenAlsoOver ? 'The run stays paused; add tokens too, then press Resume to unfreeze and resume the same agents.' : 'The run stays paused; press Resume to unfreeze and resume the same agents automatically.') : (tokenAlsoOver ? 'The run stays frozen until tokens are added too.' : 'The frozen run unfreezes and resumes the same agents automatically.')) : (paused ? 'The run is paused; press Resume to continue.' : 'The run keeps running; no restart needed.')}</span><button class="btn btn-secondary" type="button" data-wall-cancel>Cancel</button><button class="btn btn-primary" type="submit" form="wall-form" id="wall-submit">${icon('clock')} Extend wall clock</button>`,
     initialFocus: '#wall-hours',
     onMount: (m) => {
       const input = m.el.querySelector('#wall-hours');
@@ -6042,11 +6159,24 @@ function openExtendWallModal(run, onDone) {
         await withBusy(submit, 'Extending…', async () => {
           try {
             const res = await api.post(`/api/runs/${enc(run.id)}/wall`, { seconds: p.seconds });
+            const warnings = safeArray(res && res.warnings);
+            const msg = String((res && res.message) || '');
+            const resumed = !!(res && res.resumed);
+            const frozenBefore = !!(res && res.frozen_before);
+            const pausedNow = !!(res && res.paused);
+            const staysFrozen = !!(res && res.stays_frozen === true);
+            let title = 'Wall clock extended';
+            let type = 'success';
+            if (resumed) title = 'Wall clock extended — run resumed';
+            else if (staysFrozen) { title = 'Wall clock extended — run stays frozen'; type = 'warning'; }
+            else if (frozenBefore && pausedNow) { title = 'Wall clock extended — Resume the run to unfreeze'; type = 'warning'; }
+            else if (frozenBefore) title = 'Wall clock extended — frozen run will resume';
+            else if (warnings.length) { title = 'Wall clock extended — warning'; type = 'warning'; }
             toast({
-              type: 'success',
-              title: res && res.resumed ? 'Wall clock extended — run resumed' : 'Wall clock extended',
-              message: (res && res.message) || '',
-              timeout: 6500,
+              type,
+              title,
+              message: msg,
+              timeout: type === 'warning' ? 9000 : 6500,
             });
             m.close();
             if (typeof onDone === 'function') onDone(res);
@@ -6772,31 +6902,52 @@ async function pageRunDetail(view, token, runId) {
       ? (run.status === 'completed' ? 100 : (total ? Math.round((done / total) * 100) : (maxSteps ? Math.round((steps / maxSteps) * 100) : 0)))
       : Math.max(total ? Math.round((done / total) * 100) : 0, maxSteps ? Math.round((steps / maxSteps) * 100) : 0);
     pct = Math.max(3, Math.min(100, pct));
-    const statusText = run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
-    const btns = [];
-    if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer" title="Write a steering message below the transcript">${icon('spark')} Steer</button>`);
-    // "Add tokens": available on active runs, and on a failed run that stopped on its token
-    // budget (it is resumed with a fresh planner carrying the grant).
-    const canAddTokens = ['queued', 'planning', 'running', 'paused'].includes(run.status)
-      || (runStoppedOnTokenBudget(run) && run.kind === 'autonomous');
-    if (canAddTokens) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="add-tokens" title="Add more tokens to this run">${icon('plus')} Add tokens</button>`);
-    // "Extend wall": available on active autonomous runs with a finite wall budget, and on
-    // a failed run that stopped on its wall-clock budget (it resumes with a fresh planner).
+    const frozen = runIsFrozen(run);
+    const freezeReason = runFreezeReason(run) || 'budget/wall budget exhausted';
     const maxWallSecs = Math.max(0, Math.floor(Number(run.max_wall_secs) || 0));
     const wallElapsed = wallUsedSecs(run);
     const wallFailure = runStoppedOnWallClock(run);
+    const statusText = frozen
+      ? (run.status === 'paused'
+        ? `paused — frozen: ${freezeReason}; add tokens / extend wall, then Resume to continue`
+        : `frozen — ${freezeReason}; add tokens / extend wall to resume automatically`)
+      : run.status === 'queued' ? 'waiting for planner' : run.status === 'planning' ? 'planner mapping goal to intents' : run.status === 'running' ? 'workers executing intents' : run.status === 'paused' ? 'paused — resume to continue' : run.status === 'completed' ? `finished ${timeAgo(run.finished_at)}` : run.status === 'failed' ? `failed ${timeAgo(run.finished_at)}` : `cancelled ${timeAgo(run.finished_at)}`;
+    const btns = [];
+    if (run.kind === 'autonomous' && !local.terminal) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="steer" title="Write a steering message below the transcript">${icon('spark')} Steer</button>`);
+    // "Add tokens": available on active runs, on a frozen run, and on a legacy failed run that
+    // stopped on its token budget (it is resumed with a fresh planner carrying the grant).
+    const canAddTokens = ['queued', 'planning', 'running', 'paused'].includes(run.status)
+      || (runStoppedOnTokenBudget(run) && run.kind === 'autonomous') || frozen;
+    if (canAddTokens) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="add-tokens" title="Add more tokens to this run">${icon('plus')} Add tokens</button>`);
+    // "Extend wall": available on active/frozen autonomous runs with a finite wall budget, and
+    // on a legacy failed run that stopped on its wall-clock budget (resumes with a fresh planner).
     const canExtendWall = run.kind === 'autonomous' && maxWallSecs > 0
-      && (wallFailure || ['queued', 'planning', 'running', 'paused'].includes(run.status));
+      && (wallFailure || ['queued', 'planning', 'running', 'paused'].includes(run.status) || frozen);
     if (canExtendWall) btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="extend-wall" title="Extend the wall-clock budget of this run">${icon('clock')} Extend wall</button>`);
-    if (['queued', 'planning', 'running'].includes(run.status)) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
+    // A frozen run is already paused at the agent level; hide Pause (paused+frozen still shows
+    // Resume so the operator can clear the pause and let the auto-unfreeze run).
+    if (['queued', 'planning', 'running'].includes(run.status) && !frozen) btns.push(`<button class="btn btn-sm btn-amber-ghost" type="button" data-run-action="pause">${icon('pause')} Pause</button>`);
     if (run.status === 'paused') btns.push(`<button class="btn btn-sm btn-green-ghost" type="button" data-run-action="resume">${icon('play')} Resume</button>`);
     if (!local.terminal) btns.push(`<button class="btn btn-sm btn-danger-ghost" type="button" data-run-action="cancel">${icon('stop')} Cancel</button>`);
     btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="fork">${icon('branch')} Fork</button>`);
     btns.push(`<button class="btn btn-sm btn-secondary" type="button" data-run-action="report">${icon('file')} Report</button>`);
     const vCount = safeArray(run.vector_ids).length;
+    const frozenBanner = frozen ? `<div class="alert alert-warn run-note run-frozen-note" data-run-frozen>
+      ${icon('pause')}<div class="alert-body">
+        <span class="alert-title">Run frozen</span>
+        <div class="run-frozen-reason" data-run-freeze-reason>${esc(freezeReason)}${run.frozen_at ? ` <span class="muted">· frozen ${esc(timeAgo(run.frozen_at))}</span>` : ''}</div>
+        <div class="run-frozen-text">${run.status === 'paused'
+          ? 'Agents are paused (not cancelled) and the run is also paused by the operator. Add tokens / extend the wall clock, then Resume — the same planner and subagents resume automatically once the budget/wall is green again.'
+          : 'Agents are paused (not cancelled). The same planner and subagents resume automatically once every budget/wall overrun is cleared — no fresh planner and no manual Resume is needed.'}</div>
+        <div class="run-note-actions">
+          ${canAddTokens ? `<button class="btn btn-xs btn-primary" type="button" data-run-action="add-tokens" title="Add tokens to this run">${icon('plus')} Add tokens</button>` : ''}
+          ${canExtendWall ? `<button class="btn btn-xs btn-secondary" type="button" data-run-action="extend-wall" title="Extend this run's wall-clock budget">${icon('clock')} Extend wall clock</button>` : ''}
+        </div>
+      </div>
+    </div>` : '';
     el.innerHTML = `<div class="run-head-top">
       <div class="run-head-main">
-        <div class="run-eyebrow"><span class="kicker" style="margin:0">${run.kind === 'autonomous' ? 'Autonomous run' : 'Agent run'}</span> ${runStatusPill(run.status)} ${run.kind === 'autonomous' ? pill('subagent-net', 'cyan', { iconName: 'cpu' }) : ''} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
+        <div class="run-eyebrow"><span class="kicker" style="margin:0">${run.kind === 'autonomous' ? 'Autonomous run' : 'Agent run'}</span> ${runStatusPill(run.status)}${frozen ? ` ${runFrozenPill(run)}` : ''} ${run.kind === 'autonomous' ? pill('subagent-net', 'cyan', { iconName: 'cpu' }) : ''} ${run.parent_run_id ? `<a class="pill violet" href="#/runs/${enc(run.parent_run_id)}" title="Forked from ${esc(run.parent_run_id)}">${icon('branch')} fork of ${esc(shortId(run.parent_run_id, 10))}</a>` : ''} <span class="mono dim" style="font-size:9px">${esc(run.id)}</span></div>
         <h1 class="run-goal">${esc(run.goal || 'Untitled run')}</h1>
         <div class="run-tags">${pill('planner: ' + plannerLabel(run.planner), 'violet', { iconName: 'cpu' })} ${run.model ? pill(run.model, 'gray', { iconName: 'spark' }) : ''} ${pill('autonomy: ' + autonomyLabel(run.autonomy), 'amber', { iconName: 'lock' })} ${pill('workers: ' + (Number(run.worker_count) === 0 ? 'unlimited' : (Number(run.worker_count) || 1)), 'cyan', { iconName: 'activity' })} ${run.kind === 'autonomous' ? pill('worker budgets: ' + (run.worker_budget_unbounded === false ? 'bounded (½ planner share)' : 'unbounded'), run.worker_budget_unbounded === false ? 'amber' : 'green', { iconName: 'sliders' }) : ''} ${vCount ? pill(`${vCount} selected vector${vCount === 1 ? '' : 's'}`, 'gray', { iconName: 'crosshair' }) : ''}</div>
       </div>
@@ -6810,6 +6961,7 @@ async function pageRunDetail(view, token, runId) {
       <div class="run-target">${run.target_testnet_id ? (() => { const tn = testnetClusterRef(local.testnets, run.target_testnet_id); return `<a class="target-chip" href="#/testnet" title="Target testnet cluster: ${esc(tn.title)}">${icon('network')} ${esc(tn.chip)}</a>`; })() : `<span class="target-chip" title="No explicit target — the first running testnet cluster is used automatically">${icon('network')} auto testnet cluster</span>`}${run.target_instance_id ? `<span class="target-chip" title="Target instance ${esc(run.target_instance_id)}">${icon('box')} ${esc(shortId(run.target_instance_id, 14))}</span>` : ''}<span class="target-chip" title="${esc(fmtDateTime(run.created_at, true))}">${icon('clock')} started ${esc(timeAgo(run.started_at || run.created_at))}</span></div>
     </div>
     ${run.error ? `<div class="alert alert-error run-note">${icon('alert')}<div class="alert-body"><span class="alert-title">Run error</span>${esc(run.error)}${wallFailure && canExtendWall ? `<div class="run-note-actions"><button class="btn btn-xs btn-primary" type="button" data-run-action="extend-wall" title="Extend this run's wall-clock budget">${icon('clock')} Extend wall clock</button></div>` : ''}</div></div>` : ''}
+    ${frozenBanner}
     ${run.summary ? `<div class="run-summary"><b>Run summary</b>${esc(run.summary)}</div>` : ''}`;
   }
 
@@ -7800,8 +7952,12 @@ async function pageRunDetail(view, token, runId) {
     await withBusy(btn, label, async () => {
       try {
         const res = await api.postNoBody(`/api/runs/${enc(runId)}/${action}`);
+        const msg = String((res && res.message) || '');
         const titles = { pause: 'Pause requested', resume: 'Run resumed', cancel: 'Run cancelled' };
-        toast({ type: action === 'resume' ? 'success' : 'info', title: titles[action] || 'Run updated', message: (res && res.message) || (res && res.status) || '' });
+        let title = titles[action] || 'Run updated';
+        let type = action === 'resume' ? 'success' : 'info';
+        if (action === 'resume' && /remains frozen/i.test(msg)) { title = 'Resume requested — run stays frozen'; type = 'warning'; }
+        toast({ type, title, message: msg || (res && res.status) || '' });
         await refresh();
         refreshShell();
       } catch (err) {

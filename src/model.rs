@@ -802,6 +802,20 @@ pub struct Run {
     /// planner spawned after a resume; consumed by the supervisor. 0 = none. Not a cap.
     #[serde(default)]
     pub token_grant_pending: u64,
+    /// True while the supervisor has frozen the agent tree because a run-level token or
+    /// wall-clock limit is exceeded (or a leading goals/planner agent exhausted its own token
+    /// budget). Frozen is pause-like but automatic: live agents are paused (not cancelled),
+    /// the same tree/state is kept, and the supervisor resumes it automatically as soon as
+    /// the overrun is cleared (operator Add tokens / Extend wall clock).
+    #[serde(default)]
+    pub frozen: bool,
+    /// Why the run is currently frozen (e.g. `token budget exhausted (120 > 50)`,
+    /// `wall-clock budget exhausted (2s > 1s)`, or multiple reasons joined with `; `).
+    #[serde(default)]
+    pub freeze_reason: Option<String>,
+    /// RFC3339 timestamp when the current freeze started.
+    #[serde(default)]
+    pub frozen_at: Option<String>,
 }
 
 /// A goal/subgoal of an autonomous run (ArTeX-style goals → intents → facts/findings).

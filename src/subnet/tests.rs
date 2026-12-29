@@ -644,12 +644,14 @@ async fn mock_llm_handler(AxState(cfg): AxState<Arc<MockLlm>>, Json(body): Json<
         .and_then(|m| m.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if cfg.goals_only.load(Ordering::SeqCst) && !system.contains("goals agent") {
+    if cfg.goals_only.load(Ordering::SeqCst) && !system.contains("You are the **goals agent**") {
         return sse_text(0, "Planner holding: decomposition phase (real-bridge test).").into_response();
     }
-    let role = if system.contains("goals agent") {
+    // Match the agent's own self-description, not any mention of another role in its prompt
+    // (the planner prompt legitimately mentions the goals agent and `max_rounds` wrap-up).
+    let role = if system.contains("You are the **goals agent**") {
         "goals"
-    } else if system.contains("planner agent") {
+    } else if system.contains("You are the **planner agent**") {
         "planner"
     } else if system.contains("worker agent") {
         "worker"
@@ -1592,6 +1594,116 @@ fn autonomous_request(goal: &str) -> CreateRunRequest {
         allow_nix: Some(false),
         network_default: Some("lab+web".into()),
         ..Default::default()
+    }
+}
+
+/// Poll until the supervisor marks the run frozen (budget/wall overrun). Panics if the run
+/// finishes/fails instead: budget pressure must freeze the tree, never fail/cancel it.
+async fn wait_for_frozen(state: &Arc<AppState>, run_id: &str, timeout: Duration) -> Run {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let cur = state.db.get_run(run_id).unwrap().unwrap();
+        if cur.frozen {
+            return cur;
+        }
+        assert!(
+            !cur.status.is_terminal(),
+            "run terminated instead of freezing: status={:?} error={:?} summary={:?}",
+            cur.status,
+            cur.error,
+            cur.summary
+        );
+        assert!(Instant::now() < deadline, "run never froze: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll the hub until every live (non-terminal) agent of the run is paused (freeze mode).
+async fn wait_for_paused_agents(
+    hub: &crate::subnet::client::HubClient,
+    run_id: &str,
+    timeout: Duration,
+) -> Vec<AgentSummary> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let agents: Vec<AgentSummary> = hub
+            .list_agents()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.tenant.as_deref() == Some(run_id))
+            .collect();
+        let live: Vec<&AgentSummary> = agents.iter().filter(|a| !a.is_terminal()).collect();
+        if !agents.is_empty() && live.iter().all(|a| a.pause.is_some()) {
+            return agents;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agents were not frozen/paused: {:?}",
+            agents
+                .iter()
+                .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone(), a.error.clone()))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Approve pending approvals until the run finishes; returns the terminal row, approval count,
+/// and whether the run was observed unfrozen before finishing.
+async fn wait_for_run_completion_approving(
+    state: &Arc<AppState>,
+    run_id: &str,
+    timeout: Duration,
+) -> (Run, usize, bool) {
+    let deadline = Instant::now() + timeout;
+    let mut approved = 0usize;
+    let mut saw_unfrozen = false;
+    loop {
+        let approvals = state.db.list_approvals(run_id).unwrap();
+        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
+            let _ = supervisor::decide_approval(
+                state,
+                run_id,
+                &a.id,
+                true,
+                Some("approved by integration test"),
+            )
+            .await;
+            approved += 1;
+        }
+        let cur = state.db.get_run(run_id).unwrap().unwrap();
+        if !cur.frozen && !cur.status.is_terminal() {
+            saw_unfrozen = true;
+        }
+        if cur.status.is_terminal() {
+            return (cur, approved, saw_unfrozen);
+        }
+        if Instant::now() > deadline {
+            let agents = state.db.list_subnet_agents(run_id).unwrap_or_default();
+            let goals = state.db.list_goals(run_id).unwrap_or_default();
+            let intents = state.db.list_intents(run_id).unwrap_or_default();
+            let notes: Vec<String> = state
+                .db
+                .list_events(run_id, 0, 5000)
+                .unwrap_or_default()
+                .iter()
+                .filter(|e| e.kind == "note")
+                .map(|e| e.message.clone())
+                .collect();
+            let tail = sidecar::log_tail(&sidecar::log_path(state), 40);
+            panic!(
+                "run did not finish: status={:?} frozen={} reason={:?} error={:?} agents={:#?} goals={:#?} intents={:#?} notes={notes:?}\nlog tail:\n{tail}",
+                cur.status,
+                cur.frozen,
+                cur.freeze_reason,
+                cur.error,
+                agents,
+                goals,
+                intents
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -3275,407 +3387,122 @@ async fn grant_tokens_resumes_agents_that_failed_on_token_budget() {
 }
 
 #[tokio::test]
-async fn grant_tokens_resumes_a_token_budget_failed_run() {
+async fn token_budget_overrun_freezes_tree_and_grant_unfreezes_same_agents() {
     if !have_subnet() || !have_python3() {
         skip("subnet binary or python3 missing");
         return;
     }
     let _lock = integration_lock().await;
     std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
-    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
 
     let llm = start_mock_llm().await;
-    let (cfg, dir) = temp_config("grant-resume", &format!("{}/v1", llm.base_url));
+    let (cfg, dir) = temp_config("freeze-token", &format!("{}/v1", llm.base_url));
     let bind = cfg.bind.clone();
     let state = AppState::new(cfg).unwrap();
     let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
 
-    // 50 tokens: the goals agent's very first (120-token) model call exhausts the run-level cap.
+    // 50 tokens: the goals agent's first (120-token) model call overshoots the run-level cap.
     let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
     req.token_budget = Some(50);
     let run = crate::pipeline::create_run(&state, req).unwrap();
     crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
 
-    // Wait for the token-budget failure.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let failed = loop {
-        let cur = state.db.get_run(&run.id).unwrap().unwrap();
-        if cur.status.is_terminal() {
-            break cur;
-        }
-        assert!(Instant::now() < deadline, "run did not fail on its tiny token budget: {cur:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(failed.status, RunStatus::Failed, "error={:?}", failed.error);
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal(), "{frozen_run:?}");
     assert!(
-        failed.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("token budget"),
-        "unexpected failure: {:?}",
-        failed.error
+        matches!(frozen_run.status, RunStatus::Planning | RunStatus::Running),
+        "frozen run keeps an active status: {:?}",
+        frozen_run.status
     );
-    assert!(is_token_budget_failure(&failed));
-    assert_eq!(failed.token_budget, 50);
+    assert!(frozen_run.error.is_none(), "freeze must not set an error: {frozen_run:?}");
+    assert!(frozen_run.finished_at.is_none(), "freeze must not finish the run: {frozen_run:?}");
+    assert!(
+        frozen_run.freeze_reason.as_deref().unwrap_or("").contains("token budget"),
+        "freeze_reason={:?}",
+        frozen_run.freeze_reason
+    );
+    assert!(frozen_run.frozen_at.is_some());
 
-    // "Add tokens" -> the run is resumed with a fresh planner carrying the grant. The run
-    // overshot its 50-token cap (the goals agent spent ~240); the base is max(old cap, run row
-    // usage, hub usage) so the grant adds its full 5M of headroom beyond what was spent.
     let hub = sidecar::client(&state).await.unwrap();
-    let hub_used: u64 = hub
-        .list_agents()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
-        .map(|a| a.usage.total())
-        .sum();
-    assert!(hub_used > 50, "the tiny cap was overshot in the hub: {hub_used}");
-    let expected_budget = (failed.tokens_used as u64).max(50).max(hub_used) + 5_000_000;
-    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
-    assert_eq!(res["added"], 5_000_000);
-    assert_eq!(res["previous_token_budget"], 50);
-    assert_eq!(res["token_budget"], expected_budget, "{res}");
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
     assert!(
-        res["budget_remaining"].as_u64().unwrap() >= 5_000_000,
-        "the grant must leave at least its full 5M of headroom: {res}"
-    );
-    assert_eq!(res["resumed"], true, "{res}");
-    assert_eq!(res["pending_grant"], 5_000_000, "{res}");
-    assert_eq!(res["status"], "running", "{res}");
-    let row = state.db.get_run(&run.id).unwrap().unwrap();
-    assert_eq!(row.status, RunStatus::Running);
-    assert_eq!(row.token_budget as u64, expected_budget);
-    assert_eq!(row.token_grant_pending, 5_000_000);
-    assert!(row.error.is_none());
-    assert!(row.finished_at.is_none());
-    assert!(row.summary.as_deref().unwrap_or("").contains("resumed by operator token grant"));
-
-    // Let the resumed run finish; approve the allowlist ask like the full-loop test.
-    let mut approved = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let final_run = loop {
-        let approvals = state.db.list_approvals(&run.id).unwrap();
-        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
-            let _ = supervisor::decide_approval(
-                &state,
-                &run.id,
-                &a.id,
-                true,
-                Some("approved by integration test"),
-            )
-            .await;
-            approved += 1;
-        }
-        let cur = state.db.get_run(&run.id).unwrap().unwrap();
-        if cur.status.is_terminal() {
-            break cur;
-        }
-        if Instant::now() > deadline {
-            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
-            let goals = state.db.list_goals(&run.id).unwrap_or_default();
-            let intents = state.db.list_intents(&run.id).unwrap_or_default();
-            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
-            panic!(
-                "resumed run did not finish: status={:?} error={:?} pending={}\nagents={:#?}\ngoals={:#?}\nintents={:#?}\nlog tail:\n{tail}",
-                cur.status, cur.error, cur.token_grant_pending, agents, goals, intents
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        final_run.status,
-        RunStatus::Completed,
-        "error={:?} summary={:?}",
-        final_run.error,
-        final_run.summary
-    );
-    assert_eq!(final_run.token_grant_pending, 0, "pending grant was consumed");
-    assert!(final_run.tokens_used > 50, "usage went past the old cap: {}", final_run.tokens_used);
-    assert!(approved >= 1, "the resumed run reached the approval step");
-    // Intents left open by the cancelled attempt (if the first failure reached the worker
-    // phase) were closed on resume with a clear reason, so nothing stays "in progress".
-    let intents = state.db.list_intents(&run.id).unwrap();
-    assert!(
-        intents.iter().all(|i| !matches!(i.status, IntentStatus::Pending | IntentStatus::Running)),
-        "stale open intents survived the resume: {:?}",
-        intents.iter().map(|i| (i.id.clone(), i.status, i.title.clone())).collect::<Vec<_>>()
-    );
-    let stale: Vec<_> = intents
-        .iter()
-        .filter(|i| i.error.as_deref().unwrap_or("").contains("run resumed by operator token grant"))
-        .collect();
-    for i in &stale {
-        assert!(i.finished_at.is_some(), "stale intent must be finished: {i:?}");
-        assert!(i.error.as_deref().unwrap_or("").contains("re-plan if still needed"), "{i:?}");
-    }
-
-    // The fresh planner (8M default) received the +5M grant; the old agents were not resurrected.
-    let hub = sidecar::client(&state).await.unwrap();
-    let agents = hub.list_agents().await.unwrap();
-    let planners: Vec<&AgentSummary> = agents
-        .iter()
-        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
-        .collect();
-    assert!(
-        planners.iter().any(|p| p.budget["max_tokens"] == 13_000_000),
-        "fresh planner should have 8M + 5M: {:?}",
-        planners.iter().map(|p| (p.id.clone(), p.budget.clone(), p.phase.clone())).collect::<Vec<_>>()
-    );
-    let findings = state.db.list_findings_for_run(&run.id).unwrap();
-    assert!(
-        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
-        "the resumed run confirmed its oracle finding"
-    );
-
-    llm.handle.abort();
-    wb.abort();
-    stop(&state).await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn grant_wall_resumes_a_wall_clock_failed_run() {
-    if !have_subnet() || !have_python3() {
-        skip("subnet binary or python3 missing");
-        return;
-    }
-    let _lock = integration_lock().await;
-    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
-    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
-
-    let llm = start_mock_llm().await;
-    let (cfg, dir) = temp_config("grant-wall", &format!("{}/v1", llm.base_url));
-    let bind = cfg.bind.clone();
-    let state = AppState::new(cfg).unwrap();
-    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
-
-    // 1s wall clock: the supervisor hits the wall-clock limit almost immediately and fails the
-    // run (token budget is generous, so the wall clock is the only limit).
-    let req = autonomous_request("Confirm the target contract is exploitable and map its state");
-    let run = crate::pipeline::create_run(&state, req).unwrap();
-    // `create_run` clamps requested walls to >= 30s; lower the row to 1s before starting so the
-    // test hits the wall-clock limit almost immediately.
-    state.update_run(&run.id, |r| r.max_wall_secs = 1).unwrap();
-    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
-
-    // Wait for the wall-clock failure.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let failed = loop {
-        let cur = state.db.get_run(&run.id).unwrap().unwrap();
-        if cur.status.is_terminal() {
-            break cur;
-        }
-        assert!(Instant::now() < deadline, "run did not hit its wall-clock limit: {cur:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(failed.status, RunStatus::Failed, "error={:?}", failed.error);
-    assert!(
-        failed.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("wall-clock"),
-        "unexpected failure: {:?}",
-        failed.error
-    );
-    assert!(is_wall_clock_failure(&failed));
-    assert!(!is_token_budget_failure(&failed));
-    assert_eq!(failed.max_wall_secs, 1);
-    assert!(run_wall_elapsed_secs(&failed) >= 1);
-
-    // "Extend wall clock" +1h: resumed with a fresh planner; the new cap is
-    // max(old cap 1s, elapsed at request time) + 3600 = full 1h of headroom from now.
-    let res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
-    assert_eq!(res["ok"], true, "{res}");
-    assert_eq!(res["added_secs"], 3_600, "{res}");
-    assert_eq!(res["previous_max_wall_secs"], 1, "{res}");
-    assert_eq!(res["resumed"], true, "{res}");
-    assert_eq!(res["status"], "running", "{res}");
-    let new_max = res["max_wall_secs"].as_u64().unwrap();
-    let elapsed_at_grant = res["elapsed_secs"].as_u64().unwrap();
-    assert!(new_max >= 3_601, "new_max={new_max}");
-    assert!(new_max >= elapsed_at_grant + 3_590, "new_max={new_max} elapsed={elapsed_at_grant}");
-    assert!(
-        new_max <= elapsed_at_grant + 3_610,
-        "max_wall_secs {new_max} should be elapsed+3600 (elapsed={elapsed_at_grant})"
-    );
-    let remaining = res["wall_remaining_secs"].as_u64().unwrap();
-    assert!((3_590..=3_600).contains(&remaining), "remaining={remaining}");
-    assert!(res["message"].as_str().unwrap().contains("extended wall clock by 1h"), "{res}");
-    let row = state.db.get_run(&run.id).unwrap().unwrap();
-    assert_eq!(row.status, RunStatus::Running);
-    assert_eq!(row.max_wall_secs, new_max);
-    assert!(row.error.is_none());
-    assert!(row.finished_at.is_none());
-    assert!(
-        row.summary
-            .as_deref()
-            .unwrap_or("")
-            .contains("resumed by operator wall-clock extension (+1h)"),
-        "summary={:?}",
-        row.summary
-    );
-    // The original start is kept: the extension is new headroom from now, not a fresh window.
-    assert_eq!(row.started_at.as_deref(), failed.started_at.as_deref());
-
-    // Let the resumed run finish; approve the allowlist ask like the full-loop test.
-    let mut approved = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let final_run = loop {
-        let approvals = state.db.list_approvals(&run.id).unwrap();
-        for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
-            let _ = supervisor::decide_approval(
-                &state,
-                &run.id,
-                &a.id,
-                true,
-                Some("approved by integration test"),
-            )
-            .await;
-            approved += 1;
-        }
-        let cur = state.db.get_run(&run.id).unwrap().unwrap();
-        if cur.status.is_terminal() {
-            break cur;
-        }
-        if Instant::now() > deadline {
-            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
-            let goals = state.db.list_goals(&run.id).unwrap_or_default();
-            let intents = state.db.list_intents(&run.id).unwrap_or_default();
-            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
-            panic!(
-                "resumed run did not finish: status={:?} error={:?} max_wall={}\nagents={:#?}\ngoals={:#?}\nintents={:#?}\nlog tail:\n{tail}",
-                cur.status, cur.error, cur.max_wall_secs, agents, goals, intents
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        final_run.status,
-        RunStatus::Completed,
-        "error={:?} summary={:?}",
-        final_run.error,
-        final_run.summary
-    );
-    assert_eq!(final_run.max_wall_secs, new_max, "wall budget must not change on its own");
-    assert!(approved >= 1, "the resumed run reached the approval step");
-    // Intents left open by the wall-stopped attempt were closed on resume with a clear reason.
-    let intents = state.db.list_intents(&run.id).unwrap();
-    assert!(
-        intents
+        frozen_agents.iter().all(|a| a.phase != "failed" && a.phase != "cancelled"),
+        "freeze must pause agents, not fail/cancel them: {:?}",
+        frozen_agents
             .iter()
-            .all(|i| !matches!(i.status, IntentStatus::Pending | IntentStatus::Running)),
-        "stale open intents survived the resume: {:?}",
-        intents
-            .iter()
-            .map(|i| (i.id.clone(), i.status, i.title.clone()))
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone(), a.error.clone()))
             .collect::<Vec<_>>()
     );
-    for i in intents
-        .iter()
-        .filter(|i| i.error.as_deref().unwrap_or("").contains("run resumed by operator wall-clock extension"))
-    {
-        assert!(i.finished_at.is_some(), "stale intent must be finished: {i:?}");
-        assert!(i.error.as_deref().unwrap_or("").contains("re-plan if still needed"), "{i:?}");
-    }
-    // A fresh planner was spawned after the resume (the old one was cancelled by the wall failure).
-    let hub = sidecar::client(&state).await.unwrap();
-    let agents = hub.list_agents().await.unwrap();
-    let planners = agents
-        .iter()
-        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
-        .count();
-    assert!(planners >= 2, "expected a fresh planner after the wall-clock resume, found {planners}");
-    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    let live: Vec<&AgentSummary> = frozen_agents.iter().filter(|a| !a.is_terminal()).collect();
+    assert!(!live.is_empty(), "expected at least one paused live agent: {frozen_agents:#?}");
     assert!(
-        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
-        "the resumed run confirmed its oracle finding"
+        live.iter().all(|a| a.pause.as_deref() == Some("quick")),
+        "freeze uses quick pause: {:?}",
+        live.iter().map(|a| (&a.id, &a.pause)).collect::<Vec<_>>()
+    );
+    let planner_before: Vec<String> = frozen_agents
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    let goals_before: Vec<String> = frozen_agents
+        .iter()
+        .filter(|a| a.role() == "goals")
+        .map(|a| a.id.clone())
+        .collect();
+    let open_intents_before: Vec<Intent> = state
+        .db
+        .list_intents(&run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|i| matches!(i.status, IntentStatus::Pending | IntentStatus::Running))
+        .collect();
+
+    // Without a grant the run stays frozen (not failed/cancelled) and paused.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(still.frozen && !still.status.is_terminal(), "frozen run must wait for a grant: {still:?}");
+    let still_agents = hub.list_agents().await.unwrap();
+    assert!(
+        still_agents
+            .iter()
+            .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && !a.is_terminal())
+            .all(|a| a.pause.is_some()),
+        "agents stay paused while frozen"
     );
 
-    llm.handle.abort();
-    wb.abort();
-    stop(&state).await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    // "Add tokens" clears the overrun; the same agents resume automatically (no fresh planner,
+    // no manual resume, no closed intents).
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "a frozen run is not revived with a fresh planner: {res}");
+    assert!(
+        res["message"].as_str().unwrap_or("").contains("resume automatically"),
+        "message={:?}",
+        res["message"]
+    );
 
-#[tokio::test]
-async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
-    if !have_subnet() || !have_python3() {
-        skip("subnet binary or python3 missing");
-        return;
-    }
-    let _lock = integration_lock().await;
-    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
-    // Long enough to observe the wrap-up request and top up before the supervisor gives up.
-    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "5000");
-
-    let llm = start_mock_llm().await;
-    llm.slow.store(true, Ordering::SeqCst); // 250 ms per model call: a grace window to land the grant
-    let (cfg, dir) = temp_config("grant-wrapup", &format!("{}/v1", llm.base_url));
-    let bind = cfg.bind.clone();
-    let state = AppState::new(cfg).unwrap();
-    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    sidecar::start_with_options(&state, test_hcl_options(&state)).await.expect("sidecar start");
-
-    // 400 tokens: goals use 360; the planner's first 120-token call overruns and starts wrap-up.
-    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
-    req.token_budget = Some(400);
-    let run = crate::pipeline::create_run(&state, req).unwrap();
-    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
-
-    // Wait until the supervisor asks the planner to wrap up because of the token budget.
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
-        if let Some(ev) = evs
-            .iter()
-            .find(|e| e.kind == "note" && e.message.starts_with("wrap-up requested:") && e.message.to_ascii_lowercase().contains("token budget"))
-        {
-            assert!(ev.message.contains("token budget exhausted"), "{}", ev.message);
-            break;
-        }
-        let cur = state.db.get_run(&run.id).unwrap().unwrap();
-        assert!(
-            !cur.status.is_terminal(),
-            "run finished before wrap-up could be topped up: {:?} {:?}",
-            cur.status,
-            cur.error
-        );
-        assert!(Instant::now() < deadline, "no wrap-up request observed: {:?}", cur);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // Top up while wrap-up is in its grace window: the overrun is gone, so wrap-up is cancelled
-    // and the run keeps going on the same planner (no resume needed).
-    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
-    assert_eq!(res["resumed"], false, "{res}");
-    assert_eq!(res["previous_token_budget"], 400, "{res}");
-    // Headroom semantics: new budget = max(old cap, usage) + 5M. Wrap-up started at 480 used
-    // (the old cap was 400), so the grant never gets eaten by the overshoot and the full 5M is
-    // new headroom (the hub usage can tick up a little while the grant is applied).
-    let new_budget = res["token_budget"].as_u64().unwrap();
-    assert!(new_budget >= 5_000_480, "grant must start from the overrun usage: {res}");
-    assert!(new_budget <= 5_010_000, "unexpected new budget: {res}");
-    let remaining = res["budget_remaining"].as_u64().unwrap();
-    assert!(remaining >= 4_900_000 && remaining <= 5_100_000, "remaining should be ~5M: {res}");
-    assert_eq!(res["agent_grant"]["budget_before"], 8_000_000, "{res}");
-    assert_eq!(res["agent_grant"]["budget_after"], 13_000_000, "{res}");
-    assert_eq!(res["pending_grant"], 0, "{res}");
-
-    // Let it finish; approve the allowlist ask like the full-loop test.
-    let mut approved = 0usize;
+    let mut saw_unfrozen_before_completion = false;
     let deadline = Instant::now() + Duration::from_secs(120);
     let final_run = loop {
         let approvals = state.db.list_approvals(&run.id).unwrap();
         for a in approvals.iter().filter(|a| a.status == ApprovalStatus::Pending) {
             let _ = supervisor::decide_approval(&state, &run.id, &a.id, true, Some("approved by integration test")).await;
-            approved += 1;
         }
         let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if !cur.frozen && !cur.status.is_terminal() {
+            saw_unfrozen_before_completion = true;
+        }
         if cur.status.is_terminal() {
             break cur;
         }
         if Instant::now() > deadline {
-            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
+            let agents = state.db.list_subnet_agents(&run.id).unwrap_or_default();
             let evs: Vec<String> = state
                 .db
                 .list_events(&run.id, 0, 5000)
@@ -3684,13 +3511,18 @@ async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
                 .filter(|e| e.kind == "note")
                 .map(|e| e.message.clone())
                 .collect();
+            let tail = sidecar::log_tail(&sidecar::log_path(&state), 40);
             panic!(
-                "topped-up run did not finish: status={:?} error={:?} notes={evs:?}\nlog tail:\n{tail}",
-                cur.status, cur.error
+                "frozen run did not finish after grant: frozen={} reason={:?} status={:?} error={:?} agents={agents:#?} notes={evs:?}\nlog tail:\n{tail}",
+                cur.frozen, cur.freeze_reason, cur.status, cur.error
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    assert!(
+        saw_unfrozen_before_completion,
+        "run must visibly unfreeze before completing: {final_run:?}"
+    );
     assert_eq!(
         final_run.status,
         RunStatus::Completed,
@@ -3698,21 +3530,73 @@ async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
         final_run.error,
         final_run.summary
     );
+    assert!(!final_run.frozen);
+    assert!(final_run.freeze_reason.is_none() && final_run.frozen_at.is_none());
+    assert!(final_run.tokens_used > 50, "usage went past the old cap: {}", final_run.tokens_used);
+
+    // The same tree continued: no agent was cancelled/failed, the existing goals/planner ids
+    // were kept, and at most one planner exists.
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
     assert!(
-        final_run.tokens_used > 400,
-        "run used tokens beyond the old cap: {}",
-        final_run.tokens_used
+        agents_after.iter().all(|a| a.phase != "cancelled"),
+        "no agent may be cancelled by the freeze/unfreeze: {:?}",
+        agents_after
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone()))
+            .collect::<Vec<_>>()
     );
-    assert!(approved >= 1, "the topped-up run reached the approval step");
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    if planner_before.is_empty() {
+        assert_eq!(planners_after.len(), 1, "one planner spawned after goals unfroze: {planners_after:?}");
+    } else {
+        assert_eq!(planners_after, planner_before, "the same planner resumed after unfreeze");
+    }
+    for gid in &goals_before {
+        assert!(
+            agents_after.iter().any(|a| &a.id == gid),
+            "goals agent {gid} must be kept (not cancelled): {agents_after:#?}"
+        );
+    }
+
+    // Notes record both transitions; open intents from before the freeze were not closed by
+    // the freeze, and every intent finished done by completion.
     let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+    let notes: Vec<&str> = evs.iter().filter(|e| e.kind == "note").map(|e| e.message.as_str()).collect();
     assert!(
-        evs.iter().any(|e| e.kind == "note" && e.message.contains("wrap-up cancelled")),
-        "wrap-up cancellation not recorded: {:?}",
-        evs.iter().filter(|e| e.kind == "note").map(|e| e.message.clone()).collect::<Vec<_>>()
+        notes.iter().any(|m| m.contains("run frozen:") && m.contains("token budget") && m.contains("not cancelled")),
+        "freeze note missing: {notes:?}"
     );
     assert!(
-        evs.iter().any(|e| e.kind == "note" && e.message.contains("token grant")),
-        "token grant note missing"
+        notes.iter().any(|m| m.contains("run unfrozen:") && m.contains("resumed automatically")),
+        "unfreeze note missing: {notes:?}"
+    );
+    for i in &open_intents_before {
+        let after = state.db.get_intent(&i.id).unwrap().unwrap();
+        assert!(
+            !matches!(after.status, IntentStatus::Failed | IntentStatus::Skipped) || i.status == IntentStatus::Failed,
+            "freeze/unfreeze closed an open intent: {i:?} -> {after:?}"
+        );
+    }
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents.iter().all(|i| i.status == IntentStatus::Done),
+        "all intents done after unfreeze and completion: {:?}",
+        intents.iter().map(|i| (&i.id, i.status, &i.error)).collect::<Vec<_>>()
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(
+        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
+        "the unfrozen run confirmed its oracle finding"
     );
 
     llm.handle.abort();
@@ -3721,9 +3605,2280 @@ async fn grant_tokens_during_wrapup_cancels_the_token_budget_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
-// Upgrading outdated agent trees ("upgrade when upgrade is needed")
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn legacy_token_budget_failed_run_grant_revives_with_fresh_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("legacy-token-revive", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    // Simulate a run persisted by the pre-freeze code: failed on its token budget with no live
+    // agents. The legacy path must still revive it with a fresh planner carrying the grant.
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(50);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let now = now_iso();
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Failed;
+            r.error = Some("token budget exhausted (120 > 50)".into());
+            r.summary = Some("limit exhausted: token budget exhausted (120 > 50)".into());
+            r.started_at = Some(now.clone());
+            r.finished_at = Some(now.clone());
+            r.tokens_used = 120;
+        })
+        .unwrap();
+    let failed = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(is_token_budget_failure(&failed));
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["resumed"], true, "legacy failed run is revived: {res}");
+    assert_eq!(res["pending_grant"], grant, "{res}");
+    assert_eq!(res["status"], "running", "{res}");
+    assert_eq!(res["frozen_before"], false, "{res}");
+    let expected_budget = (failed.tokens_used as u64).max(50) + grant;
+    assert!(
+        res["token_budget"].as_u64().unwrap() >= expected_budget,
+        "new budget must add the full grant beyond usage: {res}"
+    );
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.status, RunStatus::Running);
+    assert!(row.summary.as_deref().unwrap_or("").contains("resumed by operator token grant"));
+
+    let (final_run, approved, _) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert_eq!(final_run.token_grant_pending, 0, "pending grant consumed");
+    assert!(approved >= 1);
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    let planners: Vec<&AgentSummary> = agents.iter().filter(|a| a.role() == "planner").collect();
+    assert_eq!(planners.len(), 1, "fresh planner tree: {agents:#?}");
+    assert_eq!(planners[0].budget["max_tokens"], 8_000_000 + grant, "fresh planner got the grant");
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wall_clock_overrun_freezes_tree_and_wall_grant_unfreezes_same_agents() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-wall", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    // 1s wall clock: the supervisor hits the wall limit almost immediately and freezes the tree
+    // (token budget is generous, so the wall clock is the only limit).
+    let req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    state.update_run(&run.id, |r| r.max_wall_secs = 1).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal(), "{frozen_run:?}");
+    assert!(frozen_run.error.is_none(), "freeze must not set an error: {frozen_run:?}");
+    assert!(frozen_run.finished_at.is_none(), "freeze must not finish the run: {frozen_run:?}");
+    assert!(
+        frozen_run.freeze_reason.as_deref().unwrap_or("").contains("wall-clock"),
+        "freeze_reason={:?}",
+        frozen_run.freeze_reason
+    );
+    assert_eq!(frozen_run.max_wall_secs, 1);
+    assert!(frozen_run.frozen_at.is_some());
+
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    assert!(
+        frozen_agents.iter().all(|a| a.phase != "failed" && a.phase != "cancelled"),
+        "freeze must pause agents, not fail/cancel them: {:?}",
+        frozen_agents
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone(), a.error.clone()))
+            .collect::<Vec<_>>()
+    );
+    let live: Vec<&AgentSummary> = frozen_agents.iter().filter(|a| !a.is_terminal()).collect();
+    assert!(!live.is_empty(), "expected at least one paused live agent: {frozen_agents:#?}");
+    assert!(live.iter().all(|a| a.pause.as_deref() == Some("quick")));
+    let planner_before: Vec<String> = frozen_agents
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    let goals_before: Vec<String> = frozen_agents
+        .iter()
+        .filter(|a| a.role() == "goals")
+        .map(|a| a.id.clone())
+        .collect();
+    let open_intents_before: Vec<Intent> = state
+        .db
+        .list_intents(&run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|i| matches!(i.status, IntentStatus::Pending | IntentStatus::Running))
+        .collect();
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(still.frozen && !still.status.is_terminal(), "frozen run must wait for an extension: {still:?}");
+
+    // "Extend wall clock" clears the overrun; the same tree resumes automatically.
+    let res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "a frozen run is not revived with a fresh planner: {res}");
+    assert!(
+        res["message"].as_str().unwrap_or("").contains("resume automatically"),
+        "message={:?}",
+        res["message"]
+    );
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    let elapsed_at_grant = res["elapsed_secs"].as_u64().unwrap();
+    assert!(new_max >= elapsed_at_grant + 3_590, "new_max={new_max} elapsed={elapsed_at_grant}");
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(!final_run.frozen);
+    assert!(final_run.freeze_reason.is_none() && final_run.frozen_at.is_none());
+    assert_eq!(final_run.max_wall_secs, new_max, "wall budget must not change on its own");
+    assert!(approved >= 1, "the unfrozen run reached the approval step");
+    assert!(run_wall_elapsed_secs(&final_run) >= 1);
+
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(
+        agents_after.iter().all(|a| a.phase != "cancelled"),
+        "no agent may be cancelled by the freeze/unfreeze: {:?}",
+        agents_after
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone()))
+            .collect::<Vec<_>>()
+    );
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    if planner_before.is_empty() {
+        assert_eq!(planners_after.len(), 1, "one planner spawned after goals unfroze: {planners_after:?}");
+    } else {
+        assert_eq!(planners_after, planner_before, "the same planner resumed after unfreeze");
+    }
+    for gid in &goals_before {
+        assert!(
+            agents_after.iter().any(|a| &a.id == gid),
+            "goals agent {gid} must be kept (not cancelled): {agents_after:#?}"
+        );
+    }
+
+    let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+    let notes: Vec<&str> = evs.iter().filter(|e| e.kind == "note").map(|e| e.message.as_str()).collect();
+    assert!(
+        notes.iter().any(|m| m.contains("run frozen:") && m.contains("wall-clock") && m.contains("not cancelled")),
+        "freeze note missing: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|m| m.contains("run unfrozen:") && m.contains("resumed automatically")),
+        "unfreeze note missing: {notes:?}"
+    );
+    for i in &open_intents_before {
+        let after = state.db.get_intent(&i.id).unwrap().unwrap();
+        assert!(
+            !matches!(after.status, IntentStatus::Failed | IntentStatus::Skipped) || i.status == IntentStatus::Failed,
+            "freeze/unfreeze closed an open intent: {i:?} -> {after:?}"
+        );
+    }
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents.iter().all(|i| i.status == IntentStatus::Done),
+        "all intents done after unfreeze and completion: {:?}",
+        intents.iter().map(|i| (&i.id, i.status, &i.error)).collect::<Vec<_>>()
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(
+        findings.iter().any(|f| f.status == FindingStatus::Confirmed),
+        "the unfrozen run confirmed its oracle finding"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn token_budget_overrun_during_planning_freezes_and_grant_unfreezes_same_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst); // 250 ms per model call: freeze lands mid-plan
+    let (cfg, dir) = temp_config("freeze-plan", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    // 400 tokens: goals use 360; the planner's first 120-token call overruns the run cap.
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(400);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal(), "{frozen_run:?}");
+    assert!(frozen_run.error.is_none(), "freeze must not set an error: {frozen_run:?}");
+    assert!(
+        frozen_run.freeze_reason.as_deref().unwrap_or("").contains("token budget"),
+        "freeze_reason={:?}",
+        frozen_run.freeze_reason
+    );
+
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    let planners_before: Vec<String> = frozen_agents
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(planners_before.len(), 1, "freeze happened in the planner phase: {frozen_agents:#?}");
+    assert!(
+        frozen_agents.iter().all(|a| a.phase != "failed" && a.phase != "cancelled"),
+        "freeze must pause agents, not fail/cancel them: {:?}",
+        frozen_agents
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone(), a.error.clone()))
+            .collect::<Vec<_>>()
+    );
+    let open_intents_before: Vec<Intent> = state
+        .db
+        .list_intents(&run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|i| matches!(i.status, IntentStatus::Pending | IntentStatus::Running))
+        .collect();
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["agent_grant"]["role"], "planner", "{res}");
+    assert!(
+        res["message"].as_str().unwrap_or("").contains("resume automatically"),
+        "message={:?}",
+        res["message"]
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1, "the unfrozen run reached the approval step");
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(
+        agents_after.iter().all(|a| a.phase != "cancelled"),
+        "no agent may be cancelled by the freeze/unfreeze: {:?}",
+        agents_after
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone()))
+            .collect::<Vec<_>>()
+    );
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(
+        planners_after, planners_before,
+        "the same planner must resume after unfreeze (no fresh planner)"
+    );
+
+    let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+    let notes: Vec<&str> = evs.iter().filter(|e| e.kind == "note").map(|e| e.message.as_str()).collect();
+    assert!(
+        notes.iter().any(|m| m.contains("run frozen:") && m.contains("token budget")),
+        "freeze note missing: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|m| m.contains("run unfrozen:") && m.contains("resumed automatically")),
+        "unfreeze note missing: {notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|m| m.contains("wrap-up requested")),
+        "token overrun must not start wrap-up: {notes:?}"
+    );
+    for i in &open_intents_before {
+        let after = state.db.get_intent(&i.id).unwrap().unwrap();
+        assert!(
+            matches!(after.status, IntentStatus::Pending | IntentStatus::Running | IntentStatus::Done),
+            "freeze/unfreeze closed an open intent: {i:?} -> {after:?}"
+        );
+    }
+    let intents = state.db.list_intents(&run.id).unwrap();
+    assert!(
+        intents.iter().all(|i| i.status == IntentStatus::Done),
+        "all intents done after unfreeze and completion: {:?}",
+        intents.iter().map(|i| (&i.id, i.status, &i.error)).collect::<Vec<_>>()
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn planner_token_budget_failure_freezes_and_grant_resumes_same_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-planner-budget", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    // The planner's own tree budget is tiny; the run-level token budget is unlimited, so the
+    // only overrun is the planner agent failing on its own token budget.
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    // Set it before the sidecar starts (HCL embeds the planner tree budget).
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal(), "{frozen_run:?}");
+    assert!(frozen_run.error.is_none(), "freeze must not set an error: {frozen_run:?}");
+    let reason = frozen_run.freeze_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("planner agent") && reason.contains("token budget"),
+        "freeze_reason={:?}",
+        frozen_run.freeze_reason
+    );
+
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    let planner = frozen_agents
+        .iter()
+        .find(|a| a.role() == "planner")
+        .cloned()
+        .expect("planner agent exists");
+    assert_eq!(planner.phase, "failed", "planner failed on its own token budget: {planner:#?}");
+    assert!(
+        planner.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("token budget"),
+        "planner error={:?}",
+        planner.error
+    );
+    let goals = frozen_agents
+        .iter()
+        .find(|a| a.role() == "goals")
+        .cloned()
+        .expect("goals agent exists");
+    assert!(
+        goals.phase != "failed" && goals.phase != "cancelled",
+        "the goals agent is paused (not cancelled/failed): {goals:#?}"
+    );
+    assert!(
+        frozen_agents.iter().all(|a| a.role() != "planner" || a.id == planner.id),
+        "only the one planner exists: {frozen_agents:#?}"
+    );
+    assert!(
+        frozen_agents.iter().all(|a| a.phase != "cancelled"),
+        "freeze must not cancel any agent: {:?}",
+        frozen_agents
+            .iter()
+            .map(|a| (a.id.clone(), a.role(), a.phase.clone(), a.pause.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["pending_grant"], 0, "the failed planner is topped up directly: {res}");
+    let resumed = res["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed.iter().any(|a| a["role"] == "planner" && a["agent_id"] == planner.id),
+        "failed planner must be topped up and resumed in place: {res}"
+    );
+    assert_eq!(resumed[0]["budget_before"], 50, "{res}");
+    assert_eq!(resumed[0]["budget_after"], 50 + grant, "{res}");
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(planners_after, vec![planner.id.clone()], "same planner resumed (no fresh planner)");
+    let goals_after = agents_after.iter().find(|a| a.role() == "goals").cloned().expect("goals kept");
+    assert_eq!(goals_after.id, goals.id, "same goals agent kept");
+    assert!(agents_after.iter().all(|a| a.phase != "failed"), "resumed planner no longer failed");
+
+    let evs = state.db.list_events(&run.id, 0, 5000).unwrap();
+    let notes: Vec<&str> = evs.iter().filter(|e| e.kind == "note").map(|e| e.message.as_str()).collect();
+    assert!(
+        notes.iter().any(|m| m.contains("run frozen:") && m.contains("planner agent") && m.contains("not cancelled")),
+        "freeze note missing: {notes:?}"
+    );
+    assert!(notes.iter().any(|m| m.contains("run unfrozen:")));
+    assert!(notes.iter().any(|m| m.contains("resuming after token-budget failure")));
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn goals_token_budget_failure_freezes_and_grant_resumes_same_goals_agent() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-goals-budget", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    state.db.set_setting("agent_goals_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    // Unlimited run budget; the goals agent's own 50-token cap is the only overrun. The grant is
+    // queued for the planner spawned after the goals agent finishes.
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal(), "{frozen_run:?}");
+    let reason = frozen_run.freeze_reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("goals agent") && reason.contains("token budget"),
+        "freeze_reason={:?}",
+        frozen_run.freeze_reason
+    );
+
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    let goals = frozen_agents
+        .iter()
+        .find(|a| a.role() == "goals")
+        .cloned()
+        .expect("goals agent exists");
+    assert_eq!(goals.phase, "failed");
+    assert!(
+        goals.error.as_deref().unwrap_or("").to_ascii_lowercase().contains("token budget"),
+        "goals error={:?}",
+        goals.error
+    );
+    assert!(frozen_agents.iter().all(|a| a.role() != "planner"), "no planner spawned while frozen");
+    assert!(frozen_agents.iter().all(|a| a.phase != "cancelled"));
+
+    let grant = 5_000_000u64;
+    let res = grant_run_tokens(&state, &run.id, grant).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["pending_grant"], grant, "the grant is also queued for the planner: {res}");
+    let resumed = res["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed.iter().any(|a| a["role"] == "goals" && a["agent_id"] == goals.id),
+        "failed goals agent must be topped up and resumed in place: {res}"
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    assert_eq!(final_run.token_grant_pending, 0, "pending grant consumed by the planner");
+
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let goals_after = agents_after.iter().find(|a| a.role() == "goals").cloned().expect("goals kept");
+    assert_eq!(goals_after.id, goals.id, "same goals agent resumed");
+    let planners: Vec<&AgentSummary> = agents_after.iter().filter(|a| a.role() == "planner").collect();
+    assert_eq!(planners.len(), 1, "exactly one planner spawned after goals finished: {planners:#?}");
+    assert_eq!(
+        planners[0].budget["max_tokens"],
+        8_000_000 + grant,
+        "planner got the queued grant: {:?}",
+        planners[0].budget
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frozen_run_stays_frozen_until_both_token_and_wall_overruns_are_cleared() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("freeze-both", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(400);
+    req.max_wall_secs = Some(120);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(frozen_run.freeze_reason.as_deref().unwrap_or("").contains("token budget"));
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    let planner_before = frozen_agents
+        .iter()
+        .find(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .expect("planner exists");
+
+    // Make the wall clock overrun too (as if a long freeze pause pushed it past the cap):
+    // the supervisor re-evaluates on every poll and widens the freeze reason.
+    let old_start = (chrono::Utc::now() - chrono::Duration::seconds(5_000)).to_rfc3339();
+    state
+        .update_run(&run.id, |r| {
+            r.started_at = Some(old_start.clone());
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        let reason = cur.freeze_reason.as_deref().unwrap_or("");
+        if reason.contains("wall-clock") && reason.contains("token budget") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "freeze reason never included both overruns: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Token grant alone cannot unfreeze while the wall clock is still overrun; the response
+    // warns and the agents stay frozen.
+    let t_res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(t_res["frozen_before"], true, "{t_res}");
+    assert_eq!(t_res["resumed"], false, "{t_res}");
+    assert!(
+        t_res["warnings"]
+            .as_array()
+            .map(|a| a.iter().any(|w| w.to_string().contains("wall-clock budget is also exhausted")))
+            .unwrap_or(false),
+        "token grant must warn about the wall overrun: {t_res}"
+    );
+    assert!(
+        t_res["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("stays frozen until the wall clock is extended"),
+        "message={:?}",
+        t_res["message"]
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(still.frozen, "still wall-overrun => still frozen: {still:?}");
+    let agents_still = hub.list_agents().await.unwrap();
+    assert!(
+        agents_still
+            .iter()
+            .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && !a.is_terminal())
+            .all(|a| a.pause.is_some()),
+        "agents remain paused while wall-overrun"
+    );
+
+    // Extending the wall clock clears the last overrun; same agents resume automatically.
+    let w_res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(w_res["frozen_before"], true, "{w_res}");
+    assert_eq!(w_res["resumed"], false, "{w_res}");
+    assert!(
+        w_res["warnings"]
+            .as_array()
+            .map(|a| !a.iter().any(|w| w.to_string().contains("token budget")))
+            .unwrap_or(true),
+        "token budget was already raised; no token warning expected: {w_res}"
+    );
+    assert!(
+        w_res["message"].as_str().unwrap_or("").contains("resume automatically"),
+        "message={:?}",
+        w_res["message"]
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must unfreeze after both overruns cleared: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(planners_after, vec![planner_before]);
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn legacy_wall_clock_failed_run_grant_revives_with_fresh_planner() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("legacy-wall-revive", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    // Simulate a run persisted by the pre-freeze code: failed on its wall clock with no live
+    // agents. The legacy path must still revive it with a fresh planner and a fresh wall window.
+    let req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let now = chrono::Utc::now();
+    let started = (now - chrono::Duration::seconds(38_175)).to_rfc3339();
+    state
+        .update_run(&run.id, |r| {
+            r.max_wall_secs = 28_800;
+            r.started_at = Some(started.clone());
+            r.status = RunStatus::Failed;
+            r.error = Some("wall-clock budget exhausted (38175s > 28800s)".into());
+            r.summary = Some("limit exhausted: wall-clock budget exhausted (38175s > 28800s)".into());
+            r.finished_at = Some(now_iso());
+        })
+        .unwrap();
+    let failed = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(is_wall_clock_failure(&failed));
+    assert!(!is_token_budget_failure(&failed));
+
+    let res = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(res["resumed"], true, "legacy failed run is revived: {res}");
+    assert_eq!(res["frozen_before"], false, "{res}");
+    assert_eq!(res["status"], "running", "{res}");
+    let new_max = res["max_wall_secs"].as_u64().unwrap();
+    let elapsed_at_grant = res["elapsed_secs"].as_u64().unwrap();
+    assert!(new_max >= elapsed_at_grant + 3_590, "new_max={new_max} elapsed={elapsed_at_grant}");
+    let row = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.status, RunStatus::Running);
+    assert_eq!(row.max_wall_secs, new_max);
+    assert!(row.summary.as_deref().unwrap_or("").contains("resumed by operator wall-clock extension"));
+
+    let (final_run, approved, _) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    let hub = sidecar::client(&state).await.unwrap();
+    let agents: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    let planners: Vec<&AgentSummary> = agents.iter().filter(|a| a.role() == "planner").collect();
+    assert_eq!(planners.len(), 1, "fresh planner tree: {agents:#?}");
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frozen_run_pause_keeps_tree_frozen_and_grant_unfreezes_after_resume() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("freeze-pause", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(400);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen_run = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(!frozen_run.status.is_terminal());
+    let hub = sidecar::client(&state).await.unwrap();
+    let frozen_agents = wait_for_paused_agents(&hub, &run.id, Duration::from_secs(15)).await;
+    let planner_before = frozen_agents
+        .iter()
+        .find(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .expect("planner exists");
+
+    // Operator pause while frozen: run status becomes paused; the tree stays frozen.
+    supervisor::pause(&state, &run.id, "safe").await.unwrap();
+    let paused = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert!(paused.frozen, "operator pause preserves the freeze condition: {paused:?}");
+
+    // Grant tokens while paused: the budget is green, but the run must not unfreeze until the
+    // operator resumes it (pause and freeze are independent gates).
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(still.status, RunStatus::Paused, "grant while paused must not resume the run: {still:?}");
+    assert!(still.frozen, "frozen until operator resumes: {still:?}");
+    let agents_paused = hub.list_agents().await.unwrap();
+    assert!(
+        agents_paused
+            .iter()
+            .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && !a.is_terminal())
+            .all(|a| a.pause.is_some()),
+        "agents remain paused while the run is paused+frozen"
+    );
+
+    // Operator resume clears the pause gate; the supervisor then unfreezes and resumes the same
+    // planner tree automatically (the budget is already green).
+    let msg = supervisor::resume(&state, &run.id).await.unwrap();
+    assert!(msg.contains("remains frozen") || msg.contains("resume"), "resume message={msg:?}");
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must unfreeze after operator resume: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen);
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let planners_after: Vec<String> = agents_after
+        .iter()
+        .filter(|a| a.role() == "planner")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(planners_after, vec![planner_before], "same planner resumed after pause+grant");
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn restart_reattaches_frozen_run_adopts_failed_planner_root_and_grant_resumes_it() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-restart-root", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+
+    // ---- first workbench process: the planner fails on its own token budget ----
+    let state_a = AppState::new(cfg.clone()).unwrap();
+    // Tiny planner tree budget: its first model call overruns its own cap.
+    state_a.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb_a = serve_at(&bind, test_workbench_router(state_a.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state_a, test_hcl_options(&state_a))
+        .await
+        .expect("sidecar start (first)");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    // Unlimited run token budget: the planner's own 50-token cap is the only overrun (so the
+    // supervisor's tree alignment does not top it up on reattach).
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state_a, req).unwrap();
+    let _ = state_a.update_run(&run.id, |r| {
+        // The pre-restart supervisor is still in the decomposition phase here; the policy hook
+        // only allows an unmirrored goals agent before the run is marked running.
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    let hub_a = sidecar::client(&state_a).await.unwrap();
+    // Decompose first (the mock planner expects agent-created oracle + recon goals), then spawn
+    // a planner root directly, as a pre-restart supervisor would have.
+    let run_now = state_a.db.get_run(&run.id).unwrap().unwrap();
+    let goals_prompt = supervisor::build_goals_prompt(&state_a, &run_now).unwrap();
+    let _goals = hub_a.spawn("goals", &goals_prompt, Some(&run.id)).await.unwrap();
+    let proposed = wait_until(Duration::from_secs(40), || {
+        let state = state_a.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(proposed, "goals agent should propose the goal tree");
+    let goals_now = state_a.db.list_goals(&run.id).unwrap();
+    let run_after_goals = state_a.db.get_run(&run.id).unwrap().unwrap();
+    let planner_prompt = supervisor::build_planner_prompt(&state_a, &run_after_goals, &goals_now).unwrap();
+    let planner = hub_a
+        .spawn_with_unbounded_children("planner", &planner_prompt, Some(&run.id), true)
+        .await
+        .unwrap();
+    let failed = wait_until(Duration::from_secs(40), || {
+        let state = state_a.clone();
+        let id = planner.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "failed")
+        }
+    })
+    .await;
+    assert!(failed, "planner should fail on its own 50-token budget");
+    let planner_err = hub_a
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == planner.id)
+        .and_then(|a| a.error)
+        .unwrap_or_default();
+    assert!(
+        planner_err.to_ascii_lowercase().contains("token budget"),
+        "planner error={planner_err:?}"
+    );
+    // Emulate the pre-restart supervisor freeze: the run row is frozen on the planner's own
+    // token failure and there are no live agents (the goals agent is idle after decomposing).
+    let reason = format!("planner agent {} failed on token budget: {}", planner.id, planner_err);
+    state_a
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.frozen = true;
+            r.freeze_reason = Some(reason.clone());
+            r.frozen_at = Some(now_iso());
+        })
+        .unwrap();
+
+    // ---- second workbench process: reattach the frozen run ----
+    stop(&state_a).await;
+    wb_a.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let state_b = AppState::new(cfg.clone()).unwrap();
+    let wb_b = serve_at(&bind, test_workbench_router(state_b.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state_b, test_hcl_options(&state_b))
+        .await
+        .expect("sidecar start (restart)");
+    let hub_b = sidecar::client(&state_b).await.unwrap();
+    let persisted = hub_b.list_agents().await.unwrap();
+    assert!(
+        persisted.iter().any(|a| a.id == planner.id && a.phase == "failed"),
+        "hub persists the failed planner root: {persisted:#?}"
+    );
+    let row = state_b.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(row.freeze_reason, Some(reason.clone()), "frozen state persisted: {row:?}");
+    assert!(row.frozen, "frozen state persisted: {row:?}");
+
+    supervisor::resume_active_runs(&state_b).await;
+    let attached = wait_until(Duration::from_secs(30), || {
+        let id = run.id.clone();
+        async move { supervisor::is_supervised(&id) }
+    })
+    .await;
+    assert!(attached, "supervisor should reattach the frozen run");
+    // Several polls: the run must stay frozen (never failed/cancelled) and adopt the terminal
+    // planner root instead of spawning a fresh planner.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let cur = state_b.db.get_run(&run.id).unwrap().unwrap();
+    assert!(!cur.status.is_terminal(), "frozen run must not terminate on restart: {cur:?}");
+    assert!(cur.frozen, "run stays frozen until a grant clears the root token failure: {cur:?}");
+    assert_eq!(
+        cur.subnet_planner_id.as_deref(),
+        Some(planner.id.as_str()),
+        "the failed planner root is adopted after restart: {cur:?}"
+    );
+    let agents = hub_b.list_agents().await.unwrap();
+    assert_eq!(
+        agents.iter().filter(|a| a.role() == "planner").count(),
+        1,
+        "no fresh planner is spawned while frozen: {agents:#?}"
+    );
+
+    // A token grant tops up and resumes the same failed planner root in place.
+    let res = grant_run_tokens(&state_b, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    let resumed = res["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed.iter().any(|a| a["role"] == "planner" && a["agent_id"] == planner.id),
+        "the failed planner root must be resumed in place: {res}"
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state_b, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    let agents_after: Vec<AgentSummary> = hub_b
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    let planners: Vec<&AgentSummary> = agents_after.iter().filter(|a| a.role() == "planner").collect();
+    assert_eq!(planners.len(), 1, "same planner tree, no fresh planner: {agents_after:#?}");
+    assert_eq!(planners[0].id, planner.id, "the adopted planner root resumed");
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let findings = state_b.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb_b.abort();
+    stop(&state_b).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn legacy_revive_with_real_agents_does_not_resume_dead_tree_on_later_grants() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    llm.slow.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("legacy-real-revive", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    // Tiny planner cap: the old dead-tree planner fails on its own token budget.
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    let hub = sidecar::client(&state).await.unwrap();
+    let run_now = state.db.get_run(&run.id).unwrap().unwrap();
+    let goals_prompt = supervisor::build_goals_prompt(&state, &run_now).unwrap();
+    let _goals = hub.spawn("goals", &goals_prompt, Some(&run.id)).await.unwrap();
+    let proposed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(proposed, "goals agent should propose the goal tree");
+    let goals_now = state.db.list_goals(&run.id).unwrap();
+    let run_after_goals = state.db.get_run(&run.id).unwrap().unwrap();
+    let planner_prompt = supervisor::build_planner_prompt(&state, &run_after_goals, &goals_now).unwrap();
+    let old_planner = hub
+        .spawn_with_unbounded_children("planner", &planner_prompt, Some(&run.id), true)
+        .await
+        .unwrap();
+    let old_failed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = old_planner.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "failed")
+        }
+    })
+    .await;
+    assert!(old_failed, "old planner should fail on its 50-token cap");
+    let old_err = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .and_then(|a| a.error)
+        .unwrap_or_default();
+    assert!(old_err.to_ascii_lowercase().contains("token budget"), "old planner error={old_err:?}");
+    // Simulate a run persisted by the legacy failed-run path: failed on its token budget with
+    // its old planner tree still present in the hub.
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Failed;
+            r.subnet_planner_id = Some(old_planner.id.clone());
+            r.error = Some(format!("planner agent {} failed: {old_err}", old_planner.id));
+            r.summary = Some(format!("limit exhausted: planner agent {} failed: {old_err}", old_planner.id));
+            r.finished_at = Some(now_iso());
+        })
+        .unwrap();
+
+    // Legacy token grant revives the run with a fresh planner; dead-tree agents stay failed.
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["resumed"], true, "{res}");
+    assert_eq!(res["frozen_before"], false, "{res}");
+    assert_eq!(
+        res["resumed_agents"].as_array().map(|a| a.len()).unwrap_or(1),
+        0,
+        "dead-tree agents must not be resumed by a legacy revive: {res}"
+    );
+    // A second grant immediately after the revive (before the fresh planner exists) must not
+    // adopt the dead tree either: a non-frozen run never adopts a terminal goals/planner root.
+    let res_immediate = grant_run_tokens(&state, &run.id, 1_000_000).await.unwrap();
+    assert_eq!(res_immediate["resumed"], false, "{res_immediate}");
+    assert_eq!(
+        res_immediate["resumed_agents"].as_array().map(|a| a.len()).unwrap_or(1),
+        0,
+        "no dead-tree agent may be resumed before the fresh planner exists: {res_immediate}"
+    );
+    let old_after_immediate = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .expect("old planner retained");
+    assert_eq!(
+        old_after_immediate.phase, "failed",
+        "the old dead-tree planner is untouched by the immediate second grant: {old_after_immediate:?}"
+    );
+    let fresh_live = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let old = old_planner.id.clone();
+        let rid = run.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents
+                .iter()
+                .any(|a| a.tenant.as_deref() == Some(rid.as_str()) && a.role() == "planner" && a.id != old && !a.is_terminal())
+        }
+    })
+    .await;
+    assert!(fresh_live, "legacy revive should spawn a fresh planner");
+    let fresh_id = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner" && a.id != old_planner.id && !a.is_terminal())
+        .expect("fresh planner")
+        .id;
+
+    // A later grant while the fresh planner is active must not resurrect the old failed planner.
+    let res2 = grant_run_tokens(&state, &run.id, 1_000_000).await.unwrap();
+    let resumed2 = res2["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed2.iter().all(|a| a["agent_id"] != old_planner.id.as_str()),
+        "the old failed planner must not be resumed by a later grant: {res2}"
+    );
+    assert_eq!(res2["frozen_before"], false, "{res2}");
+    assert!(
+        res2["agent_grant"]["agent_id"] == fresh_id.as_str()
+            || res2["pending_grant"].as_u64().unwrap_or(0) > 0,
+        "the fresh planner receives the later grant: {res2}"
+    );
+    let old_after = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .expect("old planner retained as history");
+    assert_eq!(old_after.phase, "failed", "old dead-tree planner stays failed: {old_after:?}");
+
+    let (final_run, approved, _) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert_eq!(
+        final_run.subnet_planner_id.as_deref(),
+        Some(fresh_id.as_str()),
+        "the fresh planner drives the revived run"
+    );
+    let planners: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+        .collect();
+    assert_eq!(planners.len(), 2, "old dead-tree planner + fresh planner: {planners:#?}");
+    assert!(planners.iter().all(|a| a.id == old_planner.id || a.id == fresh_id));
+    assert_eq!(
+        planners.iter().find(|a| a.id == old_planner.id).map(|a| a.phase.as_str()),
+        Some("failed")
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn historical_cancelled_planner_does_not_block_frozen_root_grant() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    // Slow model calls let the historical planner be cancelled before it fails on its budget.
+    llm.slow.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("freeze-cancelled-planner", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    let hub = sidecar::client(&state).await.unwrap();
+    let run_now = state.db.get_run(&run.id).unwrap().unwrap();
+    let goals_prompt = supervisor::build_goals_prompt(&state, &run_now).unwrap();
+    let _goals = hub.spawn("goals", &goals_prompt, Some(&run.id)).await.unwrap();
+    let proposed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(proposed, "goals agent should propose the goal tree");
+    let goals_now = state.db.list_goals(&run.id).unwrap();
+    let run_after_goals = state.db.get_run(&run.id).unwrap().unwrap();
+    let planner_prompt = supervisor::build_planner_prompt(&state, &run_after_goals, &goals_now).unwrap();
+
+    // Historical planner from an earlier tree (e.g. before an upgrade): terminated as cancelled,
+    // with no error, so it is not a token-budget failure.
+    let old_planner = hub
+        .spawn_with_unbounded_children("planner", &planner_prompt, Some(&run.id), true)
+        .await
+        .unwrap();
+    hub.cancel(&old_planner.id).await.unwrap();
+    let old_cancelled = wait_until(Duration::from_secs(20), || {
+        let state = state.clone();
+        let id = old_planner.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "cancelled")
+        }
+    })
+    .await;
+    assert!(old_cancelled, "historical planner should be cancelled");
+
+    // Current planner root fails on its own 50-token budget; the run is frozen on it.
+    let current = hub
+        .spawn_with_unbounded_children("planner", &planner_prompt, Some(&run.id), true)
+        .await
+        .unwrap();
+    let current_failed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = current.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "failed")
+        }
+    })
+    .await;
+    assert!(current_failed, "current planner should fail on its 50-token cap");
+    let current_err = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == current.id)
+        .and_then(|a| a.error)
+        .unwrap_or_default();
+    assert!(
+        current_err.to_ascii_lowercase().contains("token budget"),
+        "current planner error={current_err:?}"
+    );
+    let reason = format!("planner agent {} failed on token budget: {current_err}", current.id);
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.frozen = true;
+            r.freeze_reason = Some(reason.clone());
+            r.frozen_at = Some(now_iso());
+        })
+        .unwrap();
+
+    supervisor::start_autonomous_run(&state, &run.id).await.unwrap();
+    let attached = wait_until(Duration::from_secs(30), || {
+        let id = run.id.clone();
+        async move { supervisor::is_supervised(&id) }
+    })
+    .await;
+    assert!(attached, "supervisor should attach to the frozen run");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let cur = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(!cur.status.is_terminal(), "frozen run must stay active: {cur:?}");
+    assert!(cur.frozen, "run stays frozen until a grant tops up the current root: {cur:?}");
+    assert_eq!(
+        cur.subnet_planner_id.as_deref(),
+        Some(current.id.as_str()),
+        "the latest root planner is adopted as current: {cur:?}"
+    );
+    let agents = hub.list_agents().await.unwrap();
+    assert_eq!(
+        agents
+            .iter()
+            .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner" && a.phase != "cancelled")
+            .count(),
+        1,
+        "no fresh planner is spawned while frozen: {agents:#?}"
+    );
+
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    let resumed = res["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed.iter().any(|a| a["role"] == "planner" && a["agent_id"] == current.id),
+        "the current failed planner must resume despite a historical cancelled planner: {res}"
+    );
+    assert!(
+        resumed.iter().all(|a| a["agent_id"] != old_planner.id.as_str()),
+        "the historical cancelled planner must never be resumed: {res}"
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert_eq!(
+        final_run.subnet_planner_id.as_deref(),
+        Some(current.id.as_str()),
+        "the same current planner drives the run"
+    );
+    let old_final = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .expect("historical planner retained");
+    assert_eq!(old_final.phase, "cancelled", "historical planner stays cancelled: {old_final:?}");
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn outdated_failed_goals_root_is_upgraded_and_grant_unfreezes() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-outdated-goals", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    // Tiny goals cap: the goals agent fails on its own token budget before proposing anything.
+    state.db.set_setting("agent_goals_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    let hub = sidecar::client(&state).await.unwrap();
+    let run_now = state.db.get_run(&run.id).unwrap().unwrap();
+    let goals_prompt = supervisor::build_goals_prompt(&state, &run_now).unwrap();
+    let old_goals = hub.spawn("goals", &goals_prompt, Some(&run.id)).await.unwrap();
+    let old_failed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = old_goals.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "failed")
+        }
+    })
+    .await;
+    assert!(old_failed, "goals agent should fail on its 50-token cap");
+    let old_err = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_goals.id)
+        .and_then(|a| a.error)
+        .unwrap_or_default();
+    assert!(old_err.to_ascii_lowercase().contains("token budget"), "goals error={old_err:?}");
+    let reason = format!("goals agent {} failed on token budget: {old_err}", old_goals.id);
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.frozen = true;
+            r.freeze_reason = Some(reason);
+            r.frozen_at = Some(now_iso());
+        })
+        .unwrap();
+
+    // Cluster change while the run is frozen: the goals prompt changes, so the failed goals
+    // root becomes outdated and the hub will not place/resume it.
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v2 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.goals.push_str("\n\n[outdated-goals-test] goals prompt changed\n");
+    opts_v2.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v2)
+        .await
+        .expect("sidecar restart on cluster v2");
+    let hub = sidecar::client(&state).await.unwrap();
+    assert!(
+        hub.list_agents()
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.id == old_goals.id && a.outdated),
+        "the old goals root should be outdated after the prompt change"
+    );
+
+    // Boot recovery upgrades the outdated failed goals root and reattaches to the frozen run.
+    supervisor::resume_active_runs(&state).await;
+    let attached = wait_until(Duration::from_secs(30), || {
+        let id = run.id.clone();
+        async move { supervisor::is_supervised(&id) }
+    })
+    .await;
+    assert!(attached, "supervisor should reattach the frozen run");
+    let upgraded = wait_until(Duration::from_secs(30), || {
+        let state = state.clone();
+        let rid = run.id.clone();
+        let old = old_goals.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| {
+                a.tenant.as_deref() == Some(rid.as_str())
+                    && a.role() == "goals"
+                    && a.id != old
+                    && !a.outdated
+            })
+        }
+    })
+    .await;
+    if !upgraded {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        panic!("recovery did not upgrade the outdated failed goals root: agents={agents:#?}");
+    }
+    let new_goals = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "goals"
+                && a.id != old_goals.id
+                && !a.outdated
+        })
+        .expect("upgraded goals root");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let cur = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(!cur.status.is_terminal(), "frozen run must not terminate on recovery: {cur:?}");
+    assert!(cur.frozen, "run stays frozen until a grant tops up the upgraded root: {cur:?}");
+    let agents_now = hub.list_agents().await.unwrap();
+    let old_now = agents_now.iter().find(|a| a.id == old_goals.id).expect("old goals root retained");
+    assert_eq!(old_now.phase, "failed", "old outdated goals root stays failed as history: {old_now:?}");
+    assert!(old_now.outdated, "old goals root remains outdated: {old_now:?}");
+
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    let resumed_goals = res["resumed_agents"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["role"] == "goals"))
+        .and_then(|x| x["agent_id"].as_str())
+        .map(str::to_string);
+    let granted_goals = (res["agent_grant"]["role"] == "goals")
+        .then(|| res["agent_grant"]["agent_id"].as_str().map(str::to_string))
+        .flatten();
+    let target_goals = resumed_goals.or(granted_goals).unwrap_or_default();
+    assert_eq!(
+        target_goals, new_goals.id,
+        "the grant must target the upgraded goals root, not the outdated one: {res}"
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    let goals_agents: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "goals")
+        .collect();
+    assert_eq!(
+        goals_agents.iter().find(|a| a.id == old_goals.id).map(|a| a.phase.as_str()),
+        Some("failed"),
+        "the old outdated goals root is never resumed: {goals_agents:#?}"
+    );
+    let new_final = goals_agents
+        .iter()
+        .find(|a| a.id == new_goals.id)
+        .expect("upgraded goals root retained");
+    assert_ne!(new_final.phase, "failed", "the upgraded goals root finished decomposition: {new_final:?}");
+    let proposed_goals = state
+        .db
+        .list_goals(&run.id)
+        .unwrap()
+        .iter()
+        .filter(|g| g.source != "operator")
+        .count();
+    assert_eq!(proposed_goals, 2, "goals proposed exactly once by the resumed root");
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn outdated_failed_planner_root_is_upgraded_and_grant_unfreezes() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-outdated-planner", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    let _ = state.update_run(&run.id, |r| {
+        r.status = RunStatus::Planning;
+        r.started_at = Some(now_iso());
+    });
+    let hub = sidecar::client(&state).await.unwrap();
+    let run_now = state.db.get_run(&run.id).unwrap().unwrap();
+    let goals_prompt = supervisor::build_goals_prompt(&state, &run_now).unwrap();
+    let _goals = hub.spawn("goals", &goals_prompt, Some(&run.id)).await.unwrap();
+    let proposed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = run.id.clone();
+        async move {
+            state
+                .db
+                .list_goals(&id)
+                .map(|gs| gs.iter().filter(|g| g.source != "operator").count() >= 2)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(proposed, "goals agent should propose the goal tree");
+    let goals_now = state.db.list_goals(&run.id).unwrap();
+    let run_after_goals = state.db.get_run(&run.id).unwrap().unwrap();
+    let planner_prompt = supervisor::build_planner_prompt(&state, &run_after_goals, &goals_now).unwrap();
+    let old_planner = hub
+        .spawn_with_unbounded_children("planner", &planner_prompt, Some(&run.id), true)
+        .await
+        .unwrap();
+    let old_failed = wait_until(Duration::from_secs(40), || {
+        let state = state.clone();
+        let id = old_planner.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| a.id == id && a.phase == "failed")
+        }
+    })
+    .await;
+    assert!(old_failed, "planner should fail on its 50-token cap");
+    let old_err = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .and_then(|a| a.error)
+        .unwrap_or_default();
+    assert!(old_err.to_ascii_lowercase().contains("token budget"), "planner error={old_err:?}");
+    let reason = format!("planner agent {} failed on token budget: {old_err}", old_planner.id);
+    state
+        .update_run(&run.id, |r| {
+            r.status = RunStatus::Running;
+            r.frozen = true;
+            r.freeze_reason = Some(reason);
+            r.frozen_at = Some(now_iso());
+            r.subnet_planner_id = Some(old_planner.id.clone());
+        })
+        .unwrap();
+
+    // Cluster change while frozen: the planner prompt changes, so the failed planner root (and
+    // its tree) becomes outdated.
+    stop(&state).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut opts_v2 = test_hcl_options(&state);
+    let mut prompts = PromptSet::load(&state.config.prompts_dir).unwrap();
+    prompts.planner.push_str("\n\n[outdated-planner-test] planner prompt changed\n");
+    opts_v2.prompts_override = Some(prompts);
+    sidecar::start_with_options(&state, opts_v2)
+        .await
+        .expect("sidecar restart on cluster v2");
+    let hub = sidecar::client(&state).await.unwrap();
+    assert!(
+        hub.list_agents()
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.id == old_planner.id && a.outdated),
+        "the old planner root should be outdated after the prompt change"
+    );
+
+    supervisor::resume_active_runs(&state).await;
+    let attached = wait_until(Duration::from_secs(30), || {
+        let id = run.id.clone();
+        async move { supervisor::is_supervised(&id) }
+    })
+    .await;
+    assert!(attached, "supervisor should reattach the frozen run");
+    let upgraded = wait_until(Duration::from_secs(30), || {
+        let state = state.clone();
+        let rid = run.id.clone();
+        let old = old_planner.id.clone();
+        async move {
+            let Ok(hub) = sidecar::client(&state).await else { return false };
+            let Ok(agents) = hub.list_agents().await else { return false };
+            agents.iter().any(|a| {
+                a.tenant.as_deref() == Some(rid.as_str())
+                    && a.role() == "planner"
+                    && a.id != old
+                    && !a.outdated
+            })
+        }
+    })
+    .await;
+    if !upgraded {
+        let agents = hub.list_agents().await.unwrap_or_default();
+        panic!("recovery did not upgrade the outdated failed planner root: agents={agents:#?}");
+    }
+    let new_planner = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| {
+            a.tenant.as_deref() == Some(run.id.as_str())
+                && a.role() == "planner"
+                && a.id != old_planner.id
+                && !a.outdated
+        })
+        .expect("upgraded planner root");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let cur = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(!cur.status.is_terminal(), "frozen run must not terminate on recovery: {cur:?}");
+    assert!(cur.frozen, "run stays frozen until a grant tops up the upgraded root: {cur:?}");
+    assert_eq!(
+        cur.subnet_planner_id.as_deref(),
+        Some(new_planner.id.as_str()),
+        "the run's planner follows the upgraded copy: {cur:?}"
+    );
+    let old_now = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == old_planner.id)
+        .expect("old planner retained");
+    assert_eq!(old_now.phase, "failed", "old outdated planner stays failed as history: {old_now:?}");
+    assert!(old_now.outdated, "old planner remains outdated: {old_now:?}");
+
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    let resumed_planner = res["resumed_agents"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["role"] == "planner"))
+        .and_then(|x| x["agent_id"].as_str())
+        .map(str::to_string);
+    let granted_planner = (res["agent_grant"]["role"] == "planner")
+        .then(|| res["agent_grant"]["agent_id"].as_str().map(str::to_string))
+        .flatten();
+    let target_planner = resumed_planner.or(granted_planner).unwrap_or_default();
+    assert_eq!(
+        target_planner, new_planner.id,
+        "the grant must target the upgraded planner root, not the outdated one: {res}"
+    );
+
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    assert_eq!(
+        final_run.subnet_planner_id.as_deref(),
+        Some(new_planner.id.as_str()),
+        "the upgraded planner drives the run"
+    );
+    let planners: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+        .collect();
+    assert_eq!(planners.len(), 2, "old planner + upgraded copy: {planners:#?}");
+    assert_eq!(
+        planners.iter().find(|a| a.id == old_planner.id).map(|a| a.phase.as_str()),
+        Some("failed"),
+        "the old outdated planner is never resumed: {planners:#?}"
+    );
+    assert!(
+        planners.iter().find(|a| a.id == new_planner.id).is_some_and(|a| !a.is_terminal()),
+        "the upgraded planner finished the run: {planners:#?}"
+    );
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn paused_frozen_failed_root_grant_defers_resume_until_operator_resume() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-paused-root", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(
+        frozen.freeze_reason.as_deref().unwrap_or("").contains("planner agent"),
+        "freeze_reason={:?}",
+        frozen.freeze_reason
+    );
+    let hub = sidecar::client(&state).await.unwrap();
+    let planner_id = match frozen.subnet_planner_id.clone() {
+        Some(p) => p,
+        None => hub
+            .list_agents()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+            .map(|a| a.id)
+            .expect("planner root"),
+    };
+
+    // Operator pause while frozen.
+    supervisor::pause(&state, &run.id, "safe").await.unwrap();
+    let paused = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert!(paused.frozen, "operator pause keeps the freeze: {paused:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Token grant while paused: the budget is topped up, but no agent may resume until Resume.
+    let res = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(res["frozen_before"], true, "{res}");
+    assert_eq!(res["resumed"], false, "{res}");
+    assert_eq!(res["stays_frozen"], true, "{res}");
+    assert_eq!(res["paused"], true, "{res}");
+    assert_eq!(res["resumed_agent_count"], 0, "no agent may resume while paused: {res}");
+    let deferred = res["deferred_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        deferred
+            .iter()
+            .any(|a| a["role"] == "planner" && a["agent_id"] == planner_id),
+        "the failed root is topped up and its resume deferred: {res}"
+    );
+    assert_eq!(res["deferred_agent_count"], 1, "{res}");
+    assert!(
+        res["warnings"]
+            .as_array()
+            .map(|w| w.iter().any(|x| x.as_str().unwrap_or("").contains("the run is paused")))
+            .unwrap_or(false),
+        "{res}"
+    );
+    let msg = res["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("the run is paused") && msg.contains("Resume it to unfreeze"),
+        "message={msg:?}"
+    );
+    assert!(
+        !msg.contains("frozen agents will resume automatically"),
+        "paused grant must not promise an automatic resume: {msg:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert_eq!(still.status, RunStatus::Paused, "grant while paused must not resume the run: {still:?}");
+    assert!(still.frozen, "frozen until operator Resume: {still:?}");
+    let planner_now = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == planner_id)
+        .expect("planner retained");
+    assert_eq!(
+        planner_now.phase, "failed",
+        "the topped-up root stays failed while the run is paused: {planner_now:?}"
+    );
+
+    // Wall grant while paused: the topped-up root has headroom, so there is no false "token
+    // budget is still exhausted" warning; the run stays frozen (paused) until Resume.
+    let wall = grant_run_wall(&state, &run.id, 3_600).await.unwrap();
+    assert_eq!(wall["stays_frozen"], true, "{wall}");
+    assert_eq!(wall["paused"], true, "{wall}");
+    let wall_warnings: Vec<String> = wall["warnings"]
+        .as_array()
+        .map(|w| w.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    assert!(wall_warnings.iter().any(|w| w.contains("the run is paused")), "{wall}");
+    assert!(
+        !wall_warnings.iter().any(|w| w.contains("token budget is still exhausted")),
+        "a topped-up root with headroom must not warn that tokens are still exhausted: {wall}"
+    );
+    let wall_msg = wall["message"].as_str().unwrap_or("");
+    assert!(
+        wall_msg.contains("the run is paused") && wall_msg.contains("Resume it to unfreeze"),
+        "wall message={wall_msg:?}"
+    );
+
+    // Operator Resume: all limits are green now, so the frozen run unfreezes and the supervisor
+    // resumes the topped-up failed root in place.
+    let msg = supervisor::resume(&state, &run.id).await.unwrap();
+    assert!(
+        msg.contains("unfreezes") && msg.contains("automatically"),
+        "resume message={msg:?}"
+    );
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must unfreeze after operator Resume: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    let agents_after: Vec<AgentSummary> = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tenant.as_deref() == Some(run.id.as_str()))
+        .collect();
+    let planners: Vec<&AgentSummary> = agents_after.iter().filter(|a| a.role() == "planner").collect();
+    assert_eq!(planners.len(), 1, "same planner resumed: {agents_after:#?}");
+    assert_eq!(planners[0].id, planner_id, "the same failed planner root resumed");
+    assert!(agents_after.iter().all(|a| a.phase != "cancelled"));
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frozen_root_grant_smaller_than_overshoot_keeps_run_frozen() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+
+    let llm = start_mock_llm().await;
+    let (cfg, dir) = temp_config("freeze-small-grant", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    state.db.set_setting("agent_planner_token_budget", "50").unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.token_budget = Some(0);
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let frozen = wait_for_frozen(&state, &run.id, Duration::from_secs(60)).await;
+    assert!(
+        frozen.freeze_reason.as_deref().unwrap_or("").contains("planner agent"),
+        "freeze_reason={:?}",
+        frozen.freeze_reason
+    );
+    let hub = sidecar::client(&state).await.unwrap();
+    let planner_id = match frozen.subnet_planner_id.clone() {
+        Some(p) => p,
+        None => hub
+            .list_agents()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.tenant.as_deref() == Some(run.id.as_str()) && a.role() == "planner")
+            .map(|a| a.id)
+            .expect("planner root"),
+    };
+
+    // 10 tokens: 50 + 10 = 60 max, while the failed call already used ~120. Still zero headroom:
+    // the grant must not resume the root (it would re-fail) and the run must stay frozen.
+    let small = grant_run_tokens(&state, &run.id, 10).await.unwrap();
+    assert_eq!(small["frozen_before"], true, "{small}");
+    assert_eq!(small["resumed"], false, "{small}");
+    assert_eq!(small["stays_frozen"], true, "a grant below the overshoot keeps the run frozen: {small}");
+    assert_eq!(small["resumed_agent_count"], 0, "{small}");
+    assert!(
+        small["resumed_agents"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+        "{small}"
+    );
+    let small_warnings: Vec<String> = small["warnings"]
+        .as_array()
+        .map(|w| w.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    assert!(
+        small_warnings
+            .iter()
+            .any(|w| w.contains("smaller than the planner agent's token overshoot")),
+        "warnings={small_warnings:?}"
+    );
+    let small_msg = small["message"].as_str().unwrap_or("");
+    assert!(
+        small_msg.contains("stays frozen because the leading agent's token budget is still exhausted"),
+        "message={small_msg:?}"
+    );
+    assert!(
+        !small_msg.contains("frozen agents will resume automatically"),
+        "a too-small grant must not promise an automatic resume: {small_msg:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let still = state.db.get_run(&run.id).unwrap().unwrap();
+    assert!(
+        still.frozen && !still.status.is_terminal(),
+        "a too-small grant must not unfreeze or fail the run: {still:?}"
+    );
+    let planner_now = hub
+        .list_agents()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == planner_id)
+        .expect("planner retained");
+    assert_eq!(planner_now.phase, "failed", "the failed root stays failed: {planner_now:?}");
+    assert_eq!(planner_now.budget["max_tokens"], 60, "budget was topped up by the small grant: {planner_now:?}");
+
+    // A full grant gives real headroom; the same planner resumes and the run completes.
+    let full = grant_run_tokens(&state, &run.id, 5_000_000).await.unwrap();
+    assert_eq!(full["frozen_before"], true, "{full}");
+    assert_eq!(full["resumed"], false, "{full}");
+    assert_eq!(full["stays_frozen"], false, "{full}");
+    let resumed = full["resumed_agents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        resumed
+            .iter()
+            .any(|a| a["role"] == "planner" && a["agent_id"] == planner_id),
+        "the same planner root resumes: {full}"
+    );
+    let (final_run, approved, saw_unfrozen) =
+        wait_for_run_completion_approving(&state, &run.id, Duration::from_secs(120)).await;
+    assert!(saw_unfrozen, "run must visibly unfreeze before completing: {final_run:?}");
+    assert_eq!(
+        final_run.status,
+        RunStatus::Completed,
+        "error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(approved >= 1);
+    assert!(!final_run.frozen && final_run.freeze_reason.is_none());
+    assert_eq!(final_run.subnet_planner_id.as_deref(), Some(planner_id.as_str()));
+    let findings = state.db.list_findings_for_run(&run.id).unwrap();
+    assert!(findings.iter().any(|f| f.status == FindingStatus::Confirmed));
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn max_rounds_wrapup_still_fails_run_without_freezing() {
+    if !have_subnet() || !have_python3() {
+        skip("subnet binary or python3 missing");
+        return;
+    }
+    let _lock = integration_lock().await;
+    std::env::set_var("LOOPHOLE_SUPERVISOR_POLL_MS", "100");
+    std::env::set_var("LOOPHOLE_WRAPUP_GRACE_MS", "300");
+
+    let llm = start_mock_llm().await;
+    // The planner answers with holding text and idles without spawning workers: work stays open,
+    // so the supervisor re-prompts it up to max_rounds and then wraps up.
+    llm.goals_only.store(true, Ordering::SeqCst);
+    let (cfg, dir) = temp_config("max-rounds-wrapup", &format!("{}/v1", llm.base_url));
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg).unwrap();
+    let wb = serve_at(&bind, test_workbench_router(state.clone())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sidecar::start_with_options(&state, test_hcl_options(&state))
+        .await
+        .expect("sidecar start");
+
+    let mut req = autonomous_request("Confirm the target contract is exploitable and map its state");
+    req.max_rounds = Some(1);
+    req.token_budget = Some(10_000_000); // generous: only max_rounds may end the run
+    let run = crate::pipeline::create_run(&state, req).unwrap();
+    crate::pipeline::start_run(state.clone(), run.id.clone()).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let final_run = loop {
+        let cur = state.db.get_run(&run.id).unwrap().unwrap();
+        if cur.status.is_terminal() {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "max_rounds run did not finish: {cur:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_run.status,
+        RunStatus::Failed,
+        "max_rounds exhaustion still wraps up and fails: error={:?} summary={:?}",
+        final_run.error,
+        final_run.summary
+    );
+    assert!(!final_run.frozen, "max_rounds wrap-up fails; it does not freeze: {final_run:?}");
+    assert!(final_run.freeze_reason.is_none(), "{final_run:?}");
+    let err = final_run.error.clone().unwrap_or_default();
+    assert!(err.contains("max rounds reached (1)"), "error={err:?}");
+    let notes: Vec<String> = state
+        .db
+        .list_events(&run.id, 0, 5000)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.kind == "note")
+        .map(|e| e.message)
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|m| m.contains("wrap-up requested") && m.contains("max rounds reached (1)")),
+        "wrap-up note missing: {notes:?}"
+    );
+
+    llm.handle.abort();
+    wb.abort();
+    stop(&state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[tokio::test]
 async fn remap_subnet_agent_ids_rewrites_agent_references() {

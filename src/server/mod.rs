@@ -1626,8 +1626,9 @@ fn parse_token_grant(body: &Value) -> Result<u64, String> {
 /// `POST /api/runs/:id/tokens` — "Add tokens to this run".
 ///
 /// Adds tokens to the run's token budget and (for autonomous runs) to the agent-tree budget:
-/// a running run is topped up in place; a run that failed on its token budget is resumed with a
-/// fresh planner carrying the grant. Other terminal runs cannot be extended.
+/// a running or frozen run is topped up in place (a frozen run auto-unfreezes once its budget
+/// and wall overruns are cleared); a legacy run that failed on its token budget is resumed with
+/// a fresh planner carrying the grant. Other terminal runs cannot be extended.
 async fn add_run_tokens(
     State(state): State<App>,
     Path(id): Path<String>,
@@ -1760,10 +1761,10 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
 ///
 /// Raises the run's wall-clock budget by the requested seconds (from `max(max_wall_secs,
 /// elapsed)` so the grant is full headroom from now) and, for a run that failed on its
-/// wall-clock budget, resumes it with a fresh planner. An active run keeps running with the
-/// larger budget (an in-progress wall-clock wrap-up is cancelled). Completed/cancelled runs,
-/// non-wall failures, non-autonomous failed runs and runs with an unlimited wall budget are
-/// rejected with `400`.
+/// wall-clock budget, resumes it with a fresh planner (legacy failed-run path). An active or
+/// frozen run raises its budget in place; a frozen run auto-unfreezes once its wall and token
+/// overruns are cleared. Completed/cancelled runs, non-wall failures, non-autonomous failed runs
+/// and runs with an unlimited wall budget are rejected with `400`.
 async fn extend_run_wall(
     State(state): State<App>,
     Path(id): Path<String>,

@@ -7,6 +7,14 @@ to all tokens available to the run; in **bounded** mode you get at most half of 
 remaining tree budget at spawn (reserved from the tree), min with any per-worker cap. The run's
 token budget is the hard cap. Use your budget efficiently and complete or report the intent
 before it runs out.
+If the run-level token or wall-clock budget is exceeded (or the leading planner/goals agent
+exhausts its own token budget), the supervisor **freezes** the tree: agents are paused (not
+cancelled). `run_context.run.frozen` / `freeze_reason` / `frozen_at` (also `run.frozen` in the
+run row; SSE `frozen`/`unfrozen`) show why. The same agents resume automatically once the
+operator adds tokens / extends the wall clock (if the operator paused the run, Resume unfreezes
+once the limits are green). Keep partial progress in facts and `/workspace` so a paused/resumed
+turn is cheap to continue. Only token/wall/budget overruns freeze: a hard planner/goals failure
+or sidecar death still fails the run, and `max_rounds` exhaustion still wraps up and fails it.
 
 ## Tools (`tools.*`)
 - `tools.run_context(intent_id?)` — read your intent, goal/acceptance, constraints, testnet info,

@@ -79,5 +79,14 @@ may use up to all tokens available to the run instead of being carved out of the
   `SUBNET_TEST_DB=sqlite`); `subnet-core`'s `proto::tests::op_wire_format` and
   `tools::tests::spawn_args` cover the wire format and built-in tool construction.
 
+## Local changes on top of the snapshot (upgrading failed/cancelled roots)
+
+`Event::Superseded` (`crates/core/src/agent.rs`) now records `superseded_by = Some(by)` even when
+the agent is already terminal (failed or cancelled); its phase and report stay as they were.
+`hub.upgrade` of a terminal root — used by the workbench to move an outdated failed
+goals/planner root of a frozen run onto the current cluster — therefore marks the old root
+superseded: it can no longer be mistaken for the run's current root, be upgraded again, or
+receive new work (messages addressed to it follow to the copy).
+
 The workbench passes the flag when spawning the planner/root agent (`POST /v1/agents` with
 `"unbounded_children": true` for unbounded workers or `false` for bounded mode).
